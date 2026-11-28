@@ -1,8 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type {
-  AgentDTO, EventDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MessageDTO, Provider, ReviewFinding, RunDetailDTO,
-  StateDTO, ToolRequest, ToolResponse,
+  AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MessageDTO, Provider, ToolRequest, ToolResponse,
 } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
@@ -15,10 +14,11 @@ import {
 import { extractUsage, type TurnUsage } from './usage.js';
 import { createRuntimeState, type RuntimeState } from './runtime.js';
 import {
-  clipLine, describeEvent, fail, firstLine, formatInbox, formatResultSummary, groupBy, handoverTask, hex, historyFacts, isTestPath,
+  clipLine, describeEvent, fail, firstLine, formatInbox, formatResultSummary, groupBy, handoverTask, hex, isTestPath,
   parseFindings, positiveInt, pushActivity, resumeText, reviewSummary, reviewTask, reworkMessage, snapshotSummary, str,
   ToolError, withRepoMutex,
 } from './helpers.js';
+import { StateService } from './state.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 
@@ -71,6 +71,7 @@ export interface BrokerDeps {
 
 export class Broker {
   private runtime: RuntimeState = createRuntimeState();
+  private stateService: StateService;
   private get backoff() { return this.runtime.backoff; }
   private get leases() { return this.runtime.leases; }
   private get waiting() { return this.runtime.waiting; }
@@ -90,6 +91,7 @@ export class Broker {
   constructor(private d: BrokerDeps) {
     this.now = d.now ?? Date.now;
     this.log = d.log ?? (() => undefined);
+    this.stateService = new StateService(d);
   }
 
   // ── settings ──────────────────────────────────────────────────────
@@ -1364,50 +1366,9 @@ export class Broker {
   }
 
   // ── state for the tab ─────────────────────────────────────────────
-  state(appSessionId: string | null, runId: string | null, beforeEvent: number | null = null, beforeMessage: number | null = null,
-    afterEvent: number | null = null, afterMessage: number | null = null): StateDTO {
-    const { store, cloudcli } = this.d;
-    const me = appSessionId ? store.agentByAppSession(appSessionId) : null;
-    const showRun = runId ?? me?.runId ?? null;
-    return {
-      setup: {
-        apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {},
-        autoRegister: store.getJson('autoRegister', true),
-      },
-      me: me?.id ?? null,
-      current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
-      runs: store.runSummaries(),
-      runsCount: store.runCount(),
-      history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
-      ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
-    };
-  }
-
-  stateVersion(appSessionId: string | null, runId: string | null) {
-    const me = appSessionId ? this.d.store.agentByAppSession(appSessionId) : null;
-    const showRun = runId ?? me?.runId ?? null;
-    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun) } : { runId: null, revision: null };
-  }
-
-  detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,
-    afterEvent: number | null = null, afterMessage: number | null = null): RunDetailDTO | null {
-    const { store } = this.d;
-    const run = store.run(runId);
-    return run
-      ? { run, agents: store.agents(runId), reviews: store.reviews(runId),
-        messages: afterMessage !== null ? store.messagesAfter(runId, afterMessage) : store.messages(runId, 200, beforeMessage),
-        gates: store.gates(runId),
-        events: afterEvent !== null ? store.eventsAfter(runId, afterEvent) : store.events(runId, 200, beforeEvent),
-        facts: historyFacts(store.factEvents(runId), run.leadAgentId) }
-      : null;
-  }
-
-  private historyCursor(runId: string, beforeEvent: number | null, beforeMessage: number | null) {
-    const messages = this.d.store.messages(runId, 200, beforeMessage);
-    const events = this.d.store.events(runId, 200, beforeEvent);
-    return { beforeMessage: messages.length === 200 ? messages[0].id : null,
-      beforeEvent: events.length === 200 ? events[0].id : null };
-  }
+  state(...args: Parameters<StateService['state']>) { return this.stateService.state(...args); }
+  stateVersion(...args: Parameters<StateService['stateVersion']>) { return this.stateService.stateVersion(...args); }
+  detail(...args: Parameters<StateService['detail']>) { return this.stateService.detail(...args); }
 
   // ── delivery ──────────────────────────────────────────────────────
   /** Schedules a delivery pass. Safe to call often. */

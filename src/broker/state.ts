@@ -1,0 +1,55 @@
+/** Read-only state/detail DTO assembly, pagination cursors, and derived history facts. */
+import type { RunDetailDTO, StateDTO } from '../shared/protocol.js';
+import type { CloudCli } from './cloudcli.js';
+import { historyFacts } from './helpers.js';
+import type { Store } from './store.js';
+
+export interface StateDeps {
+  store: Store;
+  cloudcli: CloudCli;
+  setupInfo?: () => Record<string, string>;
+}
+
+export class StateService {
+  constructor(private d: StateDeps) {}
+
+  state(appSessionId: string | null, runId: string | null, beforeEvent: number | null = null, beforeMessage: number | null = null,
+    afterEvent: number | null = null, afterMessage: number | null = null): StateDTO {
+    const { store, cloudcli } = this.d;
+    const me = appSessionId ? store.agentByAppSession(appSessionId) : null;
+    const showRun = runId ?? me?.runId ?? null;
+    return {
+      setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
+      me: me?.id ?? null,
+      current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
+      runs: store.runSummaries(), runsCount: store.runCount(),
+      history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
+      ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
+    };
+  }
+
+  stateVersion(appSessionId: string | null, runId: string | null) {
+    const me = appSessionId ? this.d.store.agentByAppSession(appSessionId) : null;
+    const showRun = runId ?? me?.runId ?? null;
+    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun) } : { runId: null, revision: null };
+  }
+
+  detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,
+    afterEvent: number | null = null, afterMessage: number | null = null): RunDetailDTO | null {
+    const { store } = this.d;
+    const run = store.run(runId);
+    return run ? {
+      run, agents: store.agents(runId), reviews: store.reviews(runId),
+      messages: afterMessage !== null ? store.messagesAfter(runId, afterMessage) : store.messages(runId, 200, beforeMessage),
+      gates: store.gates(runId),
+      events: afterEvent !== null ? store.eventsAfter(runId, afterEvent) : store.events(runId, 200, beforeEvent),
+      facts: historyFacts(store.factEvents(runId), run.leadAgentId),
+    } : null;
+  }
+
+  private historyCursor(runId: string, beforeEvent: number | null, beforeMessage: number | null) {
+    const messages = this.d.store.messages(runId, 200, beforeMessage);
+    const events = this.d.store.events(runId, 200, beforeEvent);
+    return { beforeMessage: messages.length === 200 ? messages[0].id : null, beforeEvent: events.length === 200 ? events[0].id : null };
+  }
+}
