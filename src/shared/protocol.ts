@@ -257,7 +257,8 @@ export interface HistoryCursorDTO {
 
 /** Cheap change token for a run. Clients compare it for equality; its id components only move forwards. */
 export interface StateVersionDTO {
-  revision: string;
+  runId: string | null;
+  revision: string | null;
   eventId: number;
   messageId: number;
   gateId: number;

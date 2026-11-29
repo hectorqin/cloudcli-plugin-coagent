@@ -826,6 +826,11 @@ export class Store {
       (SELECT COALESCE(MAX(id),0) FROM messages WHERE run_id = ?) message_id,
       (SELECT COALESCE(MAX(id),0) FROM gates WHERE run_id = ?) gate_id,
       (SELECT COALESCE(MAX(id),0) FROM reviews WHERE run_id = ?) review_id,
+      (SELECT COALESCE(MAX(id),0) || ':' || COALESCE(SUM(ended_at IS NULL),0) || ':' ||
+        COALESCE(SUM(usage_kind='turn'),0) || ':' || COALESCE(SUM(duration_ms),0) || ':' || COALESCE(SUM(context_tokens),0) || ':' ||
+        COALESCE(SUM(context_window),0) || ':' || COALESCE(SUM(input_tokens),0) || ':' ||
+        COALESCE(SUM(output_tokens),0) || ':' || COALESCE(MAX(ended_at),'') FROM turns WHERE run_id = ?) turn_state,
+      (SELECT COALESCE(SUM(ended_at IS NULL),0) FROM turns WHERE run_id = ?) open_turns,
       (SELECT COUNT(*) || ':' || COALESCE(SUM(attempts),0) || ':' ||
         COALESCE(SUM(delivery_state='queued'),0) || ':' || COALESCE(SUM(delivery_state='dispatching'),0) || ':' ||
         COALESCE(SUM(delivery_state='delivered'),0) || ':' || COALESCE(SUM(delivery_state='cancelled'),0)
@@ -834,10 +839,12 @@ export class Store {
         COALESCE(SUM(status='rejected'),0) || ':' || COALESCE(SUM(status='failed'),0) FROM gates WHERE run_id = ?) gate_state,
       (SELECT COUNT(*) || ':' || COALESCE(SUM(status='pending'),0) || ':' || COALESCE(SUM(status='running'),0) || ':' ||
         COALESCE(SUM(status='passed'),0) || ':' || COALESCE(SUM(status='blocked'),0) || ':' || COALESCE(SUM(status='failed'),0)
-        FROM reviews WHERE run_id = ?) review_state`).get(runId, runId, runId, runId, runId, runId, runId) as Row;
+        FROM reviews WHERE run_id = ?) review_state`).get(runId, runId, runId, runId, runId, runId, runId, runId, runId) as Row;
     const parts = (this.db.prepare(`SELECT id || ':' || status || ':' || COALESCE(resume_at,'') AS value
       FROM agents WHERE run_id = ? ORDER BY id`).all(runId) as Row[]).map((r) => String(r.value));
-    parts.push(String(ids.message_state), String(ids.gate_state), String(ids.review_state));
+    parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state));
+    // Open-turn duration is derived from the clock rather than a stored column, so let it tick once per second.
+    if (Number(ids.open_turns) > 0) parts.push(`clock:${Math.floor(this.now().getTime() / 1000)}`);
     const run = this.db.prepare("SELECT status || ':' || plan_status || ':' || COALESCE(ending_at,'') AS value FROM runs WHERE id = ?")
       .get(runId) as Row | undefined;
     parts.push(String(run?.value ?? 'missing'));

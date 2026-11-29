@@ -71,7 +71,7 @@ describe('large timeline controls', () => {
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async (_method, path) => {
       calls.push(path);
-      return path.startsWith('state/version') ? { revision: '1.1.0.0.x' } : state();
+      return path.startsWith('state/version') ? { runId: 'r', revision: '1.1.0.0.x' } : state();
     }));
     await vi.advanceTimersByTimeAsync(0);
     expect(calls.filter((p) => /^state\?/.test(p))).toHaveLength(1);
@@ -87,10 +87,92 @@ describe('large timeline controls', () => {
     const calls: string[] = [];
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async (_method, path) => { calls.push(path); return path.startsWith('state/version')
-      ? { revision: '1.1.0.0.x' } : state(); }));
+      ? { runId: 'r', revision: '1.1.0.0.x' } : state(); }));
     await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(10_000);
     expect(calls.filter((p) => p.startsWith('state/version'))).toHaveLength(1);
+  });
+
+  it('falls through when the session resolves to a newer run', async () => {
+    vi.useFakeTimers();
+    const old = state(detail(), 'old-revision');
+    const nextDetail = detail();
+    nextDetail.run = { ...nextDetail.run, id: 'r-new' };
+    const next = state(nextDetail, 'new-revision');
+    let full = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      if (path.startsWith('state/version')) return { runId: 'r-new', revision: 'new-revision' };
+      return full++ === 0 ? old : next;
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    expect(container.textContent).toContain('Run r');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.textContent).toContain('Run r-new');
+    expect(full).toBe(2);
+  });
+
+  it('preserves focused end options and filter text across background state changes', async () => {
+    vi.useFakeTimers();
+    let revision = 'one';
+    const current = detail();
+    current.agents[1].worktreePath = '/repo-wt';
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => path.startsWith('state/version')
+      ? { runId: 'r', revision } : state(current, revision)));
+    await vi.advanceTimersByTimeAsync(0);
+    container.querySelector<HTMLButtonElement>('[data-act="end"]')!.click();
+    const option = container.querySelector<HTMLInputElement>('[data-end-option="worktrees"]')!;
+    option.click(); option.focus();
+    revision = 'two';
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.querySelector('[data-end-option="worktrees"]')).toBe(option);
+    expect(option.checked).toBe(true);
+
+    option.blur();
+    const filter = container.querySelector<HTMLInputElement>('[data-filter="text"]')!;
+    filter.value = 'active'; filter.dispatchEvent(new Event('input', { bubbles: true }));
+    const focused = container.querySelector<HTMLInputElement>('[data-filter="text"]')!;
+    expect(document.activeElement).toBe(focused);
+    revision = 'three';
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.querySelector('[data-filter="text"]')).toBe(focused);
+    expect(focused.value).toBe('active');
+  });
+
+  it('clears a stale error when the following revision is unchanged', async () => {
+    vi.useFakeTimers();
+    let versionCalls = 0, fullCalls = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      if (path.startsWith('state/version')) return { runId: 'r', revision: ++versionCalls === 1 ? 'changed' : 'one' };
+      if (++fullCalls === 2) throw new Error('broker restarted');
+      return state(detail(), 'one');
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.textContent).toContain('broker restarted');
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.textContent).not.toContain('broker restarted');
+  });
+
+  it('re-enables revision checks after a transient endpoint failure', async () => {
+    vi.useFakeTimers();
+    let transient = true, versions = 0, fulls = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      if (path.startsWith('state/version')) {
+        versions++;
+        if (transient) { transient = false; throw new Error('temporary'); }
+        return { runId: 'r', revision: 'one' };
+      }
+      fulls++;
+      return state(detail(), 'one');
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(4_000);
+    expect(versions).toBe(2);
+    expect(fulls).toBe(2);
   });
 
   it('keeps a 60-agent, 2k-event fixture compact and renders within the DOM budget', async () => {

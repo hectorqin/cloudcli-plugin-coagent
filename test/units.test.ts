@@ -126,7 +126,8 @@ describe('provider skill registration', () => {
 describe('state revision', () => {
   it('tracks monotonic row ids and in-place agent status changes', () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-revision-'));
-    const store = new Store(path.join(tmp, 'db.sqlite'));
+    let now = Date.parse('2026-11-29T00:00:00Z');
+    const store = new Store(path.join(tmp, 'db.sqlite'), () => new Date(now));
     try {
       store.createRun('r', 'lead', '/repo');
       store.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
@@ -140,6 +141,15 @@ describe('state revision', () => {
       const status = store.stateVersion('r');
       expect(status).toMatchObject({ eventId: 1, messageId: 1 });
       expect(status.revision).not.toBe(rows.revision);
+      const turn = store.startTurn('lead', 'r');
+      const opened = store.stateVersion('r');
+      expect(opened.revision).not.toBe(status.revision);
+      store.setTurnUsage(turn, { kind: 'turn', contextTokens: 100, contextWindow: 200, inputTokens: 50,
+        outputTokens: 25, cacheReadTokens: null, cacheCreationTokens: null });
+      const usage = store.stateVersion('r');
+      expect(usage.revision).not.toBe(opened.revision);
+      now += 2_000;
+      expect(store.stateVersion('r').revision).not.toBe(usage.revision);
     } finally { store.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
   });
 });

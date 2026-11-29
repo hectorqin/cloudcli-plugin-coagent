@@ -1447,8 +1447,10 @@ export class Broker {
     };
   }
 
-  stateVersion(runId: string) {
-    return this.d.store.stateVersion(runId);
+  stateVersion(appSessionId: string | null, runId: string | null) {
+    const me = appSessionId ? this.d.store.agentByAppSession(appSessionId) : null;
+    const showRun = runId ?? me?.runId ?? null;
+    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun) } : { runId: null, revision: null };
   }
 
   detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,

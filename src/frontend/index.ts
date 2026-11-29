@@ -147,14 +147,22 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     try {
       if (!force && versionChecks && loadedRun && state?.revision) {
         try {
-          const version = await api.rpc('GET', `state/version?run=${encodeURIComponent(loadedRun)}`) as { revision?: unknown };
-          if (typeof version.revision === 'string' && version.revision === state.revision) return;
+          const versionQuery = new URLSearchParams();
+          if (selectedRun) versionQuery.set('run', selectedRun);
+          else if (ctx.session?.id) versionQuery.set('session', ctx.session.id);
+          else versionQuery.set('run', loadedRun);
+          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown };
+          if (version.runId === state.current?.run.id && typeof version.revision === 'string' && version.revision === state.revision) {
+            if (error) { error = ''; render(); }
+            return;
+          }
         } catch {
-          // During an upgrade a new tab can briefly talk to an older broker.
+          // Fall through to full state. A successful response below re-enables checks on a new broker.
           versionChecks = false;
         }
       }
       const next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      versionChecks = typeof next.revision === 'string';
       error = '';
       const json = JSON.stringify(next);
       if (!force && json === lastJson) return;
@@ -247,11 +255,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     };
   }
 
-  function render() {
+  function render(interactive = false) {
     // Never re-render under the user's cursor; the next poll after blur catches up.
     const active = document.activeElement;
-    if (active && root.contains(active) && /^(TEXTAREA|INPUT)$/.test(active.tagName)
-      && (active as HTMLElement).dataset.draft !== undefined) return;
+    if (!interactive && active && root.contains(active) && /^(TEXTAREA|INPUT|SELECT)$/.test(active.tagName)) return;
     const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
     const keepTop = container.scrollTop;
     const scroller = root.querySelector<HTMLElement>('.scroll');
@@ -814,7 +821,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const filter = el.dataset.filter as 'provider' | 'role' | 'text' | undefined;
     if (!filter) return;
     filters[filter] = el.value;
-    render();
+    render(true);
     if (filter === 'text') {
       const input = root.querySelector<HTMLInputElement>('[data-filter="text"]');
       input?.focus();
