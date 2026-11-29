@@ -22,6 +22,8 @@ import { StateService } from './state.js';
 import { DeliveryService } from './delivery.js';
 import { ReviewService } from './review.js';
 import { MergeService } from './merge.js';
+import { LifecycleService } from './lifecycle.js';
+import { TurnService } from './turns.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 
@@ -78,6 +80,8 @@ export class Broker {
   private deliveryService: DeliveryService;
   private reviewService: ReviewService;
   private mergeService: MergeService;
+  private lifecycleService: LifecycleService;
+  private turnService: TurnService;
   private get backoff() { return this.runtime.backoff; }
   private get leases() { return this.runtime.leases; }
   private get waiting() { return this.runtime.waiting; }
@@ -103,6 +107,10 @@ export class Broker {
     this.reviewService = new ReviewService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
       call: (name, args) => (this as any)[name](...args) });
     this.mergeService = new MergeService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
+      call: (name, args) => (this as any)[name](...args) });
+    this.lifecycleService = new LifecycleService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
+      call: (name, args) => (this as any)[name](...args) });
+    this.turnService = new TurnService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
       call: (name, args) => (this as any)[name](...args) });
   }
 
@@ -130,6 +138,35 @@ export class Broker {
   gateDiff(...args: any[]) { return (this.mergeService.gateDiff as any)(...args); }
   private withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T> { return this.mergeService.withLeadRepo(lead, fn); }
   deleteMergedBranches(...args: any[]) { return (this.mergeService.deleteMergedBranches as any)(...args); }
+  userMessage(...args: any[]) { return (this.lifecycleService.userMessage as any)(...args); }
+  private workerInFlight(...args: any[]) { return (this.lifecycleService.workerInFlight as any)(...args); }
+  private holdsSlot(...args: any[]) { return (this.lifecycleService.holdsSlot as any)(...args); }
+  private slotHolders(runId: string, except?: string): AgentDTO[] { return this.lifecycleService.slotHolders(runId, except); }
+  private slotWait(...args: any[]) { return (this.lifecycleService.slotWait as any)(...args); }
+  private resume(...args: any[]) { return (this.lifecycleService.resume as any)(...args); }
+  private pausedWait(...args: any[]) { return (this.lifecycleService.pausedWait as any)(...args); }
+  private pause(...args: any[]) { return (this.lifecycleService.pause as any)(...args); }
+  resumeWorker(...args: any[]) { return (this.lifecycleService.resumeWorker as any)(...args); }
+  cancelAutoResume(...args: any[]) { return (this.lifecycleService.cancelAutoResume as any)(...args); }
+  private resumeDue(...args: any[]) { return (this.lifecycleService.resumeDue as any)(...args); }
+  endAgent(...args: any[]) { return (this.lifecycleService.endAgent as any)(...args); }
+  private handoffAgent(...args: any[]) { return (this.lifecycleService.handoffAgent as any)(...args); }
+  private removeAgentWorktree(...args: any[]) { return (this.lifecycleService.removeAgentWorktree as any)(...args); }
+  private processing(...args: any[]) { return (this.lifecycleService.processing as any)(...args); }
+  private uniqueId(prefix: string, taken: (id: string) => boolean): string { return this.lifecycleService.uniqueId(prefix, taken); }
+  endRun(...args: any[]) { return (this.lifecycleService.endRun as any)(...args); }
+  private finishStop(...args: any[]) { return (this.lifecycleService.finishStop as any)(...args); }
+  private retryStalledStops(...args: any[]) { return (this.lifecycleService.retryStalledStops as any)(...args); }
+  private runOpen(...args: any[]) { return (this.lifecycleService.runOpen as any)(...args); }
+  private stopRun(...args: any[]) { return (this.lifecycleService.stopRun as any)(...args); }
+  private removeRunWorktrees(...args: any[]) { return (this.lifecycleService.removeRunWorktrees as any)(...args); }
+  private stillWorking(...args: any[]) { return (this.lifecycleService.stillWorking as any)(...args); }
+  private endedRunAnswer(...args: any[]) { return (this.lifecycleService.endedRunAnswer as any)(...args); }
+  recordWorkspaceEvent(...args: any[]) { return (this.lifecycleService.recordWorkspaceEvent as any)(...args); }
+  recover(): Promise<{ interrupted: string[]; detached: string[]; requeued: number[] }> { return this.turnService.recover(); }
+  private checkDetached(...args: any[]) { return (this.turnService.checkDetached as any)(...args); }
+  private parentSessionFor(...args: any[]) { return (this.turnService.parentSessionFor as any)(...args); }
+  private runTurn(...args: any[]) { return (this.turnService.runTurn as any)(...args); }
 
   // ── settings ──────────────────────────────────────────────────────
   roleProviders(): Record<string, Provider> {
@@ -568,137 +605,36 @@ export class Broker {
   // ── user actions from the tab ─────────────────────────────────────
 
 
-  userMessage(agentId: string, body: string) {
-    const { store } = this.d;
-    const cleanBody = str(body, 'body');
-    const a = store.agent(agentId) ?? fail(`No agent ${agentId}`);
-    if (!this.runOpen(a.runId)) fail('This run has ended.', 409);
-    const { wait } = this.queueMessage(a, null, cleanBody);
-    this.kick();
-    return wait;
-  }
 
   // ── worker slots ──────────────────────────────────────────────────
   /** Includes turns owned by this process and turns found running after recovery. */
-  private workerInFlight(agentId: string): boolean {
-    return this.d.store.busy.has(agentId) || this.dispatches.has(agentId) || this.detached.has(agentId);
-  }
 
   /**
    * Whether a worker takes one of the MAX_WORKERS slots: it is working (or its turn outlived a restart), it is
    * interrupted or paused (it will continue), it has work queued or in flight, or it is a writer whose unmerged worktree could still be merged.
    * Finished read-only workers without pending messages, and ended/merged workers, hold none.
    */
-  private holdsSlot(a: AgentDTO, countPending = true): boolean {
-    if (a.role === 'lead' || GONE.has(a.status)) return false;
-    if (a.busy || this.detached.has(a.id) || ['starting', 'running', 'interrupted', 'paused'].includes(a.status)) return true;
-    if (a.branch && a.worktreePath) return true;
-    return countPending && this.d.store.pendingCount(a.id) > 0;
-  }
-  private slotHolders(runId: string, except?: string): AgentDTO[] {
-    return this.d.store.agents(runId).filter((x) => x.id !== except && this.holdsSlot(x));
-  }
   /** Rework for a worker that holds no slot needs a free one; null when it can be delivered as usual. */
-  private slotWait(a: AgentDTO): string | null {
-    if (a.role === 'lead' || this.holdsSlot(a, false)) return null;
-    const used = this.slotHolders(a.runId, a.id);
-    if (used.length < MAX_WORKERS) return null;
-    return `All ${MAX_WORKERS} worker slots are in use (${used.map((x) => x.id).join(', ')}), so ${a.id} only starts on it `
-      + 'once one frees up (merge or end_agent a worker). The message stays queued until then.';
-  }
 
   /** A message to an interrupted worker is the decision to continue it in its session. */
-  private resume(a: AgentDTO) {
-    if (a.status !== 'interrupted') return;
-    this.d.store.updateAgent(a.id, { status: 'idle' });
-    this.d.store.addEvent(a.runId, a.id, 'recovered', { status: 'resumed' });
-  }
 
   /** A message to a paused worker waits for its resume. null when it is not paused. */
-  private pausedWait(a: AgentDTO): string | null {
-    if (a.status !== 'paused') return null;
-    return `${a.id} is paused by a provider ${a.pauseReason ?? 'limit'} until ${a.resumeAt ? formatUtc(Date.parse(a.resumeAt)) : 'its quota resets'}; `
-      + 'the message is delivered when it resumes in its session.';
-  }
 
   /**
    * A worker's turn failed on a provider usage/rate limit: pause it until the quota resets (or the configured backoff)
    * instead of marking it failed. `nudge`: CloudCLI had accepted the turn, so the resume must tell it that the turn was
    * cut off. Messages carried by a turn that was never accepted are back in the queue and are simply delivered then.
    */
-  private pause(agent: AgentDTO, hit: QuotaHit, error: string, nudge: boolean) {
-    const { store } = this.d;
-    // Defense in depth: only a finite reset within MAX_PAUSE_MS is used; anything else gets the configured backoff.
-    const usable = hit.resetAt !== null && Number.isFinite(hit.resetAt) && hit.resetAt > this.now() && hit.resetAt - this.now() <= MAX_PAUSE_MS;
-    const guessed = !usable;
-    const at = usable ? hit.resetAt! : this.now() + this.quotaBackoffMinutes() * 60_000;
-    const resumeAt = new Date(at).toISOString();
-    const lead = store.run(agent.runId)!.leadAgentId;
-    store.transaction(() => {
-      store.pauseAgent(agent.id, resumeAt, hit.reason, nudge, error);
-      store.addEvent(agent.runId, agent.id, 'paused', { reason: hit.reason, resumeAt, guessed, error });
-      store.addMessage(agent.runId, null, lead, 'system',
-        `${agent.id} paused (${hit.reason}), auto-resume at ${formatUtc(at)}${guessed
-          ? ` (the error gives no reset time, so the broker retries after ${this.quotaBackoffMinutes()} min)` : ''}.\n`
-        + `Provider error: ${error}\n`
-        + `It keeps its worker slot and resumes in its own session; messages to it are delivered then. Usually just `
-        + `call wait_for_agents again. To continue now on another provider, call handoff_agent; or end_agent it.`);
-    });
-    this.backoff.delete(agent.id);
-    this.log('worker paused', { runId: agent.runId, agentId: agent.id, reason: hit.reason, resumeAt });
-  }
 
   /**
    * Continues a paused, failed or interrupted worker in its own session (tick() for a due pause, or the user's Resume
    * button). It goes idle and, when it was cut off mid-turn, gets one resume message. That message is an ordinary
    * delivery: never repeated, and if this turn hits the limit again the worker is paused again with a fresh time.
    */
-  resumeWorker(agentId: string, by: 'auto' | 'user'): string {
-    const { store } = this.d;
-    const a = store.agent(agentId) ?? fail(`No agent ${agentId}`, 404);
-    if (!this.runOpen(a.runId)) fail('This run has ended.', 409);
-    if (a.role === 'lead') fail('The lead cannot be resumed this way.', 400);
-    if (!RESUMABLE.has(a.status)) fail(`${a.id} is ${a.status}; only paused, failed or interrupted workers can be resumed.`, 409);
-    if (this.workerInFlight(a.id) || this.handingOff.has(a.id)) fail(`${a.id} is busy; try again when its turn is over.`, 409);
-    const reason = a.status === 'paused' ? a.pauseReason ?? 'provider limit'
-      : a.status === 'interrupted' ? 'interrupted' : `error: ${clipLine(a.lastError ?? 'unknown error', 200)}`;
-    const nudge = a.status !== 'paused' || store.pauseNudge(a.id);
-    store.transaction(() => {
-      store.clearPause(a.id, 'idle');
-      if (nudge) store.addMessage(a.runId, null, a.id, 'system', resumeText(a, reason));
-      store.addEvent(a.runId, a.id, 'resumed', { by, from: a.status, reason, nudge });
-    });
-    this.backoff.delete(a.id);
-    this.deliver(a.id);
-    return `Resumed ${a.id} in its own session${nudge ? '' : ' (its queued messages are delivered now)'}.`;
-  }
 
   /** The user cancelled a paused worker's auto-resume: it becomes interrupted and the lead decides. */
-  cancelAutoResume(agentId: string): string {
-    const { store } = this.d;
-    const a = store.agent(agentId) ?? fail(`No agent ${agentId}`, 404);
-    if (!this.runOpen(a.runId)) fail('This run has ended.', 409);
-    if (a.status !== 'paused') fail(`${a.id} is ${a.status}, not paused.`, 409);
-    const lead = store.run(a.runId)!.leadAgentId;
-    store.transaction(() => {
-      store.clearPause(a.id, 'interrupted');
-      store.addEvent(a.runId, a.id, 'resume_cancelled', { by: 'user', reason: a.pauseReason });
-      store.addMessage(a.runId, null, lead, 'system',
-        `The user cancelled the auto-resume of ${a.id} (paused by a provider ${a.pauseReason ?? 'limit'}). It is now `
-        + 'interrupted and waits for you: send_message it to continue in its session, handoff_agent it to another '
-        + 'provider, or end_agent it.');
-    });
-    this.kick();
-    return `Cancelled the auto-resume of ${a.id}; the lead was told.`;
-  }
 
   /** tick(): resumes every paused worker whose time has come (never in a run that is ending or ended). */
-  private resumeDue() {
-    for (const { id, runId } of this.d.store.pausedDue(new Date(this.now()))) {
-      if (!this.runOpen(runId) || this.workerInFlight(id) || this.handingOff.has(id)) continue;
-      try { this.resumeWorker(id, 'auto'); } catch (e) { this.log('auto-resume failed', { runId, agentId: id, error: e }); }
-    }
-  }
 
   /** Opens one immutable review round and starts its purpose-built read-only reviewer. */
 
@@ -707,58 +643,6 @@ export class Broker {
    * Ends one worker (lead tool `end_agent`, or the user from the tab): it stops receiving messages and frees its
    * slot. Its worktree is only deleted when asked; its branch is always kept. `by` null = the user.
    */
-  async endAgent(agentId: string, removeWorktree: boolean, by: string | null): Promise<string> {
-    const { store } = this.d;
-    const check = () => {
-      const w = store.agent(agentId) ?? fail(`No agent ${agentId}`);
-      const run = store.run(w.runId)!;
-      if (!this.runOpen(run.id)) fail('This run has ended.');
-      if (w.id === run.leadAgentId) fail('The lead cannot be ended this way; end the run instead.');
-      if (GONE.has(w.status)) fail(`${w.id} is already ${w.status}.`);
-      if (store.busy.has(w.id)) fail(`${w.id} is in the middle of a turn; wait for it to finish, then end it.`);
-      if (this.handingOff.has(w.id)) fail(`${w.id} is being handed off right now.`);
-      return { w, run };
-    };
-    const first = check();
-    if (removeWorktree && first.w.worktreePath) {
-      // Never delete a worktree a session may still be writing to (e.g. a turn that outlived a broker restart).
-      // Asked outside the repository lock: a slow CloudCLI must not hold up merges.
-      const processing = await this.processing(first.w);
-      if (processing !== false) {
-        fail(`Cannot delete the worktree of ${first.w.id}: ${processing ? 'its session is still running a turn in CloudCLI'
-          : 'CloudCLI cannot confirm that its session is idle'}. End it without remove_worktree, or retry later.`);
-      }
-    }
-    const lead = store.agent(first.run.leadAgentId)!;
-    // Serialized with merge approval and request_merge on this repository, and re-checked under the lock.
-    return this.withLeadRepo(lead, async () => {
-      const { w, run } = check();
-      // Stop barrier: from here on (no await until it is persisted) nothing can start a new turn for it.
-      let cancelled = 0;
-      store.transaction(() => {
-        const gate = store.pendingGate(run.id, 'merge', w.id);
-        if (gate && store.decideGate(gate.id, 'rejected', `${w.id} was ended`)) {
-          store.addEvent(run.id, by, 'gate_decided', { gate: gate.id, kind: 'merge', subject: w.id, status: 'rejected', comment: 'worker ended' });
-        }
-        store.clearPause(w.id, 'ended'); // also cancels a pending auto-resume
-        this.failActiveReviewer(w.id, `${w.id} was ended`);
-        cancelled = store.cancelQueued(w.id);
-        store.addEvent(run.id, w.id, 'agent_ended', {
-          by: by ?? 'user', removeWorktree, cancelled, ...(w.status === 'paused' ? { cancelledResume: true } : {}),
-        });
-        if (by === null) {
-          store.addMessage(run.id, null, run.leadAgentId, 'system',
-            `The user ended ${w.id}. It no longer receives messages and no longer counts as a worker.`);
-        }
-      });
-      this.detached.delete(w.id);
-      if (by === null) this.kick();
-      const cleanup = removeWorktree && w.worktreePath ? await this.removeAgentWorktree(w, lead)
-        : w.worktreePath ? ` Its worktree ${w.worktreePath} and branch ${w.branch} are kept (not merged).` : '';
-      const dropped = cancelled ? ` ${cancelled} undelivered message(s) to it were cancelled.` : '';
-      return `Ended ${w.id}; its worker slot is free.${dropped}${cleanup}`;
-    });
-  }
 
   /** Frees a read-only worker only after report_result was accepted and its turn is no longer running. */
 
@@ -775,155 +659,11 @@ export class Broker {
    * Then, in one transaction: the old worker ends (worktree and branch kept, slot freed, queued messages cancelled,
    * pending merge gate rejected) and the new one is created with a hand-over task. Event `handoff` {from, to, provider}.
    */
-  private async handoffAgent(runId: string, lead: AgentDTO, wid: string, provider: Provider, note: string | null): Promise<string> {
-    const { store, git } = this.d;
-    if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
-    const check = (mine = false) => {
-      const w = store.agent(wid);
-      if (!w || w.runId !== runId) return fail(`No worker "${wid}" in this run.`);
-      if (w.id === lead.id) fail('The lead cannot be handed off.');
-      if (!this.runOpen(runId)) fail('This run has ended.');
-      if (GONE.has(w.status)) fail(`${wid} is ${w.status}; there is nothing to hand off.`);
-      if (this.workerInFlight(wid) || w.status === 'running') {
-        fail(`${wid} is in the middle of a turn; wait for it to finish (or fail or pause), then hand it off.`);
-      }
-      if (!mine && this.handingOff.has(wid)) fail(`${wid} is already being handed off.`);
-      if (!READONLY_ROLES.has(w.role) && (!w.branch || !w.worktreePath)) fail(`${wid} has no worktree to hand off.`);
-      return w;
-    };
-    check();
-    // CloudCLI may still run a turn this process does not know about (e.g. started from its own tab). The same policy
-    // as deleting a worktree: only a session CloudCLI confirms idle, or one that never ran, may be handed off, because
-    // a running session could keep writing the old worktree after the snapshot.
-    const idleOrWhy = async (w: AgentDTO): Promise<string | null> => {
-      const processing = await this.processing(w);
-      if (processing === false) return null;
-      return processing
-        ? `${wid}'s session is still running a turn in CloudCLI; wait until it is idle, then hand it off.`
-        : `CloudCLI cannot confirm that ${wid}'s session is idle (this host has no session-status endpoint, or the query `
-          + 'failed), and a running session could keep writing its worktree after the copy. Install the CoAgent CloudCLI '
-          + 'fork (it adds session status), or retry once CloudCLI answers; to continue without a handoff, send_message '
-          + `${wid} or end_agent it and spawn_agent a replacement yourself.`;
-    };
-    const busy = await idleOrWhy(check());
-    if (busy) fail(busy);
-    const old = check(); // re-checked after the await; from here until the end no turn can start for it
-    this.handingOff.add(wid);
-    let out: { id: string; cwd: string; branch: string | null; snap: WorkingTreeSnapshot | null; gate: number | null; carriedMessages: number };
-    try {
-      out = await this.withLeadRepo(lead, async () => {
-        check(true);
-        const id = this.uniqueId(old.role, (x) => !!store.agent(x));
-        let snap: WorkingTreeSnapshot | null = null;
-        let worktreePath: string | null = null;
-        let branch: string | null = null;
-        if (!READONLY_ROLES.has(old.role)) {
-          try { snap = await git.snapshotWorkingTree(old.worktreePath!); } catch (e) {
-            fail(`Handoff refused: cannot capture the worktree of ${wid} (${old.worktreePath}): ${firstLine(e)}. Nothing was changed.`);
-          }
-          try {
-            ({ worktreePath, branch } = await git.createWorktree(lead.cwd, runId, id, snap!.head));
-          } catch (e) {
-            fail(`Could not create a worktree for the new ${old.role}: ${firstLine(e)}. Nothing was changed.`);
-          }
-          try { await git.restoreWorkingTree(worktreePath!, snap!); } catch (e) {
-            await git.discardWorktree(lead.cwd, worktreePath!, branch!);
-            fail(`Handoff aborted: carrying over the uncommitted changes of ${wid} failed (${firstLine(e)}). `
-              + `Nothing was changed; ${wid} and its worktree ${old.worktreePath} are untouched.`);
-          }
-        }
-        // Asked again now that the copy exists: a turn started meanwhile (outside this broker) may have written after
-        // the snapshot. Bounded by the session-status timeout, so the repository lock is not held for long.
-        const late = await idleOrWhy(old);
-        if (late) {
-          if (worktreePath) await git.discardWorktree(lead.cwd, worktreePath, branch!);
-          fail(`Handoff aborted, nothing was changed: ${late}`);
-        }
-        const cwd = worktreePath ?? lead.cwd;
-        try {
-          return store.transaction(() => {
-            const cur = check(true);
-            const undelivered = store.undelivered(cur.id);
-            const pending = store.pendingGate(runId, 'merge', cur.id);
-            const gate = pending && store.decideGate(pending.id, 'rejected', `${cur.id} was handed off to ${id}`) ? pending.id : null;
-            if (gate !== null) {
-              store.addEvent(runId, lead.id, 'gate_decided', { gate, kind: 'merge', subject: cur.id, status: 'rejected', comment: `handed off to ${id}` });
-            }
-            store.clearPause(cur.id, 'ended');
-            const reviewerReview = store.reviewForReviewer(cur.id);
-            if (reviewerReview) this.failActiveReviewer(cur.id, `${cur.id} was handed off`);
-            const subjectReview = store.latestReview(runId, cur.id);
-            if (subjectReview && (subjectReview.status === 'pending' || subjectReview.status === 'running')) {
-              store.addMessage(runId, null, lead.id, 'system',
-                `${cur.id} was handed off while review round ${subjectReview.round} is still ${subjectReview.status}. `
-                + `Carry any findings forward to ${id}, then request a fresh review of the new worker HEAD.`);
-            }
-            const cancelled = store.cancelQueued(cur.id);
-            store.addEvent(runId, cur.id, 'agent_ended', { by: lead.id, removeWorktree: false, cancelled, handoff: id });
-            const used = this.slotHolders(runId);
-            if (used.length >= MAX_WORKERS) {
-              fail(`Worker limit reached (${MAX_WORKERS} in use: ${used.map((x) => `${x.id} ${x.status}`).join(', ')}). `
-                + 'Merge or end_agent a worker first. Nothing was changed.');
-            }
-            const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch });
-            store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task });
-            store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
-            store.addEvent(runId, cur.id, 'handoff', { from: cur.id, to: id, provider, carried: snap?.changed.length ?? 0 });
-            store.addMessage(runId, lead.id, id, 'message', task);
-            return { id, cwd, branch, snap, gate, carriedMessages: undelivered.length };
-          });
-        } catch (e) {
-          if (worktreePath) await git.discardWorktree(lead.cwd, worktreePath, branch!);
-          throw e;
-        }
-      });
-    } finally {
-      this.handingOff.delete(wid);
-    }
-    this.detached.delete(wid);
-    this.backoff.delete(wid);
-    this.deliver(out.id);
-    this.kick();
-    const { id, cwd, branch, snap, gate, carriedMessages } = out;
-    const carried = snap
-      ? ` Its worktree starts at ${wid}'s HEAD ${snap.head.slice(0, 10)}${snap.changed.length
-        ? `, with its ${snap.changed.length} uncommitted path(s) carried over (verified identical)` : ' (it had no uncommitted changes)'}.`
-      : '';
-    return `Handed ${wid} off to ${id} (role ${old.role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}.${carried} `
-      + `${wid} is ended and frees its slot${old.worktreePath ? `; its worktree ${old.worktreePath} and branch ${old.branch} are kept` : ''}.`
-      + `${gate !== null ? ` Its pending merge request (gate #${gate}) was rejected; request_merge ${id} when it reports.` : ''}`
-      + `${carriedMessages ? ` ${carriedMessages} undelivered message(s) to ${wid} were included in the hand-over.` : ''}`
-      + ' Call wait_for_agents.';
-  }
 
   /** endAgent's worktree removal (caller holds the lead repository lock). Returns the sentence for the reply. */
-  private async removeAgentWorktree(w: AgentDTO, lead: AgentDTO): Promise<string> {
-    if (this.workerInFlight(w.id)) return ` Its worktree ${w.worktreePath} was kept: ${w.id} is still running.`;
-    try {
-      if (!w.branch) throw new Error(`${w.worktreePath} has no recorded branch; it was left in place`);
-      await this.d.git.removeOwnedWorktree(lead.cwd, w.worktreePath!, w.branch);
-      this.d.store.updateAgent(w.id, { worktreePath: null });
-      return ` Deleted its worktree; branch ${w.branch} is kept.`;
-    } catch (e) {
-      this.log('worktree remove failed', { runId: w.runId, agentId: w.id, error: e });
-      return ` It is ended, but deleting its worktree ${w.worktreePath} failed: ${(e as Error).message.split('\n')[0]}.`;
-    }
-  }
 
   /** Whether the agent's CloudCLI session is running a turn. false also when it never had a session or a turn. */
-  private async processing(a: AgentDTO): Promise<boolean | null> {
-    const sid = a.appSessionId ?? a.providerSessionId;
-    if (!sid) return this.d.store.everDispatched(a.id) ? null : false;
-    return (await this.d.cloudcli.sessionStatus(sid)).processing;
-  }
 
-  private uniqueId(prefix: string, taken: (id: string) => boolean): string {
-    for (let i = 0; i < 20; i++) {
-      const id = `${prefix}-${hex(3)}`;
-      if (!taken(id)) return id;
-    }
-    return fail(`could not allocate a unique id for ${prefix}`);
-  }
 
   /**
    * Ends a run (the user, from the tab):
@@ -935,115 +675,17 @@ export class Broker {
    *     asked outside the lock) and, re-checked under the lock, the path is still that agent's worktree of the lead
    *     repository. Anything else is kept and returned. Calling endRun again on an ended run retries this step.
    */
-  async endRun(runId: string, removeWorktrees: boolean): Promise<{ failedWorktrees: FailedWorktree[] }> {
-    const { store } = this.d;
-    const run = store.run(runId) ?? fail(`No run ${runId}`);
-    const lead = store.agent(run.leadAgentId)!;
-    this.endRunsInProgress.set(run.id, (this.endRunsInProgress.get(run.id) ?? 0) + 1);
-    try {
-      store.markEnding(run.id);
-      const stopped = await this.withLeadRepo(lead, async () => this.stopRun(run.id));
-      const failedWorktrees = removeWorktrees ? await this.removeRunWorktrees(run.id, lead) : [];
-      if (stopped || !store.hasEvent(run.id, 'run_ended')) {
-        store.addEvent(run.id, null, 'run_ended', failedWorktrees.length ? { removeWorktrees, failedWorktrees } : { removeWorktrees });
-      }
-      if (failedWorktrees.length) this.log('run worktrees kept', { runId: run.id, failedWorktrees });
-      return { failedWorktrees };
-    } finally {
-      const left = (this.endRunsInProgress.get(run.id) ?? 1) - 1;
-      if (left > 0) this.endRunsInProgress.set(run.id, left); else this.endRunsInProgress.delete(run.id);
-    }
-  }
 
   /** Completes a stop that endRun persisted but did not finish (restart, or an endRun that died). ending_at stays. */
-  private finishStop(runId: string, data: Record<string, unknown>) {
-    this.stopRun(runId);
-    if (!this.d.store.hasEvent(runId, 'run_ended')) this.d.store.addEvent(runId, null, 'run_ended', data);
-  }
 
   /** tick(): a run marked ending for ENDING_RETRY_MS with no endRun in progress here gets its stop finished. */
-  private retryStalledStops() {
-    const { store } = this.d;
-    for (const { runId, ageMs } of store.endingRuns()) {
-      if (ageMs < ENDING_RETRY_MS || this.endRunsInProgress.has(runId) || this.finishing.has(runId)) continue;
-      const run = store.run(runId);
-      const lead = run && store.agent(run.leadAgentId);
-      if (!lead) continue;
-      this.finishing.add(runId);
-      this.log('finishing a stalled run stop', { runId, ageMs });
-      this.track(this.withLeadRepo(lead, async () => this.finishStop(runId, { recovered: true, retried: true }))
-        .catch((e) => this.log('stalled stop failed', { runId, error: e }))
-        .finally(() => this.finishing.delete(runId)));
-    }
-  }
 
   /** Whether turns, spawns, gate decisions and merges may still happen in this run. */
-  private runOpen(runId: string): boolean {
-    const run = this.d.store.run(runId);
-    return !!run && run.status === 'active' && !run.ending;
-  }
 
   /** The stop barrier of endRun. Synchronous on purpose. False when the run had already ended. */
-  private stopRun(runId: string): boolean {
-    const { store } = this.d;
-    const run = store.run(runId);
-    if (!run || run.status !== 'active') return false;
-    store.transaction(() => {
-      for (const gate of store.gates(run.id).filter((g) => g.status === 'pending')) {
-        if (!store.decideGate(gate.id, 'expired', 'run ended')) continue;
-        store.addEvent(run.id, null, 'gate_decided', {
-          gate: gate.id, kind: gate.kind, subject: gate.subjectAgent, status: 'expired', reason: 'the run ended', comment: null,
-        });
-      }
-      for (const review of store.reviews(run.id).filter((r) => r.status === 'pending' || r.status === 'running')) {
-        if (store.decideReview(review.id, 'failed', null, [])) {
-          store.addMessage(run.id, null, run.leadAgentId, 'system',
-            `Review round ${review.round} for ${review.subjectWorker} failed because the run ended.`);
-        }
-      }
-      for (const a of store.agents(run.id)) store.cancelQueued(a.id);
-      store.endRun(run.id);
-    });
-    // A lead blocked in wait_for_agents stops waiting now; its next poll is told the run ended.
-    if (this.waiting.delete(run.leadAgentId)) store.addEvent(run.id, run.leadAgentId, 'wait_end', { reason: 'run_ended' });
-    this.leases.delete(run.leadAgentId);
-    return true;
-  }
 
-  private async removeRunWorktrees(runId: string, lead: AgentDTO): Promise<FailedWorktree[]> {
-    const { store, git } = this.d;
-    const failed: FailedWorktree[] = [];
-    for (const a of store.agents(runId)) {
-      if (!a.worktreePath) continue; // includes a merged worker whose post-merge removal failed
-      const busy = await this.stillWorking(a); // CloudCLI HTTP: never under the repository lock
-      if (busy) { failed.push({ agentId: a.id, path: a.worktreePath, reason: busy }); continue; }
-      const kept = await this.withLeadRepo(lead, async (): Promise<string | null> => {
-        const cur = store.agent(a.id);
-        if (!cur?.worktreePath || cur.worktreePath !== a.worktreePath) return null; // removed or changed meanwhile
-        if (this.workerInFlight(cur.id)) return 'still running';
-        try {
-          if (!cur.branch) throw new Error(`${cur.worktreePath} has no recorded branch; it was left in place`);
-          await git.removeOwnedWorktree(lead.cwd, cur.worktreePath, cur.branch);
-          store.updateAgent(cur.id, { worktreePath: null });
-          return null;
-        } catch (e) {
-          this.log('worktree remove failed', { runId, agentId: cur.id, error: e });
-          return (e as Error).message.split('\n')[0];
-        }
-      });
-      if (kept) failed.push({ agentId: a.id, path: a.worktreePath, reason: kept });
-    }
-    return failed;
-  }
 
   /** Why an agent's worktree must not be deleted yet, or null when it is provably idle. */
-  private async stillWorking(a: AgentDTO): Promise<string | null> {
-    if (this.workerInFlight(a.id)) return 'still running';
-    const processing = await this.processing(a);
-    if (processing === true) return 'still running';
-    if (processing === null) return 'session state unknown (CloudCLI cannot confirm it is idle)';
-    return this.workerInFlight(a.id) ? 'still running' : null; // re-checked after the await
-  }
 
   /** Runs `fn` under the process-wide lock of the lead's repository (no lock if that repository is gone). */
 
@@ -1051,62 +693,9 @@ export class Broker {
    * A lead still blocked in gate_wait / gate_decide / wait_for_agents when the user ended its run gets the
    * outcome instead of "not part of a run". null = not such a call.
    */
-  private endedRunAnswer(req: ToolRequest): string | null {
-    const { store } = this.d;
-    if (!['gate_wait', 'gate_decide', 'wait_for_agents'].includes(req.tool)) return null;
-    const { provider, providerSessionId } = req.caller;
-    if (!provider || !providerSessionId) return null;
-    const agent = store.latestAgentByProviderSession(provider, providerSessionId);
-    const run = agent ? store.run(agent.runId) : null;
-    if (!agent || !run || run.status === 'active' || run.leadAgentId !== agent.id) return null;
-    const stop = 'Stop working on this run and END YOUR TURN.';
-    if (req.tool === 'wait_for_agents') {
-      if (this.waiting.delete(agent.id)) store.addEvent(run.id, agent.id, 'wait_end', { reason: 'run_ended' });
-      return `The user ended run ${run.id}; its workers no longer run. ${stop}`;
-    }
-    const gate = store.gate(Number(req.args.gate));
-    if (!gate || gate.runId !== run.id) return null;
-    if (gate.status === 'expired' || gate.status === 'pending') {
-      return `Gate #${gate.id} EXPIRED: the user ended run ${run.id} before deciding it. `
-        + `Nothing was ${gate.kind === 'merge' ? 'merged' : 'approved'}. ${stop}`;
-    }
-    return `Gate #${gate.id} was ${gate.status} before the user ended run ${run.id}. ${stop}`;
-  }
 
   /** User-requested cleanup, deliberately separate from endRun: branches are never removed automatically. */
 
-  recordWorkspaceEvent(runId: string, agentId: string, type: 'workspace_archived' | 'workspace_deleted', kind: 'project' | 'session') {
-    const { store } = this.d;
-    const run = store.run(runId) ?? fail(`No run ${runId}`);
-    const agent = store.agent(agentId) ?? fail(`No agent ${agentId}`);
-    if (agent.runId !== run.id) fail(`${agentId} is not part of run ${run.id}`);
-    const lead = store.agent(run.leadAgentId)!;
-    const canonical = (value: string) => {
-      const resolved = path.resolve(value);
-      try { return fs.realpathSync(resolved); } catch { return resolved; }
-    };
-    if (agent.id === run.leadAgentId) fail('The lead project and session cannot be cleaned up.');
-    if (kind === 'session') {
-      const allowedStatus = run.status === 'ended' || ['reported', 'idle', 'ended'].includes(agent.status);
-      if (agent.branch || !allowedStatus || !agent.appSessionId || agent.appSessionId === lead.appSessionId) {
-        fail('Only finished read-only worker sessions can be cleaned up.');
-      }
-      store.addEvent(run.id, agent.id, type, { kind, sessionId: agent.appSessionId });
-      return { ok: true };
-    }
-    const projectPath = canonical(agent.cwd);
-    const leadPath = canonical(lead.cwd);
-    const repoPath = canonical(run.projectPath);
-    const container = `${repoPath}-worktrees`;
-    const relative = path.relative(container, projectPath);
-    const allowedStatus = run.status === 'ended' || agent.status === 'merged' || agent.status === 'ended';
-    if (!agent.branch || !allowedStatus || projectPath === leadPath || projectPath === repoPath
-      || !relative || relative.startsWith('..') || path.isAbsolute(relative)) {
-      fail('Only merged/ended writer projects can be cleaned up.');
-    }
-    store.addEvent(run.id, agent.id, type, { kind, projectPath });
-    return { ok: true };
-  }
 
   // ── state for the tab ─────────────────────────────────────────────
   state(...args: Parameters<StateService['state']>) { return this.stateService.state(...args); }
@@ -1137,107 +726,8 @@ export class Broker {
    * Its in-flight messages are closed either way (never re-sent automatically). Orphaned lead dispatches whose
    * lease expired go back to the queue; younger ones are swept by later ticks.
    */
-  async recover(): Promise<{ interrupted: string[]; detached: string[]; requeued: number[] }> {
-    const { store } = this.d;
-    const interrupted: { a: AgentDTO; known: boolean }[] = [];
-    const detached: AgentDTO[] = [];
-    // No turn row survives a restart: whatever happens in CloudCLI now, this process never sees its end or usage.
-    store.interruptOpenTurns(this.openTurns);
-    // An endRun that the previous process did not finish: complete the stop (cleanup stays retryable from the tab).
-    for (const run of store.markedRuns()) this.finishStop(run.id, { recovered: true });
-    for (const a of store.activeRunAgents()) {
-      if (a.role === 'lead' || store.busy.has(a.id) || this.dispatches.has(a.id)) continue;
-      const inFlight = store.dispatching(a.id);
-      if (a.status !== 'starting' && a.status !== 'running') {
-        store.markDelivered(inFlight.map((m) => m.id)); // e.g. reported before the stream closed
-        this.consumePendingAutoReview(a, 'the broker restarted before it could start');
-        continue;
-      }
-      // Spawned, but its first turn was never dispatched: nothing ran, so it is simply delivered later.
-      if (a.status === 'starting' && !inFlight.length && !store.everDispatched(a.id)) continue;
-      const processing = await this.processing(a);
-      const now = store.agent(a.id)!;
-      if (now.status !== a.status || store.busy.has(a.id)) continue; // changed while we asked
-      const ids = inFlight.map((m) => m.id);
-      if (processing === true) {
-        this.consumePendingAutoReview(a, 'the broker detached from its still-running turn');
-        store.transaction(() => {
-          store.markDelivered(ids);
-          if (a.status === 'starting') store.updateAgent(a.id, { status: 'running' });
-          store.addEvent(a.runId, a.id, 'recovered', { status: 'detached', previous: a.status, messages: ids });
-        });
-        this.detached.set(a.id, this.now() + DETACHED_CHECK_MS);
-        detached.push(a);
-        continue;
-      }
-      this.consumePendingAutoReview(a, 'its turn was interrupted during broker recovery');
-      store.transaction(() => {
-        store.updateAgent(a.id, { status: 'interrupted' });
-        store.markDelivered(ids);
-        store.addEvent(a.runId, a.id, 'recovered', { status: 'interrupted', previous: a.status, messages: ids, sessionState: processing === false ? 'idle' : 'unknown' });
-      });
-      interrupted.push({ a, known: processing === false });
-    }
-    const runs = new Set([...interrupted.map((x) => x.a.runId), ...detached.map((a) => a.runId)]);
-    for (const runId of runs) {
-      const lead = store.run(runId)!.leadAgentId;
-      const line = (a: AgentDTO, extra = '') =>
-        `- ${a.id} (${a.role}, was ${a.status})${a.branch ? ` — branch ${a.branch}, worktree ${a.worktreePath}` : ''}${extra}`;
-      const ints = interrupted.filter((x) => x.a.runId === runId);
-      const dets = detached.filter((a) => a.runId === runId);
-      const parts = ['The coagent broker restarted while these workers were in the middle of a turn.'];
-      if (ints.length) {
-        parts.push(`Interrupted (their session is no longer running a turn, or CloudCLI could not tell):\n${
-          ints.map((x) => line(x.a, x.known ? '' : ' — session state unknown: its worktree cannot be deleted for now')).join('\n')}\n\n`
-          + `${ORPHAN_NOTE} For each one, decide:\n`
-          + '- continue or retry it in the same session: send_message it (e.g. "You were interrupted; check the state of '
-          + 'your work and continue the task"), or\n'
-          + '- stop it: end_agent it (add remove_worktree: true to also delete its unmerged worktree). This frees its slot.');
-      }
-      if (dets.length) {
-        parts.push(`Still running in CloudCLI (the broker lost track of the turn but it continues):\n${dets.map((a) => line(a)).join('\n')}\n`
-          + 'Their report_result still reaches you. If one ends without reporting, you will be told.');
-      }
-      store.addMessage(runId, null, lead, 'system', parts.join('\n\n'));
-    }
-    const { requeued } = this.sweepOrphans();
-    if (interrupted.length || detached.length) {
-      this.log('recovery', { interrupted: interrupted.map((x) => x.a.id), detached: detached.map((a) => a.id) });
-    }
-    this.kick();
-    return { interrupted: interrupted.map((x) => x.a.id), detached: detached.map((a) => a.id), requeued: requeued.map((m) => m.id) };
-  }
 
   /** Follows workers whose turn outlived a restart until CloudCLI reports their session idle. */
-  private async checkDetached() {
-    if (this.checkingDetached || !this.detached.size) return;
-    this.checkingDetached = true;
-    try {
-      const { store } = this.d;
-      for (const [id, due] of [...this.detached]) {
-        if (due > this.now()) continue;
-        const a = store.agent(id);
-        if (!a || !['running', 'reported'].includes(a.status) || store.run(a.runId)?.status !== 'active') {
-          this.detached.delete(id); continue;
-        }
-        const processing = await this.processing(a);
-        if (processing !== false) { this.detached.set(id, this.now() + DETACHED_CHECK_MS); continue; }
-        this.detached.delete(id);
-        const now = store.agent(id)!;
-        if (now.status === 'reported') { this.autoEndReportedReadOnly(id); continue; }
-        if (now.status !== 'running') continue; // it reported (or was ended) meanwhile
-        store.transaction(() => {
-          store.updateAgent(id, { status: 'idle' });
-          store.addEvent(a.runId, id, 'recovered', { status: 'finished' });
-          store.addMessage(a.runId, null, store.run(a.runId)!.leadAgentId, 'system',
-            `${id}'s turn (still running when the broker restarted) has finished without report_result. `
-            + `Check its work, then send_message it to continue or end_agent it.`);
-        });
-      }
-    } finally {
-      this.checkingDetached = false;
-    }
-  }
 
   /** Workers whose result is still expected soon (a paused one may take hours, so it does not hold back results). */
 
@@ -1254,179 +744,10 @@ export class Broker {
    * The session a worker's NEW session nests under in CloudCLI's sidebar: the lead's (app id, else provider id). null
    * for the lead itself, and unless the host says it supports child sessions (unknown = no).
    */
-  private async parentSessionFor(agent: AgentDTO): Promise<string | null> {
-    if (agent.role === 'lead') return null;
-    const lead = this.d.store.agent(this.d.store.run(agent.runId)!.leadAgentId);
-    const parent = lead && lead.id !== agent.id ? lead.appSessionId ?? lead.providerSessionId : null;
-    if (!parent) return null;
-    return (await this.d.cloudcli.capabilities()).childSessions === true ? parent : null;
-  }
 
   /**
    * Sends one turn carrying the claimed (dispatching) messages `msgIds` to an agent's session through CloudCLI.
    * They become delivered when the turn was accepted and finished, and go back to the queue otherwise.
    */
-  private async runTurn(agent: AgentDTO, message: string, msgIds: number[]): Promise<boolean> {
-    const { store, cloudcli } = this.d;
-    if (store.busy.has(agent.id)) { store.requeue(msgIds); return false; }
-    store.busy.add(agent.id);
-    store.busySince.set(agent.id, this.now());
-    this.dispatches.set(agent.id, msgIds);
-    const isLead = agent.role === 'lead';
-    if (!isLead) store.updateAgent(agent.id, { status: 'running' });
-    let res;
-    let started = false;
-    let turnId: number | null = null;
-    let lastUsage: TurnUsage | null = null;
-    const openTurn = () => {
-      if (turnId !== null) return;
-      turnId = store.startTurn(agent.id, agent.runId);
-      this.openTurns.add(turnId);
-      if (lastUsage) store.setTurnUsage(turnId, lastUsage);
-    };
-    try {
-      const sessionId = agent.appSessionId ?? agent.providerSessionId;
-      res = await cloudcli.send(
-        { projectPath: agent.cwd, provider: agent.provider, sessionId, message, parentSessionId: sessionId ? null : await this.parentSessionFor(agent) },
-        (appId) => {
-          // CloudCLI only announces the session once it accepted the run, so a 409 never opens a turn.
-          started = true;
-          openTurn();
-          store.addEvent(agent.runId, agent.id, 'turn_start', { turn: turnId });
-          if (!agent.appSessionId) store.updateAgent(agent.id, { appSessionId: appId });
-        },
-        (event) => {
-          // The last usage event of the turn wins (Claude: latest context snapshot; Codex: the turn's one bill).
-          const usage = extractUsage(event, agent.provider);
-          if (usage) {
-            lastUsage = usage;
-            if (turnId !== null) store.setTurnUsage(turnId, usage);
-          }
-          const text = describeEvent(event);
-          if (!text) return;
-          store.activity.set(agent.id, pushActivity(store.activity.get(agent.id) ?? [], event, text, new Date(this.now()).toISOString()));
-        },
-      );
-    } catch (e) {
-      res = { status: 'error' as const, error: (e as Error).message };
-    } finally {
-      store.busy.delete(agent.id);
-      store.busySince.delete(agent.id);
-      this.dispatches.delete(agent.id);
-    }
-    // Once CloudCLI accepted the turn the agent has seen the messages and may have acted on them: never re-send
-    // them automatically. Only a 409 or an error before acceptance puts them back in the queue.
-    // An aborted run was accepted (CloudCLI only aborts a registered run), so it is closed like any accepted turn.
-    const accepted = started || res.status === 'ok' || res.status === 'aborted';
-    if (accepted) store.completeDispatch(msgIds);
-    else {
-      store.requeue(msgIds);
-      if (store.run(agent.runId)?.status !== 'active') store.cancelQueued(agent.id); // the run ended meanwhile
-    }
-    if (accepted) {
-      openTurn(); // a run that finished without announcing its session still was a turn
-      const id = turnId!;
-      store.finishTurn(id, res.status === 'error' ? 'error' : res.status === 'aborted' ? 'aborted' : 'ok');
-      this.openTurns.delete(id);
-      store.addEvent(agent.runId, agent.id, 'turn_end', res.status === 'error' ? { ok: false, error: res.error, turn: id }
-        : res.status === 'aborted' ? { ok: false, aborted: true, turn: id } : { ok: true, turn: id });
-    }
-    const now = store.agent(agent.id)!;
-    if (!isLead && accepted && READONLY_ROLES.has(now.role) && now.status === 'reported') this.autoEndReportedReadOnly(agent.id);
-
-    if (res.status === 'busy') {
-      const prev = this.backoff.get(agent.id)?.ms ?? 0;
-      const ms = Math.min(BACKOFF_MAX, prev ? prev * 2 : BACKOFF_MIN);
-      this.backoff.set(agent.id, { until: this.now() + ms, ms });
-      if (!isLead && now.status === 'running') store.updateAgent(agent.id, { status: 'idle' });
-      return false;
-    }
-    if (res.status === 'error') {
-      const failedReview = !isLead ? store.reviewForReviewer(agent.id) : null;
-      if (failedReview) {
-        const quota = detectQuota(res.error, this.now(), { terminal: res.terminal === true });
-        const usableReset = quota?.resetAt && quota.resetAt > this.now() && quota.resetAt - this.now() <= MAX_PAUSE_MS;
-        const unavailableUntil = usableReset ? quota!.resetAt! : this.now() + this.quotaBackoffMinutes() * 60_000;
-        if (quota) this.markReviewProviderUnavailable(agent.provider, unavailableUntil);
-        const next = agent.provider === 'claude' ? 'codex' : 'claude';
-        const nextAvailable = this.providerUnavailableUntil(next) === null
-          && !store.agents(agent.runId).some((x) => x.provider === next && x.status === 'paused');
-        store.transaction(() => {
-          store.decideReview(failedReview.id, 'failed', null, []);
-          store.updateAgent(agent.id, { status: 'ended', lastError: res.error });
-          store.cancelQueued(agent.id);
-          store.addEvent(agent.runId, agent.id, 'agent_ended', { by: 'review protocol', review: failedReview.id, failed: true });
-          store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
-            `Review round ${failedReview.round} for ${failedReview.subjectWorker} failed${quota ? ` because ${agent.provider} hit a provider limit; ${agent.provider} is unavailable until ${formatUtc(unavailableUntil)}` : ''}: ${res.error}. `
-            + `${nextAvailable ? `The next request_review will use ${next}.` : `Fallback ${next} is also unavailable; wait before retrying.`}`);
-        });
-        this.kick();
-        return false;
-      }
-      this.consumePendingAutoReview(now, `its turn failed: ${clipLine(res.error, 160)}`);
-      // A worker out of provider quota is paused, not failed: it resumes in the same session when the quota resets.
-      // (Only one that was mid-task: a worker that already reported, or was ended meanwhile, is handled as before.)
-      const quota = !isLead && ['running', 'starting', 'idle', 'error'].includes(now.status)
-        ? detectQuota(res.error, this.now(), { terminal: res.terminal === true }) : null;
-      if (quota) {
-        this.pause(now, quota, res.error, accepted);
-        this.kick();
-        return false;
-      }
-      this.log('turn failed', { runId: agent.runId, agentId: agent.id, error: res.error });
-      const prev = this.backoff.get(agent.id)?.ms ?? 0;
-      const ms = Math.min(BACKOFF_MAX, prev ? prev * 2 : BACKOFF_MIN);
-      this.backoff.set(agent.id, { until: this.now() + ms, ms });
-      const keep = isLead || ['reported', 'ended', 'interrupted'].includes(now.status);
-      store.updateAgent(agent.id, { lastError: res.error, ...(keep ? {} : { status: 'error' }) });
-      if (!isLead) {
-        store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system', `${agent.id} failed: ${res.error}`);
-      }
-      this.kick();
-      return false;
-    }
-
-    if (res.status === 'aborted') {
-      // The user stopped it on purpose: not a failure (no error status, no backoff), and nothing is re-sent.
-      this.backoff.delete(agent.id);
-      if (res.appSessionId && !now.appSessionId) store.updateAgent(agent.id, { appSessionId: res.appSessionId });
-      if (!isLead && now.status === 'running') {
-        store.transaction(() => {
-          store.updateAgent(agent.id, { status: 'idle' });
-          store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
-            `The user aborted ${agent.id}'s turn in CloudCLI before it reported. Its messages were not re-sent. `
-            + `Check its work, then send_message it to continue, or end_agent it.`);
-        });
-      }
-      this.kick();
-      return false;
-    }
-    this.backoff.delete(agent.id);
-    if (res.appSessionId && !now.appSessionId) store.updateAgent(agent.id, { appSessionId: res.appSessionId });
-    const appId = res.appSessionId ?? now.appSessionId;
-    if (!now.providerSessionId && appId) {
-      const info = cloudcli.sessionByAppId(appId);
-      if (info?.providerSessionId) store.updateAgent(agent.id, { providerSessionId: info.providerSessionId });
-    }
-    if (!isLead && now.status === 'running') store.updateAgent(agent.id, { status: 'idle', lastError: null });
-    const closed = store.agent(agent.id)!;
-    const unfinishedReview = !isLead ? store.reviewForReviewer(agent.id) : null;
-    if (unfinishedReview) {
-      store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
-        `${agent.id} ended its turn without report_review; send_message it, or end_agent ${agent.id} to replace it.`);
-    }
-    if (!isLead && closed.status === 'reported' && store.getJson(`autoReviewPending:${agent.id}`, false)) {
-      store.setJson(`autoReviewPending:${agent.id}`, false);
-      const lead = store.agent(store.run(agent.runId)!.leadAgentId)!;
-      if (!(await this.reviewExemptForAgent(lead, closed))) {
-        try { await this.requestReview(agent.runId, lead, agent.id, null, null, true); } catch (error) {
-          store.addMessage(agent.runId, null, lead.id, 'system', `Automatic review for ${agent.id} could not start: ${firstLine(error)}`);
-        }
-      }
-    }
-    if (!isLead) this.autoEndReportedReadOnly(agent.id);
-    this.kick();
-    return true;
-  }
 }
 
