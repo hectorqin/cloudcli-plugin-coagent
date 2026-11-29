@@ -12,6 +12,7 @@
     "dev": "node build.mjs --watch",
     "check:release": "node scripts/check-release.mjs",
     "test": "vitest run",
+    "test:e2e": "npm run build && vitest run --config vitest.e2e.config.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

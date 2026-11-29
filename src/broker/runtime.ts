@@ -1,21 +1,25 @@
 /** Process-local broker coordination state; persistence remains owned by Store. */
 export interface RuntimeState {
-  /** Delivery owns retry delays, leases, inflight turns, and per-agent dispatch message ids. */
   backoff: Map<string, { until: number; ms: number; }>;
+  /** Agents whose MCP call is blocked waiting (agent id → lease expiry). Their inbox is not pushed as new turns. */
   leases: Map<string, number>;
+  /** Leads currently inside wait_for_agents (for the timeline). */
   waiting: Set<string>;
   inflight: Set<Promise<unknown>>;
+  /** Message ids carried by the turn this process is running for an agent. */
   dispatches: Map<string, number[]>;
-  /** Lifecycle owns detached sessions/open turn rows and ensures recovery checks do not overlap. */
+  /** Workers whose turn outlived a broker restart (still processing in CloudCLI) → next status check time. */
   detached: Map<string, number>;
+  /** Turn rows (store `turns`) this process has open. Any other open row was left by a process that is gone. */
   openTurns: Set<number>;
   checkingDetached: boolean;
-  /** Lifecycle owns stop/recovery barriers; a run appears in at most one active finishing operation. */
+  /** endRun calls in progress in this process (run id → count): tick() leaves their runs alone. */
   endRunsInProgress: Map<string, number>;
+  /** Runs whose stalled stop tick() is finishing right now. */
   finishing: Set<string>;
-  /** Lifecycle owns handoff barriers; delivery must never start a turn for a member. */
+  /** Workers being handed off right now: no new turn may start for them while their worktree is copied. */
   handingOff: Set<string>;
-  /** Review owns subject snapshot barriers; at most one request_review per subject is active. */
+  /** Same-subject request_review calls currently snapshotting/spawning. */
   reviewing: Set<string>;
 }
 
