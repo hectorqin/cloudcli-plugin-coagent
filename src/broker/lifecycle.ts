@@ -491,4 +491,3 @@ export class LifecycleService extends BrokerFeature {
   return { ok: true };
 }
 }
-

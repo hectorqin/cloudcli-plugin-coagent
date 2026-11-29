@@ -156,4 +156,3 @@ export class MergeService extends BrokerFeature {
   return { deleted, skipped };
 }
 }
-

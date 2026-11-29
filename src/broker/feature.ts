@@ -1,5 +1,6 @@
 /** Minimal shared feature context: dependencies, explicit runtime state, and facade callbacks. */
 import type { CloudCli } from './cloudcli.js';
+import type { AgentDTO } from '../shared/protocol.js';
 import type { GitOps } from './git.js';
 import type { Prompts } from './prompts.js';
 import type { RuntimeState } from './runtime.js';
@@ -57,4 +58,9 @@ export class BrokerFeature {
       },
     });
   }
+}
+
+export interface BrokerFeature {
+  slotHolders(runId: string, except?: string): AgentDTO[];
+  uniqueId(prefix: string, taken: (id: string) => boolean): string;
 }
