@@ -35,9 +35,13 @@ export class FakeCloudCli {
   readonly apiKey = 'ck_e2e_test_key';
   readonly sessions = new Map<string, FakeSession>();
   readonly turns: FakeTurn[] = [];
+  /** A non-zero value would mean the scripted agent saw concurrent turns for one session. */
+  overlappingTurns = 0;
   private server: http.Server;
   private nextSession = 1;
   private busy = 0;
+  private activeSessions = new Set<string>();
+  private shimClients = new Map<Client, StdioClientTransport>();
 
   constructor(
     readonly home: string,
@@ -76,6 +80,11 @@ export class FakeCloudCli {
   }
 
   async close() {
+    await Promise.allSettled([...this.shimClients].map(async ([client, transport]) => {
+      await client.close().catch(() => undefined);
+      await transport.close().catch(() => undefined);
+    }));
+    this.shimClients.clear();
     this.server.closeAllConnections();
     await new Promise<void>((resolve) => this.server.close(() => resolve()));
   }
@@ -105,6 +114,7 @@ export class FakeCloudCli {
       command: process.execPath, args: [this.shimPath], cwd: session.projectPath, env, stderr: 'pipe',
     });
     const client = new Client({ name: 'fake-cloudcli', version: '1.0.0' }, { capabilities: {} });
+    this.shimClients.set(client, transport);
     try {
       await client.connect(transport);
       const meta = session.provider === 'codex'
@@ -116,6 +126,8 @@ export class FakeCloudCli {
       return text;
     } finally {
       await client.close().catch(() => undefined);
+      await transport.close().catch(() => undefined);
+      this.shimClients.delete(client);
     }
   }
 
@@ -167,14 +179,18 @@ export class FakeCloudCli {
       return;
     }
     if (req.method !== 'POST' || url.pathname !== '/api/agent') { res.writeHead(404).end('not found'); return; }
-    if (this.busy > 0) { this.busy--; res.writeHead(409).end('busy'); return; }
     const input = await this.body(req);
     if (!input.projectPath || !input.provider || !input.message) { res.writeHead(400).end('invalid request'); return; }
     const provider = input.provider === 'codex' ? 'codex' : 'claude';
-    const session = typeof input.sessionId === 'string'
-      ? this.findSession(input.sessionId)
-      : this.createSession(provider, String(input.projectPath));
+    const continuation = typeof input.sessionId === 'string';
+    const session = continuation ? this.findSession(String(input.sessionId)) : this.createSession(provider, String(input.projectPath));
     if (!session) { res.writeHead(404).end('unknown session'); return; }
+    // This is CloudCLI's continuation contract: a session can run only one turn at a time.
+    if (continuation && session.processing) { res.writeHead(409).end('session is already processing'); return; }
+    // Explicit busy injection models a host rejecting a continuation; a new session is never rejected by this hook.
+    if (continuation && this.busy > 0) { this.busy--; res.writeHead(409).end('busy'); return; }
+    if (this.activeSessions.has(session.appId)) this.overlappingTurns++;
+    this.activeSessions.add(session.appId);
     session.processing = true;
     session.turns++;
     const message = String(input.message);
@@ -194,6 +210,7 @@ export class FakeCloudCli {
       this.event(res, { kind: 'complete', exitCode: 1, success: false, aborted: false });
     } finally {
       session.processing = false;
+      this.activeSessions.delete(session.appId);
       res.end();
     }
   }

@@ -33,6 +33,15 @@ interface Fixture {
   lead: FakeSession;
 }
 
+const killRemainingProcesses = () => {
+  for (const broker of processes) {
+    if (broker.child.exitCode === null && broker.child.pid) FakeCloudCli.killGroup(broker.child.pid, 'SIGKILL');
+  }
+};
+process.once('exit', killRemainingProcesses);
+process.once('SIGINT', () => { killRemainingProcesses(); process.exit(130); });
+process.once('SIGTERM', () => { killRemainingProcesses(); process.exit(143); });
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function until<T>(fn: () => T | Promise<T>, message: string, timeoutMs = 10_000): Promise<T> {
@@ -49,7 +58,17 @@ async function until<T>(fn: () => T | Promise<T>, message: string, timeoutMs = 1
 }
 
 async function git(cwd: string, ...args: string[]) {
-  return (await execFile('git', args, { cwd })).stdout.trim();
+  return (await execFile('git', args, {
+    cwd,
+    env: { ...process.env, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+  })).stdout.trim();
+}
+
+function assertRegistrationAbsent(home: string) {
+  assert.equal(fs.existsSync(path.join(home, '.claude.json')), false, 'broker unexpectedly registered Claude MCP');
+  assert.equal(fs.existsSync(path.join(home, '.codex')), false, 'broker unexpectedly registered Codex MCP');
+  assert.equal(fs.existsSync(path.join(home, '.claude', 'skills')), false, 'broker unexpectedly installed a Claude skill');
+  assert.equal(fs.existsSync(path.join(home, '.agents', 'skills')), false, 'broker unexpectedly installed a Codex skill');
 }
 
 function writeInitialBrokerDb(dataDir: string) {
@@ -68,6 +87,8 @@ async function startBroker(fixture: Pick<Fixture, 'home' | 'dataDir'>): Promise<
       PATH: process.env.PATH,
       NODE_ENV: 'test',
       COAGENT_DATA_DIR: fixture.dataDir,
+      GIT_CONFIG_GLOBAL: '/dev/null',
+      GIT_CONFIG_NOSYSTEM: '1',
     },
   });
   let stdout = '', stderr = '';
@@ -130,8 +151,16 @@ async function makeFixture(onTurn: (turn: FakeTurn, host: FakeCloudCli) => Promi
   assert.ok(path.resolve(dataDir).startsWith(`${path.resolve(root)}${path.sep}`));
   assert.notEqual(home, os.homedir());
   assert.ok(fs.existsSync(path.join(dataDir, 'runtime.json')), 'broker runtime escaped the isolated data directory');
-  assert.equal(fs.existsSync(path.join(home, '.claude.json')), false, 'broker unexpectedly registered Claude MCP');
-  assert.equal(fs.existsSync(path.join(home, '.codex')), false, 'broker unexpectedly registered Codex MCP');
+  assertRegistrationAbsent(home);
+  const setup = await until(async () => {
+    const response = await fetch(`http://127.0.0.1:${broker.port}/state`, { headers: { 'x-plugin-secret-apikey': fake.apiKey } });
+    const body = await response.json() as any;
+    const registration = body.setup?.registration;
+    return registration && Object.keys(registration).length === 4 ? registration : false;
+  }, 'broker did not expose disabled registration state');
+  for (const key of ['claude', 'codex', 'claude-skill', 'codex-skill']) {
+    assert.equal(setup[key], 'auto-register disabled', `${key} registration was not disabled`);
+  }
   return fixture;
 }
 
@@ -196,8 +225,16 @@ async function writeAndCommit(turn: FakeTurn, name: string, contents: string, me
 
 afterEach(async () => {
   for (const broker of [...processes]) await stopBroker(broker);
-  for (const host of [...hosts]) { await host.close(); hosts.delete(host); }
-  for (const root of [...roots]) { fs.rmSync(root, { recursive: true, force: true }); roots.delete(root); }
+  for (const host of [...hosts]) {
+    expect(host.overlappingTurns).toBe(0);
+    await host.close();
+    hosts.delete(host);
+  }
+  for (const root of [...roots]) {
+    assertRegistrationAbsent(path.join(root, 'home'));
+    fs.rmSync(root, { recursive: true, force: true });
+    roots.delete(root);
+  }
 });
 
 describe('hermetic CloudCLI chain', () => {
@@ -216,9 +253,11 @@ describe('hermetic CloudCLI chain', () => {
     const run = await createRun(fixture);
     const worker = await spawnCoder(fixture);
     const before = await reported(fixture, run, worker);
-    const worktree = before.agents.find((a: any) => a.id === worker).worktreePath as string;
+    const beforeWorker = before.agents.find((a: any) => a.id === worker);
+    const worktree = beforeWorker.worktreePath as string;
+    const branch = beforeWorker.branch as string;
     expect(await leadCall(fixture, 'wait_for_agents', { agents: [worker], mode: 'all' })).toContain(`Waited on: ${worker}`);
-    await leadCall(fixture, 'request_review', { worker, provider: 'claude' });
+    await leadCall(fixture, 'request_review', { worker, provider: 'codex' });
     await until(async () => (await state(fixture, run)).current.reviews.some((review: any) => review.subjectWorker === worker && review.status === 'passed'), 'review did not pass');
     await leadCall(fixture, 'request_merge', { worker });
     await approvePending(fixture, run, 'merge');
@@ -230,6 +269,9 @@ describe('hermetic CloudCLI chain', () => {
     expect(fs.readFileSync(path.join(fixture.repo, 'hello.txt'), 'utf8')).toBe('hello from hermetic e2e\n');
     expect(fs.existsSync(worktree)).toBe(false);
     expect((await git(fixture.repo, 'worktree', 'list', '--porcelain'))).not.toContain(worktree);
+    expect(await git(fixture.repo, 'log', 'main', '--format=%s')).toContain('feat: add hello fixture');
+    expect(await git(fixture.repo, 'branch', '--list', branch)).toContain(branch);
+    expect(merged.agents.find((agent: any) => agent.id === worker).worktreePath).toBeNull();
     expect(merged.messages.some((message: any) => ['queued', 'dispatching'].includes(message.state))).toBe(false);
   });
 
@@ -308,6 +350,8 @@ describe('hermetic CloudCLI chain', () => {
     const recoveryPrompt = fixture.fake.turns.find((turn) => turn.session.agentId === worker && turn.message.includes('queued-once'))?.message ?? '';
     expect(recoveryPrompt.match(/queued-once/g)).toHaveLength(1);
     expect(recoveryPrompt.match(/resume-once/g)).toHaveLength(1);
+    expect(recoveryPrompt).not.toContain('Make the scripted change and report.');
+    expect(fixture.fake.turns.filter((turn) => turn.session.agentId === worker)).toHaveLength(2);
 
     const second = await startBroker(fixture);
     expect(second.port).not.toBe(fixture.broker.port);
@@ -319,14 +363,27 @@ describe('hermetic CloudCLI chain', () => {
   test('a 409 busy response retries the delivery exactly once', async () => {
     const fixture = await makeFixture(async (turn, host) => {
       const id = turn.session.agentId;
-      if (id?.startsWith('coder-')) await host.callShim(turn.session, 'report_result', { agent_id: id, summary: 'Delivered after busy retry.' });
+      if (id?.startsWith('coder-')) {
+        await host.callShim(turn.session, 'report_result', {
+          agent_id: id, summary: turn.session.turns === 1 ? 'Initial delivery.' : 'Delivered after busy continuation retry.',
+        });
+      }
     });
     const run = await createRun(fixture);
-    fixture.fake.busyNext();
     const worker = await spawnCoder(fixture);
-    const detail = await reported(fixture, run, worker);
-    const task = detail.messages.find((message: any) => message.to === worker && message.kind === 'message');
-    expect(task.attempts).toBe(2);
-    expect(fixture.fake.turns.filter((turn) => turn.session.agentId === worker)).toHaveLength(1);
+    await reported(fixture, run, worker);
+    await until(async () => !(await state(fixture, run)).current.agents.find((agent: any) => agent.role === 'lead')?.busy,
+      'lead stayed busy after the initial result');
+    fixture.fake.busyNext();
+    await leadCall(fixture, 'send_message', { to: worker, body: 'retry-this-continuation' });
+    const detail = await until(async () => {
+      const current = (await state(fixture, run)).current;
+      const session = [...fixture.fake.sessions.values()].find((item) => item.agentId === worker);
+      return session?.turns === 2 && current.agents.find((agent: any) => agent.id === worker)?.status === 'reported'
+        && !current.agents.find((agent: any) => agent.id === worker)?.busy ? current : false;
+    }, 'busy continuation did not retry');
+    const rework = detail.messages.find((message: any) => message.to === worker && message.body === 'retry-this-continuation');
+    expect(rework.attempts).toBe(2);
+    expect(fixture.fake.turns.filter((turn) => turn.session.agentId === worker)).toHaveLength(2);
   });
 });
