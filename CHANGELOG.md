@@ -5,6 +5,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-11-29
+
 ### Added
 
 - Child sessions: on hosts whose `GET /api/agent/capabilities` reports `childSessions: true` (CloudCLI fork), a
@@ -24,12 +26,24 @@ All notable changes to this project are documented in this file. The format is b
   automatically after reporting and reopen when sent rework.
 - Tab: attention counts in the header and opt-in browser notifications for pending gates, paused/failed workers and
   finished waits; `/state` history is paged (newest 50 runs, 200 rows per page) with **Load older**.
+- Timeline at scale: finished lanes fold to one-line summaries (remembered per run), reviewer lanes nest under their
+  subject and handoff successors under their predecessor, and a toolbar filters by activity, provider, role and id.
+- `GET /state/version`: the tab polls a cheap revision and fetches full state only when it changes; polling backs off
+  while the tab is hidden.
+- Hermetic end-to-end suite (`npm run test:e2e`, also in CI): the real shim, broker and SQLite against a fake CloudCLI
+  and real git worktrees, covering review and merge, rework, quota auto-resume, SIGKILL recovery and 409 retries.
 
 ### Changed
 
 - Database schema is versioned with `PRAGMA user_version` (append-only steps, now v9), with hot-path indexes. A
   database from a newer CoAgent is refused instead of being modified. Same-version drift repair no longer takes a
   backup.
+- The broker is split into typed modules behind the unchanged `Broker` facade (state, delivery, review, merge,
+  lifecycle, turns, tool router), with in-memory coordination in one `RuntimeState`. No behavior change.
+
+### Known limitations
+
+- Two broker processes against the same database are not mutually excluded (planned for v0.5).
 
 ## [0.3.0] - 2026-11-26
 

@@ -297,4 +297,4 @@
 
 ### 进展
 - **v0.4 第一波（2026-11-28，run `r-8038eb`）已合并到 main**：B7 版本化迁移 + 热点索引（`user_version` 账本，现为 v9；拒绝打开更新版本的 DB）、A4 待处理计数与浏览器通知、A1 已结束 agent 卫生与 `/state` 分页、A2 结果摘要 + `get_result`（典型等待结果 14.5 KB → 0.3 KB）、A3 审查协议（`request_review` / `report_review`，合并须最新审查通过且对应当前 HEAD）。均由 Codex 实现、Claude 跨 provider 审查（每项 2–3 轮）；Codex 额度耗尽时 B7 修复与 A3 rebase 经 `handoff_agent` 交给 Claude 完成。
-- **第二波**：A5 时间线折叠/过滤 + 增量状态，B6 broker 拆分，然后 B8 CI 端到端；C11 文档 PR。
+- **v0.4.0 发布（2026-11-29，run `r-376be4`）**：第二波合并——A5 时间线折叠/分组/过滤 + `/state/version` 增量轮询（60 agent / 2k 事件渲染 60 ms）、B6 broker 在 facade 下拆为类型化模块（broker.ts 2065 → 约 200 行，行为不变）、B8 封闭式 CI 端到端（真实 shim/broker/SQLite + fake CloudCLI，5 个场景约 16 s）。全部经 `request_review` 协议由 Claude 跨 provider 审查（自用新审查流程）。已知限制：双 broker 进程未互斥（B9，v0.5）。C11 文档 PR 待办。
