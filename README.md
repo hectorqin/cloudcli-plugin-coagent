@@ -4,6 +4,8 @@ Multi-agent collaboration as a [CloudCLI](https://github.com/siteboon/claudecode
 can become a **lead** that plans, spawns worker sessions (each writer in its own git worktree), exchanges messages with
 them, and merges their branches. The user approves the plan and every merge in the CoAgent tab. No CloudCLI patches.
 
+![CoAgent walkthrough: plan approval, worker cards, timeline, merge approval with diff, cleanup](docs/demo.gif)
+
 ```
  lead session ──MCP──▶ coagent shim ──HTTP──▶ broker (plugin server, SQLite)
      ▲                                          │  POST /api/agent (API key)

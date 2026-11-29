@@ -16,3 +16,4 @@ Taken on 2026-11-26 from a temporary, isolated CloudCLI instance running the for
 | `04b-archived.png` | 4 | After clicking "Archive worker session" on the merge card: the card reads "Archived" and the worktree project is gone from the sidebar. |
 | `05-inline-approval-form.png` | extra | The inline approval form (MCP elicitation) in the lead chat while the plan gate is pending. |
 | `06-coagent-timeline.png` | extra | The CoAgent tab timeline for the run while the merge gate waits for review. |
+| `../demo.gif` | README, #1885 | Walkthrough GIF stitched from 05, 02, 06, 02c, 02b and 04b (2.8 s each, 960 px). |
