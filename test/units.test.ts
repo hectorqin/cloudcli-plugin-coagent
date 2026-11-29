@@ -123,6 +123,27 @@ describe('provider skill registration', () => {
   });
 });
 
+describe('state revision', () => {
+  it('tracks monotonic row ids and in-place agent status changes', () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-revision-'));
+    const store = new Store(path.join(tmp, 'db.sqlite'));
+    try {
+      store.createRun('r', 'lead', '/repo');
+      store.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
+      const first = store.stateVersion('r');
+      store.addEvent('r', 'lead', 'run_started');
+      store.addMessage('r', null, 'lead', 'message', 'hello');
+      const rows = store.stateVersion('r');
+      expect(rows).toMatchObject({ eventId: 1, messageId: 1, gateId: 0, reviewId: 0 });
+      expect(rows.revision).not.toBe(first.revision);
+      store.updateAgent('lead', { status: 'error' });
+      const status = store.stateVersion('r');
+      expect(status).toMatchObject({ eventId: 1, messageId: 1 });
+      expect(status.revision).not.toBe(rows.revision);
+    } finally { store.close(); fs.rmSync(tmp, { recursive: true, force: true }); }
+  });
+});
+
 describe('shim caller identity', () => {
   it('treats a legacy runtime without a protocol as v1', () => {
     expect(protocolMismatch(undefined)).toBeNull();

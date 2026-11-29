@@ -145,6 +145,11 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if (p === '/state' && method === 'GET') return d.broker.state(url.searchParams.get('session'), url.searchParams.get('run'),
       cursorInt(url.searchParams.get('before_event')), cursorInt(url.searchParams.get('before_message')),
       cursorInt(url.searchParams.get('after_event')), cursorInt(url.searchParams.get('after_message')));
+    if (p === '/state/version' && method === 'GET') {
+      const run = url.searchParams.get('run');
+      if (!run) throw new HttpError(400, 'run is required');
+      return d.broker.stateVersion(run);
+    }
     if (p === '/diagnostics' && method === 'GET') return {
       version: VERSION, protocol: PROTOCOL_VERSION, node: process.version,
       db: { path: d.dbFile, ...d.store.diagnostics(now()) }, registration: d.registration(),
