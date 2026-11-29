@@ -45,7 +45,12 @@ describe('buildTimeline', () => {
       id: 1, runId: 'r', subjectWorker: 'coder-1', round: 2, reviewerAgent: 'reviewer-x', provider: 'codex',
       status: 'blocked', verdict: 'block', findings: [], workerHead: 'abc', createdAt: t(8), decidedAt: t(9),
     }];
+    d.agents.push(agent('reviewer-x', 'reviewer', { status: 'ended', provider: 'codex' }));
     expect(buildTimeline(d).lanes.find((l) => l.id === 'coder-1')!.sub).toContain('round 2 · block');
+    expect(buildTimeline(d).lanes.find((l) => l.id === 'reviewer-x')).toMatchObject({
+      parentId: 'coder-1', depth: 1, relation: 'review round 2 · block',
+    });
+    expect(buildTimeline(d).lanes.map((l) => l.id)).toEqual([USER_LANE, 'lead', 'coder-1', 'reviewer-x']);
   });
 
   it('orders rows chronologically and hides gate_decided (its message shows it)', () => {
@@ -85,6 +90,21 @@ describe('buildTimeline', () => {
     expect(rows.find((r) => r.kind === 'node' && r.label === 'took over from coder-1 · codex')).toMatchObject({ lane: 3 });
     expect(rows.find((r) => r.kind === 'arrow' && r.label === 'handoff → coder-2 · codex'))
       .toMatchObject({ from: 2, to: 3, tone: 'accent', pending: false, ref: { type: 'event', id: 12 } });
+    expect(buildTimeline(d).lanes.find((l) => l.id === 'coder-2')).toMatchObject({
+      parentId: 'coder-1', depth: 1, relation: 'handoff successor',
+    });
+  });
+
+  it('filters both lanes and their messages/events before layout', () => {
+    const d = detail();
+    d.agents.push(agent('reviewer-x', 'reviewer'));
+    d.messages.push({ id: 4, runId: 'r', from: 'reviewer-x', to: 'lead', kind: 'message', body: 'hidden review',
+      createdAt: t(8), deliveredAt: t(8), state: 'delivered', attempts: 1 });
+    d.events.push({ id: 8, runId: 'r', agentId: 'reviewer-x', type: 'spawned', data: { provider: 'claude' }, createdAt: t(8) });
+    const tl = buildTimeline(d, { includeAgents: new Set(['lead', 'coder-1']) });
+    expect(tl.lanes.map((l) => l.id)).toEqual([USER_LANE, 'lead', 'coder-1']);
+    expect(tl.rows.some((r) => r.kind !== 'tick' && r.label.includes('hidden review'))).toBe(false);
+    expect(tl.rows.some((r) => r.kind !== 'tick' && r.label === 'spawned · claude' && 'lane' in r && r.lane === 0)).toBe(false);
   });
 
   it('closes a dangling bar when the agent is no longer busy', () => {

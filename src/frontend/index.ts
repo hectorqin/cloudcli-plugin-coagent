@@ -1,7 +1,7 @@
 /** CoAgent tab. Bundled into one ES module (the host imports it from a Blob URL). */
 import type { AgentDTO, EventDTO, GateDTO, MessageDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { mountDiff } from './diffView.js';
-import { buildTimeline, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
+import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { drawerUsageHtml, laneUsageHtml, runUsageHtml, runUsageText } from './usage.js';
 import { controlsLocked, runPhase, runPhaseBadge } from './runPhase.js';
 import { cleanupTarget, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
@@ -24,6 +24,7 @@ interface PluginAPI {
 }
 
 const POLL_MS = 2000;
+const HIDDEN_POLL_MS = 10000;
 const GUTTER = 64;
 const ROW_H = 40;
 const TICK_H = 12;
@@ -63,6 +64,9 @@ const CSS = `
 .ca .lane-h{padding:6px 8px;border-left:1px solid var(--line);cursor:pointer;overflow:hidden}
 .ca .lane-h:hover{background:var(--card)}.ca .lane-h.me{box-shadow:inset 0 -2px 0 var(--accent)}
 .ca .lane-h b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.ca .timeline-tools{display:flex;gap:6px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--line);flex-wrap:wrap}
+.ca .timeline-tools select,.ca .timeline-tools input{width:auto;min-width:110px;padding:3px 7px}
+.ca .folded-lanes{padding:8px 16px 0}.ca .folded-lane{width:100%;text-align:left;margin-bottom:6px;padding:6px 10px}
 .ca svg{display:block}
 .ca svg .hit{cursor:pointer}.ca svg .hit:hover text{text-decoration:underline}
 .ca svg text{font:12px system-ui,-apple-system,"Segoe UI",sans-serif;fill:var(--fg)}
@@ -103,6 +107,29 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const openDiffs = new Set<number>();
   const notificationDeduper = new NotificationDeduper();
   let notificationsEnabled = loadNotificationOptIn(safeStorage());
+  let versionChecks = true;
+  let lastHiddenPoll = 0;
+  const expandedByRun = new Map<string, Record<string, boolean>>();
+  const filters = { onlyActive: false, provider: '', role: '', text: '' };
+
+  const foldKey = (runId: string) => `coagent.timeline.expanded.${runId}`;
+  const expansions = (runId: string) => {
+    let value = expandedByRun.get(runId);
+    if (value) return value;
+    value = {};
+    try {
+      const parsed = JSON.parse(safeStorage()?.getItem(foldKey(runId)) ?? '{}') as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) value = Object.fromEntries(
+        Object.entries(parsed as Record<string, unknown>).filter(([, v]) => typeof v === 'boolean')) as Record<string, boolean>;
+    } catch { /* blocked storage or malformed old value: use defaults */ }
+    expandedByRun.set(runId, value);
+    return value;
+  };
+  const saveExpansion = (runId: string, agentId: string, expanded: boolean) => {
+    const value = expansions(runId);
+    value[agentId] = expanded;
+    try { safeStorage()?.setItem(foldKey(runId), JSON.stringify(value)); } catch { /* blocked/private storage */ }
+  };
 
   const applyTheme = () => root.classList.toggle('dark', api.context.theme === 'dark');
   applyTheme();
@@ -118,7 +145,24 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       q.set('after_event', String(Math.max(...loadedEvents.get(loadedRun)!.keys(), 0)));
     }
     try {
+      if (!force && versionChecks && loadedRun && state?.revision) {
+        try {
+          const versionQuery = new URLSearchParams();
+          if (selectedRun) versionQuery.set('run', selectedRun);
+          else if (ctx.session?.id) versionQuery.set('session', ctx.session.id);
+          else versionQuery.set('run', loadedRun);
+          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown };
+          if (version.runId === state.current?.run.id && typeof version.revision === 'string' && version.revision === state.revision) {
+            if (error) { error = ''; render(); }
+            return;
+          }
+        } catch {
+          // Fall through to full state. A successful response below re-enables checks on a new broker.
+          versionChecks = false;
+        }
+      }
       const next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      versionChecks = typeof next.revision === 'string';
       error = '';
       const json = JSON.stringify(next);
       if (!force && json === lastJson) return;
@@ -211,10 +255,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     };
   }
 
-  function render() {
+  function render(interactive = false) {
     // Never re-render under the user's cursor; the next poll after blur catches up.
     const active = document.activeElement;
-    if (active && root.contains(active) && /^(TEXTAREA|INPUT)$/.test(active.tagName)) return;
+    if (!interactive && active && root.contains(active) && /^(TEXTAREA|INPUT|SELECT)$/.test(active.tagName)) return;
     const atBottom = container.scrollHeight - container.scrollTop - container.clientHeight < 60;
     const keepTop = container.scrollTop;
     const scroller = root.querySelector<HTMLElement>('.scroll');
@@ -291,7 +335,15 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   }
 
   function runView(d: RunDetailDTO, errHtml: string): string {
-    const tl = buildTimeline(d);
+    const query = filters.text.trim().toLowerCase();
+    const filtered = d.agents.filter((a) => (!filters.onlyActive || laneMustStayExpanded(a, d))
+      && (!filters.provider || a.provider === filters.provider)
+      && (!filters.role || a.role === filters.role)
+      && (!query || a.id.toLowerCase().includes(query)));
+    const expanded = expansions(d.run.id);
+    const visible = new Set(filtered.filter((a) => laneMustStayExpanded(a, d) || expanded[a.id] === true).map((a) => a.id));
+    const folded = filtered.filter((a) => !visible.has(a.id));
+    const tl = buildTimeline(d, { includeAgents: visible });
     const ended = d.run.status === 'ended';
     const ending = runPhase(d.run) === 'ending';
     const pending = d.gates.filter((g) => g.status === 'pending');
@@ -330,10 +382,23 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${errHtml}</div>`;
     const older = state!.history && (state!.history.beforeEvent || state!.history.beforeMessage)
       ? '<div class="pad" style="text-align:center"><button data-act="load-older">Load older timeline</button></div>' : '';
-    return top + older + timelineView(tl, d) + drawer(d);
+    return top + timelineToolbar(d) + older + timelineView(tl, d, folded) + drawer(d);
   }
 
-  function timelineView(tl: Timeline, d: RunDetailDTO): string {
+  function timelineToolbar(d: RunDetailDTO): string {
+    const providers = [...new Set(d.agents.map((a) => a.provider))].sort();
+    const roles = [...new Set(d.agents.map((a) => a.role))].sort();
+    const options = (values: string[], selectedValue: string) => values.map((value) =>
+      `<option value="${esc(value)}"${value === selectedValue ? ' selected' : ''}>${esc(value)}</option>`).join('');
+    return `<div class="timeline-tools" data-toolbar>
+      <button data-act="active-filter">${filters.onlyActive ? 'Only active' : 'All agents'}</button>
+      <label class="sub">Provider <select data-filter="provider"><option value="">all</option>${options(providers, filters.provider)}</select></label>
+      <label class="sub">Role <select data-filter="role"><option value="">all</option>${options(roles, filters.role)}</select></label>
+      <label class="sub">Agent <input data-filter="text" value="${esc(filters.text)}" placeholder="filter id"></label>
+    </div>`;
+  }
+
+  function timelineView(tl: Timeline, d: RunDetailDTO, folded: AgentDTO[]): string {
     const width = Math.max(container.clientWidth, 360);
     const laneW = Math.max(150, Math.min(260, Math.floor((width - GUTTER) / tl.lanes.length)));
     const totalW = GUTTER + laneW * tl.lanes.length;
@@ -347,12 +412,13 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const heads = tl.lanes.map((l, i) => {
       const a = agents.get(l.id);
       const sel = selected?.type === 'agent' && selected.id === l.id;
+      const canFold = !!a && !laneMustStayExpanded(a, d);
       return `<div class="lane-h ${state!.me === l.id ? 'me' : ''}" style="width:${laneW}px;${sel ? 'background:var(--card)' : ''}"
         ${l.id === USER_LANE ? '' : `data-act="select" data-type="agent" data-id="${esc(l.id)}"`}>
-        <b style="color:${LANE_COLORS[i % LANE_COLORS.length]}">${esc(l.label)}${state!.me === l.id ? ' · this session' : ''}</b>
+        <b style="color:${LANE_COLORS[i % LANE_COLORS.length]}">${l.depth ? '↳ ' : ''}${esc(l.label)}${state!.me === l.id ? ' · this session' : ''}</b>
         <div class="sub">${esc(l.sub)}</div>
         ${a ? `<span class="badge b-${esc(a.status)}">${a.busy ? '<span class="spin"></span> ' : ''}${esc(a.status)}</span>` : ''}
-        ${a ? laneUsageHtml(a.usage) : ''}</div>`;
+        ${a ? laneUsageHtml(a.usage) : ''}${canFold ? ` <button data-act="lane-collapse" data-id="${esc(a.id)}" title="Collapse lane">−</button>` : ''}</div>`;
     }).join('');
 
     const parts: string[] = [];
@@ -382,7 +448,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       parts.push(r.kind === 'arrow' ? arrow(r, yy, cx, laneW, !!isSel) : node(r, yy, cx, laneW, !!isSel));
     });
 
-    return `<div class="scroll"><div style="width:${totalW}px">
+    const summaries = folded.length ? `<div class="folded-lanes">${folded.map((a) => `<button class="folded-lane" data-act="lane-expand" data-type="agent" data-id="${esc(a.id)}">
+      <b>${esc(a.id)}</b> <span class="sub">${esc(a.role)} · ${esc(a.provider)} · ${esc(a.status)} · ${esc(duration(a.usage.totalMs))}</span></button>`).join('')}</div>` : '';
+    return `${summaries}<div class="scroll"><div style="width:${totalW}px">
       <div class="lanes"><div style="width:${GUTTER}px;flex:none"></div>${heads}</div>
       <svg width="${totalW}" height="${height}" viewBox="0 0 ${totalW} ${height}">
         <defs>${(['neutral', 'ok', 'accent', 'warn', 'error', 'muted'] as Tone[]).map((t) =>
@@ -391,6 +459,14 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${parts.join('')}
       </svg></div></div>`;
   }
+
+  const duration = (ms: number | null) => {
+    if (ms === null) return 'duration unknown';
+    const seconds = Math.max(0, Math.round(ms / 1000));
+    if (seconds < 60) return `${seconds}s`;
+    const minutes = Math.floor(seconds / 60);
+    return `${minutes}m ${seconds % 60}s`;
+  };
 
   function arrow(r: Extract<Row, { kind: 'arrow' }>, y: number, cx: (l: number) => number, laneW: number, sel: boolean) {
     const x1 = cx(r.from), x2 = cx(r.to);
@@ -577,6 +653,13 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     switch (ds.act) {
       case 'open-run': selectedRun = id; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true); break;
       case 'back': selectedRun = null; selected = null; notificationDeduper.reset(); void refresh(true); break;
+      case 'active-filter': filters.onlyActive = !filters.onlyActive; render(); break;
+      case 'lane-expand':
+        if (state?.current) { saveExpansion(state.current.run.id, id, true); selected = { type: 'agent', id }; render(); }
+        break;
+      case 'lane-collapse':
+        if (state?.current) { saveExpansion(state.current.run.id, id, false); render(); }
+        break;
       case 'load-older': void loadOlder().catch((e) => { error = (e as Error).message; render(); }); break;
       case 'load-result':
         el.setAttribute('disabled', '');
@@ -733,6 +816,20 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     }
   };
   root.addEventListener('click', onClick);
+  const onFilter = (ev: Event) => {
+    const el = ev.target as HTMLInputElement | HTMLSelectElement;
+    const filter = el.dataset.filter as 'provider' | 'role' | 'text' | undefined;
+    if (!filter) return;
+    filters[filter] = el.value;
+    render(true);
+    if (filter === 'text') {
+      const input = root.querySelector<HTMLInputElement>('[data-filter="text"]');
+      input?.focus();
+      input?.setSelectionRange(input.value.length, input.value.length);
+    }
+  };
+  root.addEventListener('change', onFilter);
+  root.addEventListener('input', onFilter);
   const onToggle = (ev: Event) => {
     const el = ev.target as HTMLDetailsElement;
     if (!el.matches('details[data-diff]')) return;
@@ -753,7 +850,17 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const unsub = api.onContextChange(() => {
     applyTheme(); selectedRun = null; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true);
   });
-  const timer = window.setInterval(() => { void refresh(); }, POLL_MS);
+  const poll = () => {
+    if (document.visibilityState === 'hidden') {
+      const now = Date.now();
+      if (now - lastHiddenPoll < HIDDEN_POLL_MS) return;
+      lastHiddenPoll = now;
+    }
+    void refresh();
+  };
+  const onVisibility = () => { if (document.visibilityState !== 'hidden') void refresh(); };
+  document.addEventListener('visibilitychange', onVisibility);
+  const timer = window.setInterval(poll, POLL_MS);
   void refresh(true);
 
   teardown = () => {
@@ -761,7 +868,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     window.removeEventListener('resize', onResize);
     unsub();
     root.removeEventListener('click', onClick);
+    root.removeEventListener('change', onFilter);
+    root.removeEventListener('input', onFilter);
     root.removeEventListener('toggle', onToggle, true);
+    document.removeEventListener('visibilitychange', onVisibility);
     container.innerHTML = '';
   };
 }

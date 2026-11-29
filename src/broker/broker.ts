@@ -1443,7 +1443,14 @@ export class Broker {
       runs: store.runSummaries(),
       runsCount: store.runCount(),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
+      ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
     };
+  }
+
+  stateVersion(appSessionId: string | null, runId: string | null) {
+    const me = appSessionId ? this.d.store.agentByAppSession(appSessionId) : null;
+    const showRun = runId ?? me?.runId ?? null;
+    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun) } : { runId: null, revision: null };
   }
 
   detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,

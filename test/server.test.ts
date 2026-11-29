@@ -21,6 +21,10 @@ class StubCloudCli extends HttpCloudCli {
 const fakeBroker = {
   roleProviders: () => ({}),
   state: () => ({}),
+  stateVersion: (sessionId: string | null, runId: string | null) => {
+    const resolved = runId ?? (sessionId ? 'r-session' : null);
+    return { runId: resolved, revision: `7.8.9.10.${resolved}`, eventId: 7, messageId: 8, gateId: 9, reviewId: 10 };
+  },
   handleTool: async () => ({ ok: true, text: 'ok' }),
   decideGate: () => { throw new ToolError('Gate #3 is already approved.', 409); },
   gateDiff: (id: number) => {
@@ -100,6 +104,18 @@ describe('broker HTTP hardening and diagnostics', () => {
     });
     expect(result.status).toBe(403);
     expect((await request('GET', '/state', { headers: { origin: 'null' } })).status).toBe(403);
+  });
+
+  it('serves an authorized lightweight run revision', async () => {
+    const headers = { 'x-plugin-secret-apikey': 'tab-key' };
+    expect((await request('GET', '/state/version?run=r-1')).status).toBe(401);
+    expect((await request('GET', '/state/version', { headers })).status).toBe(400);
+    expect(await request('GET', '/state/version?run=r-1', { headers })).toMatchObject({
+      status: 200, body: { runId: 'r-1', revision: '7.8.9.10.r-1', eventId: 7, messageId: 8, gateId: 9, reviewId: 10 },
+    });
+    expect(await request('GET', '/state/version?session=lead-app', { headers })).toMatchObject({
+      status: 200, body: { runId: 'r-session', revision: '7.8.9.10.r-session' },
+    });
   });
 
   it('accepts a legacy missing protocol header and clearly rejects an explicit mismatch', async () => {

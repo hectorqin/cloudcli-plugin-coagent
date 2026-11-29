@@ -815,6 +815,46 @@ export class Store {
       : this.db.prepare('SELECT * FROM reviews WHERE run_id = ? ORDER BY id').all(runId);
     return (rows as Row[]).map(toReview);
   }
+
+  /**
+   * A compact run change token. The four id components are monotonic; the final state signature catches in-place
+   * changes (agent status, delivery, gate/review decisions) which do not allocate a new row.
+   */
+  stateVersion(runId: string): { revision: string; eventId: number; messageId: number; gateId: number; reviewId: number } {
+    const ids = this.db.prepare(`SELECT
+      (SELECT COALESCE(MAX(id),0) FROM events WHERE run_id = ?) event_id,
+      (SELECT COALESCE(MAX(id),0) FROM messages WHERE run_id = ?) message_id,
+      (SELECT COALESCE(MAX(id),0) FROM gates WHERE run_id = ?) gate_id,
+      (SELECT COALESCE(MAX(id),0) FROM reviews WHERE run_id = ?) review_id,
+      (SELECT COALESCE(MAX(id),0) || ':' || COALESCE(SUM(ended_at IS NULL),0) || ':' ||
+        COALESCE(SUM(usage_kind='turn'),0) || ':' || COALESCE(SUM(duration_ms),0) || ':' || COALESCE(SUM(context_tokens),0) || ':' ||
+        COALESCE(SUM(context_window),0) || ':' || COALESCE(SUM(input_tokens),0) || ':' ||
+        COALESCE(SUM(output_tokens),0) || ':' || COALESCE(MAX(ended_at),'') FROM turns WHERE run_id = ?) turn_state,
+      (SELECT COALESCE(SUM(ended_at IS NULL),0) FROM turns WHERE run_id = ?) open_turns,
+      (SELECT COUNT(*) || ':' || COALESCE(SUM(attempts),0) || ':' ||
+        COALESCE(SUM(delivery_state='queued'),0) || ':' || COALESCE(SUM(delivery_state='dispatching'),0) || ':' ||
+        COALESCE(SUM(delivery_state='delivered'),0) || ':' || COALESCE(SUM(delivery_state='cancelled'),0)
+        FROM messages WHERE run_id = ?) message_state,
+      (SELECT COUNT(*) || ':' || COALESCE(SUM(status='pending'),0) || ':' || COALESCE(SUM(status='approved'),0) || ':' ||
+        COALESCE(SUM(status='rejected'),0) || ':' || COALESCE(SUM(status='failed'),0) FROM gates WHERE run_id = ?) gate_state,
+      (SELECT COUNT(*) || ':' || COALESCE(SUM(status='pending'),0) || ':' || COALESCE(SUM(status='running'),0) || ':' ||
+        COALESCE(SUM(status='passed'),0) || ':' || COALESCE(SUM(status='blocked'),0) || ':' || COALESCE(SUM(status='failed'),0)
+        FROM reviews WHERE run_id = ?) review_state`).get(runId, runId, runId, runId, runId, runId, runId, runId, runId) as Row;
+    const parts = (this.db.prepare(`SELECT id || ':' || status || ':' || COALESCE(resume_at,'') AS value
+      FROM agents WHERE run_id = ? ORDER BY id`).all(runId) as Row[]).map((r) => String(r.value));
+    parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state));
+    // Open-turn duration is derived from the clock rather than a stored column, so let it tick once per second.
+    if (Number(ids.open_turns) > 0) parts.push(`clock:${Math.floor(this.now().getTime() / 1000)}`);
+    const run = this.db.prepare("SELECT status || ':' || plan_status || ':' || COALESCE(ending_at,'') AS value FROM runs WHERE id = ?")
+      .get(runId) as Row | undefined;
+    parts.push(String(run?.value ?? 'missing'));
+    parts.push([...this.busy].filter((id) => parts.some((p) => p.startsWith(`${id}:`))).sort().map((id) => `b:${id}`).join(','));
+    let hash = 2166136261;
+    for (const ch of parts.join('|')) { hash ^= ch.charCodeAt(0); hash = Math.imul(hash, 16777619); }
+    const eventId = Number(ids.event_id), messageId = Number(ids.message_id), gateId = Number(ids.gate_id), reviewId = Number(ids.review_id);
+    return { eventId, messageId, gateId, reviewId,
+      revision: `${eventId}.${messageId}.${gateId}.${reviewId}.${(hash >>> 0).toString(36)}` };
+  }
   latestReview(runId: string, subjectWorker: string): ReviewDTO | null {
     const r = this.db.prepare('SELECT * FROM reviews WHERE run_id = ? AND subject_worker = ? ORDER BY round DESC LIMIT 1')
       .get(runId, subjectWorker) as Row | undefined;

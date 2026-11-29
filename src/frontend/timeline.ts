@@ -2,12 +2,20 @@
  * Pure layout for the swimlane timeline: turns run state into lanes, ordered rows and turn bars.
  * Rows are ordinal (one per item, oldest first), not proportional to wall time, so bursts stay readable.
  */
-import type { EventDTO, MessageDTO, RunDetailDTO } from '../shared/protocol.js';
+import type { AgentDTO, EventDTO, MessageDTO, RunDetailDTO } from '../shared/protocol.js';
 import { utcClock as clock } from './clock.js';
 
 export const USER_LANE = '__user';
 
-export interface Lane { id: string; label: string; sub: string }
+export interface Lane {
+  id: string;
+  label: string;
+  sub: string;
+  /** Grouping is visual only: reviewer and handoff lanes remain first-class timeline lanes. */
+  parentId?: string;
+  relation?: string;
+  depth?: number;
+}
 
 export type Tone = 'neutral' | 'ok' | 'accent' | 'warn' | 'error' | 'muted';
 
@@ -26,29 +34,83 @@ export interface Bar { lane: number; start: number; end: number | null; ok: bool
 
 export interface Timeline { lanes: Lane[]; rows: Row[]; bars: Bar[] }
 
+export interface TimelineOptions { includeAgents?: ReadonlySet<string> }
+
 const firstLine = (s: string) => s.split('\n').find((l) => l.trim())?.trim() ?? '';
 
 
-export function buildTimeline(d: RunDetailDTO): Timeline {
+/** Agents whose work is not safely summarised into a folded row. */
+export function laneMustStayExpanded(a: AgentDTO, d: RunDetailDTO): boolean {
+  return a.role === 'lead' || !['reported', 'merged', 'ended'].includes(a.status)
+    || d.gates.some((g) => g.status === 'pending' && (g.subjectAgent === a.id || g.requestedBy === a.id));
+}
+
+function groupedAgents(d: RunDetailDTO, include?: ReadonlySet<string>): { agent: AgentDTO; parentId?: string; relation?: string; depth: number }[] {
+  const agents = d.agents.filter((a) => !include || include.has(a.id));
+  const present = new Set(agents.map((a) => a.id));
+  const parent = new Map<string, { id: string; relation: string }>();
+  for (const review of d.reviews ?? []) {
+    if (review.reviewerAgent && present.has(review.reviewerAgent) && present.has(review.subjectWorker)) {
+      parent.set(review.reviewerAgent, { id: review.subjectWorker, relation: `review round ${review.round} · ${review.verdict ?? review.status}` });
+    }
+  }
+  for (const event of d.events) {
+    if (event.type !== 'handoff') continue;
+    const from = String(event.data.from ?? event.agentId ?? '');
+    const to = String(event.data.to ?? '');
+    if (present.has(from) && present.has(to) && !parent.has(to)) parent.set(to, { id: from, relation: 'handoff successor' });
+  }
+  const children = new Map<string, AgentDTO[]>();
+  const roots: AgentDTO[] = [];
+  for (const agent of agents) {
+    const p = parent.get(agent.id);
+    if (p && p.id !== agent.id) {
+      const xs = children.get(p.id) ?? [];
+      xs.push(agent);
+      children.set(p.id, xs);
+    } else roots.push(agent);
+  }
+  const out: { agent: AgentDTO; parentId?: string; relation?: string; depth: number }[] = [];
+  const seen = new Set<string>();
+  const add = (agent: AgentDTO, depth: number) => {
+    if (seen.has(agent.id)) return;
+    seen.add(agent.id);
+    const p = parent.get(agent.id);
+    out.push({ agent, ...(p ? { parentId: p.id, relation: p.relation } : {}), depth });
+    for (const child of children.get(agent.id) ?? []) add(child, depth + 1);
+  };
+  for (const agent of roots) add(agent, 0);
+  // Defensive fallback for malformed/cyclic relationship data.
+  for (const agent of agents) add(agent, 0);
+  return out;
+}
+
+export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): Timeline {
   const lanes: Lane[] = [{ id: USER_LANE, label: 'You', sub: 'approvals & messages' }];
-  for (const a of d.agents) {
+  for (const { agent: a, parentId, relation, depth } of groupedAgents(d, options.includeAgents)) {
     const rounds = (d.reviews ?? []).filter((r) => r.subjectWorker === a.id)
       .map((r) => `round ${r.round} · ${r.verdict ?? r.status}`).join(' · ');
-    lanes.push({ id: a.id, label: a.id, sub: `${a.role} · ${a.provider}${rounds ? ` · ${rounds}` : ''}` });
+    lanes.push({ id: a.id, label: a.id, sub: `${a.role} · ${a.provider}${relation ? ` · ${relation}` : ''}${rounds ? ` · ${rounds}` : ''}`,
+      ...(parentId ? { parentId, relation } : {}), depth });
   }
+  const laneIndexes = new Map(lanes.map((lane, i) => [lane.id, i]));
   const laneOf = (id: string | null) => {
-    const i = lanes.findIndex((l) => l.id === (id ?? USER_LANE));
-    return i < 0 ? 0 : i;
+    return laneIndexes.get(id ?? USER_LANE) ?? -1;
   };
   const gateById = new Map(d.gates.map((g) => [g.id, g]));
 
   type Entry = { ts: string; order: number; row: Row | null; ev?: EventDTO };
   const entries: Entry[] = [];
 
-  for (const m of d.messages) entries.push({ ts: m.createdAt, order: 1, row: messageRow(m, laneOf) });
+  for (const m of d.messages) {
+    const from = laneOf(m.from), to = laneOf(m.to);
+    if (from < 0 || to < 0) continue;
+    entries.push({ ts: m.createdAt, order: 1, row: messageRow(m, from, to) });
+  }
 
   for (const e of d.events) {
     const lane = laneOf(e.agentId);
+    if (lane < 0) continue;
     const ref: Ref = { type: 'event', id: e.id };
     let row: Row | null = null;
     switch (e.type) {
@@ -78,6 +140,7 @@ export function buildTimeline(d: RunDetailDTO): Timeline {
         break;
       case 'handoff':
         // An arrow from the old worker's lane to the worker that took over.
+        if (laneOf(String(e.data.to ?? '')) < 0) { row = null; break; }
         row = {
           kind: 'arrow', ts: e.createdAt, from: lane, to: laneOf(String(e.data.to ?? '')), tone: 'accent', pending: false, ref,
           label: `handoff → ${String(e.data.to ?? '')} · ${String(e.data.provider ?? '')}`,
@@ -145,14 +208,14 @@ export function buildTimeline(d: RunDetailDTO): Timeline {
   return { lanes, rows, bars };
 }
 
-function messageRow(m: MessageDTO, laneOf: (id: string | null) => number): Row {
+function messageRow(m: MessageDTO, from: number, to: number): Row {
   const ref: Ref = { type: 'message', id: m.id };
   if (m.kind === 'system') {
-    return { kind: 'node', ts: m.createdAt, lane: laneOf(m.to), label: firstLine(m.body), tone: /fail/i.test(m.body) ? 'error' : 'muted', shape: 'dot', ref };
+    return { kind: 'node', ts: m.createdAt, lane: to, label: firstLine(m.body), tone: /fail/i.test(m.body) ? 'error' : 'muted', shape: 'dot', ref };
   }
   const tone: Tone = m.kind === 'result' ? 'ok' : m.kind === 'gate' ? (/REJECTED|FAILED/.test(m.body) ? 'error' : 'accent') : 'neutral';
   const label = m.kind === 'gate' ? gateLabel(m.body) : firstLine(m.body);
-  return { kind: 'arrow', ts: m.createdAt, from: laneOf(m.from), to: laneOf(m.to), label, tone, pending: m.state ? m.state === 'queued' || m.state === 'dispatching' : !m.deliveredAt, ref };
+  return { kind: 'arrow', ts: m.createdAt, from, to, label, tone, pending: m.state ? m.state === 'queued' || m.state === 'dispatching' : !m.deliveredAt, ref };
 }
 
 function gateLabel(body: string): string {

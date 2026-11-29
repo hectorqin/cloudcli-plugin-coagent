@@ -255,6 +255,16 @@ export interface HistoryCursorDTO {
   beforeMessage: number | null;
 }
 
+/** Cheap change token for a run. Clients compare it for equality; its id components only move forwards. */
+export interface StateVersionDTO {
+  runId: string | null;
+  revision: string | null;
+  eventId: number;
+  messageId: number;
+  gateId: number;
+  reviewId: number;
+}
+
 /** Response of GET /state for the tab. */
 export interface StateDTO {
   setup: { apiKeyConfigured: boolean; registration: Record<string, string>; autoRegister: boolean };
@@ -266,4 +276,6 @@ export interface StateDTO {
   runsCount?: number;
   /** Non-null ids mean older timeline rows can be requested with the corresponding `before_*` query. */
   history?: HistoryCursorDTO | null;
+  /** Present on newer brokers; older tabs safely ignore it and newer tabs fall back when it is absent. */
+  revision?: string;
 }
