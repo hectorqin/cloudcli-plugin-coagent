@@ -171,15 +171,6 @@ export class Broker {
     }
     this.d.store.setJson('roleProviders', map);
   }
-  /**
-   * Tester exemption: every changed path, including a rename's source, must be a test file. Directories are anchored
-   * at the repo root (`test/`, `tests/`, `__tests__/`); `*.test.*` / `*.spec.*` match at any depth. Renames count both
-   * sides so `git mv src/x.ts test/x.ts` cannot move production code past review.
-   */
-  /**
-   * Auto-review's exemption check. It reads the committed branch only, so uncommitted work makes the tester
-   * non-exempt (conservative); request_merge recomputes the exemption from the locked snapshot taken after commitAll.
-   */
   /** Wait before auto-resuming a worker paused by a quota error whose text gives no reset time. */
   quotaBackoffMinutes(): number {
     const v = this.d.store.getJson<unknown>('quotaBackoffMinutes', DEFAULT_QUOTA_BACKOFF_MINUTES);

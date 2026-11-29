@@ -38,6 +38,10 @@ export async function withRepoMutex<T>(key: string, fn: () => Promise<T>): Promi
   }
 }
 
+/**
+ * Appends one activity line. Providers re-send the same tool call as it progresses (Codex: started → completed),
+ * so an event with a known id replaces its earlier line, and an identical consecutive line is dropped.
+ */
 export function pushActivity(list: { ts: string; text: string; key?: string; }[], event: Record<string, unknown>, text: string, ts: string) {
   const rawKey = event.toolId ?? event.toolCallId ?? event.itemId ?? event.id;
   const key = typeof rawKey === 'string' && rawKey ? rawKey : undefined;
@@ -48,6 +52,7 @@ export function pushActivity(list: { ts: string; text: string; key?: string; }[]
   return next.slice(-ACTIVITY_KEEP);
 }
 
+/** One line describing a normalized CloudCLI run event, or null for events not worth showing. */
 export function describeEvent(e: Record<string, unknown>): string | null {
   const clip = (v: unknown, n: number) => {
     const t = (typeof v === 'string' ? v : JSON.stringify(v ?? '')).replace(/\s+/g, ' ').trim();
@@ -106,6 +111,7 @@ export function reviewSummary(round: number, verdict: 'pass' | 'block', findings
   return `Review round ${round}: ${verdict.toUpperCase()} (${findings.length} finding${findings.length === 1 ? '' : 's'})`
     + (findings.length ? `\n${findings.map((f) => `- [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''}: ${f.problem} — Fix: ${f.fix}`).join('\n')}` : '');
 }
+/** Test-only paths for the tester review exemption: root-anchored test dirs, or a *.test.* / *.spec.* file anywhere. */
 export function isTestPath(p: string): boolean { return /^(?:test|tests|__tests__)\//.test(p) || /(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/.test(p); }
 export function reworkMessage(round: number, findings: ReviewFinding[]): string {
   const data = findings.map((f, i) => `${i + 1}. [${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''}\nProblem: ${f.problem}\nSuggested fix: ${f.fix}`).join('\n\n');
@@ -127,6 +133,7 @@ function capped(value: string, max: number) { return value.length <= max ? value
 function untrustedBlock(label: string, value: string, max: number) { return `${label}\n\`\`\`text\n${capped(value, max).replace(/\`\`\`/g, '\`\`\u200b\`')}\n\`\`\``; }
 export const firstLine = (e: unknown) => (e as Error).message.split('\n')[0];
 
+/** The first task of a worker that takes over from `old` (handoff_agent). */
 export function handoverTask(old: AgentDTO, x: { activity: { text: string; }[]; undelivered: MessageDTO[]; note: string | null; snap: WorkingTreeSnapshot | null; branch: string | null; }): string {
   const why = old.status === 'paused' ? `it was paused by a provider ${old.pauseReason ?? 'limit'}` : old.status === 'error' ? 'its turn failed' : old.status === 'interrupted' ? 'it was interrupted' : `it was ${old.status}`;
   const parts = [`You are taking over the work of ${old.id} (${old.role} on ${old.provider}); ${why}.`];
@@ -147,6 +154,7 @@ export function clipLine(s: string, n: number): string {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 }
 
+/** The message a resumed worker gets in its own session. */
 export function resumeText(a: Pick<AgentDTO, 'branch'>, reason: string): string { return `[coagent] Your previous turn was interrupted (${reason}). ${a.branch ? 'Check your worktree state (git status / git diff)' : 'Check where you left off'} and continue the task; report_result when done.`; }
 export function formatInbox(agentId: string, msgs: MessageDTO[]): string { return `[coagent] ${msgs.length} new message(s) for ${agentId}:\n\n${msgs.map((m) => `### From ${m.from ?? 'user'} · ${m.kind}\n${m.body}`).join('\n\n')}`; }
 export function formatResultSummary(worker: string, result: { summary: string; files: string[]; verification: string | null; openIssues: string | null; }) {
