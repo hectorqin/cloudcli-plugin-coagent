@@ -16,5 +16,8 @@ export default defineConfig({
     },
   }],
   // diff2html's ESM build (lib-esm) uses extensionless imports in a CommonJS package: let Vite transform it.
-  test: { server: { deps: { inline: ['diff2html'] } } },
+  test: {
+    exclude: ['test/e2e/**', 'node_modules/**'],
+    server: { deps: { inline: ['diff2html'] } },
+  },
 });

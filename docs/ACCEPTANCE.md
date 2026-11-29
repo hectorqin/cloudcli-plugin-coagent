@@ -1,10 +1,41 @@
 # Acceptance checklist
 
-Two parts: an automated end-to-end run against the real CloudCLI (`scripts/e2e.mjs`), and a browser checklist for
-the things only a person can see. Use the CloudCLI fork build named in `README.md`
-(`coagent/v1.37.10-coagent.2`) with the current CoAgent plugin installed.
+Three parts: a hermetic CI suite against a fake CloudCLI, a manual automated run against the real CloudCLI, and a
+browser checklist for things only a person can see. Use the CloudCLI fork build named in `README.md` for the latter
+two parts.
 
-## Part 1 — automated end-to-end (`scripts/e2e.mjs`)
+## Part 1 — hermetic CI end-to-end (`npm run test:e2e`)
+
+This suite needs no CloudCLI installation, provider login, API key, or network access. It builds the plugin and starts
+a small fake Agent API. Every fake worker/reviewer executes the real `dist/mcp-shim.js` over stdio, so the exercised
+chain is shim → broker HTTP → SQLite → fake CloudCLI → shim. Run it separately from the unit suite:
+
+```sh
+npm run test:e2e
+```
+
+Each test gets a random-port fake host, temporary `HOME`, temporary broker data directory, and temporary git repo.
+Auto-registration is disabled in the isolated database before startup; the suite asserts that no Claude or Codex
+config is created. Broker processes lead their own process groups and cleanup uses bounded TERM/KILL waits, including
+after the SIGKILL fault-injection case.
+
+The suite covers:
+
+- plan approval, a real writer worktree and commit, `wait_for_agents`, structured review, merge approval, merge to
+  `main`, and worktree removal;
+- a blocking review, automatic rework delivery, a new report, and a passing second review;
+- a terminal provider usage-limit event, pause, and automatic resume using a 60 ms configured backoff (the broker's
+  normal tick still determines the actual retry time);
+- broker SIGKILL during a worker turn, restart recovery to `interrupted`, and preservation without duplication of a
+  message queued during the failed turn;
+- a 409 busy Agent API response followed by exactly one successful retry.
+
+The fault test also starts two brokers against the same database. Current v0.4 behavior is that both start and serve
+state successfully: there is no process-wide database lease. The test records this known limitation without trying to
+enforce a lock; the repo-level persistent lease is roadmap item B9 for v0.5. Do not interpret the observation as a
+supported multi-broker mode.
+
+## Part 2 — manual real-host end-to-end (`scripts/e2e.mjs`)
 
 Hand-run, not part of CI. It creates live sessions, so it needs a running CloudCLI on `127.0.0.1:3001`, a running
 broker (`~/.cloudcli-coagent/runtime.json`) and the plugin's saved API key. It never prints the key or model output.
@@ -47,7 +78,7 @@ It prints `PASS`/`FAIL` per provider, the removed and kept paths, and a `SUMMARY
 | 2026-11-26 | codex | PASS | 86.7 s | r-3c6cd7 | No inline form. Each tab decision reached the lead as a new broker-delivered turn (`turn_start` right after `gate_decided`). Cleanup left nothing behind. |
 | 2026-11-26 | claude | PASS | 50.5 s | r-945c91 | Re-run to verify the rewritten cleanup. It kept the lead's Claude project dir because Claude Code had left an empty `memory/` folder in it; that case is now handled, and I removed the dir by hand. |
 
-## Part 2 — browser checklist
+## Part 3 — browser checklist
 
 Open a git-backed project and run one Claude lead through plan approval, one coder, `wait_for_agents` and merge
 approval (the same task as Part 1 is fine). Keep the lead chat, the CoAgent tab and the sidebar visible.
