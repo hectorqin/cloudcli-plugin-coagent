@@ -1,23 +1,12 @@
-import fs from 'node:fs';
-import path from 'node:path';
-import type {
-  AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MessageDTO, Provider, ToolRequest, ToolResponse,
-} from '../shared/protocol.js';
+import type { AgentDTO, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
-import type { GitOps, WorkingTreeSnapshot } from './git.js';
+import type { GitOps } from './git.js';
 import type { Prompts } from './prompts.js';
 import type { Store } from './store.js';
-import {
-  DEFAULT_QUOTA_BACKOFF_MINUTES, detectQuota, formatUtc, MAX_PAUSE_MS, MAX_QUOTA_BACKOFF_MINUTES, type QuotaHit,
-} from './quota.js';
-import { extractUsage, type TurnUsage } from './usage.js';
+import { DEFAULT_QUOTA_BACKOFF_MINUTES, MAX_QUOTA_BACKOFF_MINUTES } from './quota.js';
 import { createRuntimeState, type RuntimeState } from './runtime.js';
-import {
-  clipLine, describeEvent, fail, firstLine, formatInbox, formatResultSummary, groupBy, handoverTask, hex, isTestPath,
-  parseFindings, positiveInt, pushActivity, resumeText, reviewSummary, reviewTask, reworkMessage, snapshotSummary, str,
-  ToolError, withRepoMutex,
-} from './helpers.js';
+import { fail, isTestPath, pushActivity, ToolError } from './helpers.js';
 import { StateService } from './state.js';
 import { DeliveryService } from './delivery.js';
 import { ReviewService } from './review.js';
@@ -27,42 +16,12 @@ import { TurnService } from './turns.js';
 import { ToolRouter } from './tool-router.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
+export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
+export type { FailedWorktree } from './constants.js';
 
-export const MAX_WORKERS = 4;
-/** Roles that only read. Every other role (including custom ones) writes and gets its own worktree. */
-export const READONLY_ROLES = new Set(['planner', 'reviewer']);
 export const DEFAULT_ROLE_PROVIDERS: Record<string, Provider> = {
   planner: 'claude', coder: 'claude', reviewer: 'codex', tester: 'claude',
 };
-const BACKOFF_MIN = 3_000;
-/** A shim blocked on wait_for_agents/gate_wait polls every few seconds; it holds the lead's inbox while the lease is fresh. */
-const LEASE_MS = 15_000;
-/**
- * Lease on a message while a turn carries it. Renewed on every tick while the turn runs in this process, so an
- * expired lease means the process that dispatched it is gone.
- */
-export const DISPATCH_LEASE_MS = 120_000;
-const FINISHED_STATUSES = new Set(['idle', 'reported', 'merged', 'error', 'ended', 'interrupted']);
-/**
- * Statuses that never receive pushed turns: an interrupted worker waits for the lead to decide; a paused one waits for
- * its resume time (messages to it stay queued until then).
- */
-const NO_DELIVERY = new Set(['merged', 'ended', 'interrupted', 'paused']);
-/** Statuses the tab's Resume action applies to (a paused worker resumes early). */
-const RESUMABLE = new Set(['paused', 'error', 'interrupted']);
-const ORPHAN_NOTE = 'Their turn may have partially executed (files half-edited, commands run), so their task was NOT '
-  + 're-sent automatically.';
-
-/** How often a worker whose turn outlived a broker restart is re-checked with CloudCLI. */
-export const DETACHED_CHECK_MS = 30_000;
-const GONE = new Set(['ended', 'merged']);
-/** A run marked ending for this long with no endRun in progress here gets its stop finished by tick(). */
-export const ENDING_RETRY_MS = 30_000;
-
-const BACKOFF_MAX = 60_000;
-
-/** A worktree endRun kept: the agent may still be writing in it, or the path no longer provably belongs to the run. */
-export interface FailedWorktree { agentId: string; path: string; reason: string }
 
 export interface BrokerDeps {
   store: Store;
@@ -84,19 +43,6 @@ export class Broker {
   private lifecycleService: LifecycleService;
   private turnService: TurnService;
   private toolRouter: ToolRouter;
-  private get backoff() { return this.runtime.backoff; }
-  private get leases() { return this.runtime.leases; }
-  private get waiting() { return this.runtime.waiting; }
-  private get inflight() { return this.runtime.inflight; }
-  private get dispatches() { return this.runtime.dispatches; }
-  private get detached() { return this.runtime.detached; }
-  private get openTurns() { return this.runtime.openTurns; }
-  private get endRunsInProgress() { return this.runtime.endRunsInProgress; }
-  private get finishing() { return this.runtime.finishing; }
-  private get handingOff() { return this.runtime.handingOff; }
-  private get reviewing() { return this.runtime.reviewing; }
-  private get checkingDetached() { return this.runtime.checkingDetached; }
-  private set checkingDetached(value: boolean) { this.runtime.checkingDetached = value; }
   private now: () => number;
   private log: (...args: unknown[]) => void;
 
@@ -104,73 +50,115 @@ export class Broker {
     this.now = d.now ?? Date.now;
     this.log = d.log ?? (() => undefined);
     this.stateService = new StateService(d);
-    this.deliveryService = new DeliveryService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
-    this.reviewService = new ReviewService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
-    this.mergeService = new MergeService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
-    this.lifecycleService = new LifecycleService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
-    this.turnService = new TurnService({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
-    this.toolRouter = new ToolRouter({ deps: d, runtime: this.runtime, now: this.now, log: this.log,
-      call: (name, args) => (this as any)[name](...args) });
+    const base = { deps: d, runtime: this.runtime, now: this.now, log: this.log };
+    this.deliveryService = new DeliveryService({
+      ...base,
+      checkDetached: () => this.checkDetached(), holdsSlot: (a, pending) => this.holdsSlot(a, pending),
+      pausedWait: (a) => this.pausedWait(a), resume: (a) => this.resume(a), resumeDue: () => this.resumeDue(),
+      retryStalledStops: () => this.retryStalledStops(), runOpen: (id) => this.runOpen(id),
+      runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
+      slotWait: (a) => this.slotWait(a),
+    });
+    this.reviewService = new ReviewService({
+      ...base,
+      deliver: (id) => this.deliver(id), runOpen: (id) => this.runOpen(id),
+      slotHolders: (id, except) => this.slotHolders(id, except), uniqueId: (prefix, taken) => this.uniqueId(prefix, taken),
+      workerInFlight: (id) => this.workerInFlight(id),
+    });
+    this.mergeService = new MergeService({
+      ...base, kick: () => this.kick(), runOpen: (id) => this.runOpen(id),
+      workerInFlight: (id) => this.workerInFlight(id)
+    });
+    this.lifecycleService = new LifecycleService({
+      ...base,
+      deliver: (id) => this.deliver(id), failActiveReviewer: (id, reason) => this.failActiveReviewer(id, reason),
+      kick: () => this.kick(), queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
+      quotaBackoffMinutes: () => this.quotaBackoffMinutes(), track: (promise) => this.track(promise),
+      withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn),
+    });
+    this.turnService = new TurnService({
+      ...base,
+      autoEndReportedReadOnly: (id) => this.autoEndReportedReadOnly(id),
+      consumePendingAutoReview: (agent, reason) => this.consumePendingAutoReview(agent, reason),
+      finishStop: (id, data) => this.finishStop(id, data), kick: () => this.kick(),
+      markReviewProviderUnavailable: (provider, until) => this.markReviewProviderUnavailable(provider, until),
+      pause: (agent, hit, error, nudge) => this.pause(agent, hit, error, nudge), processing: (agent) => this.processing(agent),
+      providerUnavailableUntil: (provider) => this.providerUnavailableUntil(provider),
+      quotaBackoffMinutes: () => this.quotaBackoffMinutes(),
+      requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
+      reviewExemptForAgent: (lead, worker) => this.reviewExemptForAgent(lead, worker), sweepOrphans: () => this.sweepOrphans(),
+    });
+    this.toolRouter = new ToolRouter({
+      ...base,
+      autoEndReportedReadOnly: (id) => this.autoEndReportedReadOnly(id),
+      decideGate: (id, approve, comment) => this.decideGate(id, approve, comment), deliver: (id) => this.deliver(id),
+      endAgent: (id, remove, by) => this.endAgent(id, remove, by), endedRunAnswer: (req) => this.endedRunAnswer(req),
+      handoffAgent: (run, lead, worker, provider, note) => this.handoffAgent(run, lead, worker, provider, note),
+      holdLease: (id) => this.holdLease(id), kick: () => this.kick(),
+      queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
+      requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
+      reviewExemptForAgent: (lead, worker) => this.reviewExemptForAgent(lead, worker),
+      reviewExemptForFiles: (role, files) => this.reviewExemptForFiles(role, files), roleProviders: () => this.roleProviders(),
+      runOpen: (id) => this.runOpen(id), slotHolders: (id, except) => this.slotHolders(id, except),
+      uniqueId: (prefix, taken) => this.uniqueId(prefix, taken),
+      waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
+      withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), workerInFlight: (id) => this.workerInFlight(id),
+    });
   }
 
-  private holdLease(...args: any[]) { return (this.deliveryService.holdLease as any)(...args); }
-  private leased(...args: any[]) { return (this.deliveryService.leased as any)(...args); }
-  private queueMessage(...args: any[]) { return (this.deliveryService.queueMessage as any)(...args); }
-  kick(...args: any[]) { return (this.deliveryService.kick as any)(...args); }
-  tick(...args: any[]) { return (this.deliveryService.tick as any)(...args); }
-  private deliver(...args: any[]) { return (this.deliveryService.deliver as any)(...args); }
-  private sweepOrphans(): ReturnType<DeliveryService['sweepOrphans']> { return this.deliveryService.sweepOrphans(); }
-  private waitForAgents(...args: any[]) { return (this.deliveryService.waitForAgents as any)(...args); }
-  async settle(...args: any[]) { return (this.deliveryService.settle as any)(...args); }
-  private track(...args: any[]) { return (this.deliveryService.track as any)(...args); }
-  reviewExemptRoles(...args: any[]) { return (this.reviewService.reviewExemptRoles as any)(...args); }
-  setReviewExemptRoles(...args: any[]) { return (this.reviewService.setReviewExemptRoles as any)(...args); }
-  private reviewExemptForFiles(...args: any[]) { return (this.reviewService.reviewExemptForFiles as any)(...args); }
-  private reviewExemptForAgent(...args: any[]) { return (this.reviewService.reviewExemptForAgent as any)(...args); }
-  private providerUnavailableUntil(...args: any[]) { return (this.reviewService.providerUnavailableUntil as any)(...args); }
-  private markReviewProviderUnavailable(...args: any[]) { return (this.reviewService.markReviewProviderUnavailable as any)(...args); }
-  private requestReview(...args: any[]) { return (this.reviewService.requestReview as any)(...args); }
-  private failActiveReviewer(...args: any[]) { return (this.reviewService.failActiveReviewer as any)(...args); }
-  private consumePendingAutoReview(...args: any[]) { return (this.reviewService.consumePendingAutoReview as any)(...args); }
-  private autoEndReportedReadOnly(...args: any[]) { return (this.reviewService.autoEndReportedReadOnly as any)(...args); }
-  decideGate(...args: any[]) { return (this.mergeService.decideGate as any)(...args); }
-  gateDiff(...args: any[]) { return (this.mergeService.gateDiff as any)(...args); }
+  private holdLease(...args: Parameters<DeliveryService['holdLease']>): ReturnType<DeliveryService['holdLease']> { return this.deliveryService.holdLease(...args); }
+  private leased(...args: Parameters<DeliveryService['leased']>): ReturnType<DeliveryService['leased']> { return this.deliveryService.leased(...args); }
+  private queueMessage(...args: Parameters<DeliveryService['queueMessage']>): ReturnType<DeliveryService['queueMessage']> { return this.deliveryService.queueMessage(...args); }
+  kick(...args: Parameters<DeliveryService['kick']>): ReturnType<DeliveryService['kick']> { return this.deliveryService.kick(...args); }
+  tick(...args: Parameters<DeliveryService['tick']>): ReturnType<DeliveryService['tick']> { return this.deliveryService.tick(...args); }
+  private deliver(...args: Parameters<DeliveryService['deliver']>): ReturnType<DeliveryService['deliver']> { return this.deliveryService.deliver(...args); }
+  private sweepOrphans(...args: Parameters<DeliveryService['sweepOrphans']>): ReturnType<DeliveryService['sweepOrphans']> { return this.deliveryService.sweepOrphans(...args); }
+  private waitForAgents(...args: Parameters<DeliveryService['waitForAgents']>): ReturnType<DeliveryService['waitForAgents']> { return this.deliveryService.waitForAgents(...args); }
+  settle(...args: Parameters<DeliveryService['settle']>): ReturnType<DeliveryService['settle']> { return this.deliveryService.settle(...args); }
+  private track(...args: Parameters<DeliveryService['track']>): ReturnType<DeliveryService['track']> { return this.deliveryService.track(...args); }
+  reviewExemptRoles(...args: Parameters<ReviewService['reviewExemptRoles']>): ReturnType<ReviewService['reviewExemptRoles']> { return this.reviewService.reviewExemptRoles(...args); }
+  setReviewExemptRoles(...args: Parameters<ReviewService['setReviewExemptRoles']>): ReturnType<ReviewService['setReviewExemptRoles']> { return this.reviewService.setReviewExemptRoles(...args); }
+  private reviewExemptForFiles(...args: Parameters<ReviewService['reviewExemptForFiles']>): ReturnType<ReviewService['reviewExemptForFiles']> { return this.reviewService.reviewExemptForFiles(...args); }
+  private reviewExemptForAgent(...args: Parameters<ReviewService['reviewExemptForAgent']>): ReturnType<ReviewService['reviewExemptForAgent']> { return this.reviewService.reviewExemptForAgent(...args); }
+  private providerUnavailableUntil(...args: Parameters<ReviewService['providerUnavailableUntil']>): ReturnType<ReviewService['providerUnavailableUntil']> { return this.reviewService.providerUnavailableUntil(...args); }
+  private markReviewProviderUnavailable(...args: Parameters<ReviewService['markReviewProviderUnavailable']>): ReturnType<ReviewService['markReviewProviderUnavailable']> { return this.reviewService.markReviewProviderUnavailable(...args); }
+  private requestReview(...args: Parameters<ReviewService['requestReview']>): ReturnType<ReviewService['requestReview']> { return this.reviewService.requestReview(...args); }
+  private failActiveReviewer(...args: Parameters<ReviewService['failActiveReviewer']>): ReturnType<ReviewService['failActiveReviewer']> { return this.reviewService.failActiveReviewer(...args); }
+  private consumePendingAutoReview(...args: Parameters<ReviewService['consumePendingAutoReview']>): ReturnType<ReviewService['consumePendingAutoReview']> { return this.reviewService.consumePendingAutoReview(...args); }
+  private autoEndReportedReadOnly(...args: Parameters<ReviewService['autoEndReportedReadOnly']>): ReturnType<ReviewService['autoEndReportedReadOnly']> { return this.reviewService.autoEndReportedReadOnly(...args); }
+  decideGate(...args: Parameters<MergeService['decideGate']>): ReturnType<MergeService['decideGate']> { return this.mergeService.decideGate(...args); }
+  gateDiff(...args: Parameters<MergeService['gateDiff']>): ReturnType<MergeService['gateDiff']> { return this.mergeService.gateDiff(...args); }
   private withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T> { return this.mergeService.withLeadRepo(lead, fn); }
-  deleteMergedBranches(...args: any[]) { return (this.mergeService.deleteMergedBranches as any)(...args); }
-  userMessage(...args: any[]) { return (this.lifecycleService.userMessage as any)(...args); }
-  private workerInFlight(...args: any[]) { return (this.lifecycleService.workerInFlight as any)(...args); }
-  private holdsSlot(...args: any[]) { return (this.lifecycleService.holdsSlot as any)(...args); }
-  private slotHolders(runId: string, except?: string): AgentDTO[] { return this.lifecycleService.slotHolders(runId, except); }
-  private slotWait(...args: any[]) { return (this.lifecycleService.slotWait as any)(...args); }
-  private resume(...args: any[]) { return (this.lifecycleService.resume as any)(...args); }
-  private pausedWait(...args: any[]) { return (this.lifecycleService.pausedWait as any)(...args); }
-  private pause(...args: any[]) { return (this.lifecycleService.pause as any)(...args); }
-  resumeWorker(...args: any[]) { return (this.lifecycleService.resumeWorker as any)(...args); }
-  cancelAutoResume(...args: any[]) { return (this.lifecycleService.cancelAutoResume as any)(...args); }
-  private resumeDue(...args: any[]) { return (this.lifecycleService.resumeDue as any)(...args); }
-  endAgent(...args: any[]) { return (this.lifecycleService.endAgent as any)(...args); }
-  private handoffAgent(...args: any[]) { return (this.lifecycleService.handoffAgent as any)(...args); }
-  private removeAgentWorktree(...args: any[]) { return (this.lifecycleService.removeAgentWorktree as any)(...args); }
-  private processing(...args: any[]) { return (this.lifecycleService.processing as any)(...args); }
-  private uniqueId(prefix: string, taken: (id: string) => boolean): string { return this.lifecycleService.uniqueId(prefix, taken); }
-  endRun(...args: any[]) { return (this.lifecycleService.endRun as any)(...args); }
-  private finishStop(...args: any[]) { return (this.lifecycleService.finishStop as any)(...args); }
-  private retryStalledStops(...args: any[]) { return (this.lifecycleService.retryStalledStops as any)(...args); }
-  private runOpen(...args: any[]) { return (this.lifecycleService.runOpen as any)(...args); }
-  private stopRun(...args: any[]) { return (this.lifecycleService.stopRun as any)(...args); }
-  private removeRunWorktrees(...args: any[]) { return (this.lifecycleService.removeRunWorktrees as any)(...args); }
-  private stillWorking(...args: any[]) { return (this.lifecycleService.stillWorking as any)(...args); }
-  private endedRunAnswer(...args: any[]) { return (this.lifecycleService.endedRunAnswer as any)(...args); }
-  recordWorkspaceEvent(...args: any[]) { return (this.lifecycleService.recordWorkspaceEvent as any)(...args); }
-  recover(): Promise<{ interrupted: string[]; detached: string[]; requeued: number[] }> { return this.turnService.recover(); }
-  private checkDetached(...args: any[]) { return (this.turnService.checkDetached as any)(...args); }
-  private parentSessionFor(...args: any[]) { return (this.turnService.parentSessionFor as any)(...args); }
-  private runTurn(...args: any[]) { return (this.turnService.runTurn as any)(...args); }
+  deleteMergedBranches(...args: Parameters<MergeService['deleteMergedBranches']>): ReturnType<MergeService['deleteMergedBranches']> { return this.mergeService.deleteMergedBranches(...args); }
+  userMessage(...args: Parameters<LifecycleService['userMessage']>): ReturnType<LifecycleService['userMessage']> { return this.lifecycleService.userMessage(...args); }
+  private workerInFlight(...args: Parameters<LifecycleService['workerInFlight']>): ReturnType<LifecycleService['workerInFlight']> { return this.lifecycleService.workerInFlight(...args); }
+  private holdsSlot(...args: Parameters<LifecycleService['holdsSlot']>): ReturnType<LifecycleService['holdsSlot']> { return this.lifecycleService.holdsSlot(...args); }
+  private slotHolders(...args: Parameters<LifecycleService['slotHolders']>): ReturnType<LifecycleService['slotHolders']> { return this.lifecycleService.slotHolders(...args); }
+  private slotWait(...args: Parameters<LifecycleService['slotWait']>): ReturnType<LifecycleService['slotWait']> { return this.lifecycleService.slotWait(...args); }
+  private resume(...args: Parameters<LifecycleService['resume']>): ReturnType<LifecycleService['resume']> { return this.lifecycleService.resume(...args); }
+  private pausedWait(...args: Parameters<LifecycleService['pausedWait']>): ReturnType<LifecycleService['pausedWait']> { return this.lifecycleService.pausedWait(...args); }
+  private pause(...args: Parameters<LifecycleService['pause']>): ReturnType<LifecycleService['pause']> { return this.lifecycleService.pause(...args); }
+  resumeWorker(...args: Parameters<LifecycleService['resumeWorker']>): ReturnType<LifecycleService['resumeWorker']> { return this.lifecycleService.resumeWorker(...args); }
+  cancelAutoResume(...args: Parameters<LifecycleService['cancelAutoResume']>): ReturnType<LifecycleService['cancelAutoResume']> { return this.lifecycleService.cancelAutoResume(...args); }
+  private resumeDue(...args: Parameters<LifecycleService['resumeDue']>): ReturnType<LifecycleService['resumeDue']> { return this.lifecycleService.resumeDue(...args); }
+  endAgent(...args: Parameters<LifecycleService['endAgent']>): ReturnType<LifecycleService['endAgent']> { return this.lifecycleService.endAgent(...args); }
+  private handoffAgent(...args: Parameters<LifecycleService['handoffAgent']>): ReturnType<LifecycleService['handoffAgent']> { return this.lifecycleService.handoffAgent(...args); }
+  private removeAgentWorktree(...args: Parameters<LifecycleService['removeAgentWorktree']>): ReturnType<LifecycleService['removeAgentWorktree']> { return this.lifecycleService.removeAgentWorktree(...args); }
+  private processing(...args: Parameters<LifecycleService['processing']>): ReturnType<LifecycleService['processing']> { return this.lifecycleService.processing(...args); }
+  private uniqueId(...args: Parameters<LifecycleService['uniqueId']>): ReturnType<LifecycleService['uniqueId']> { return this.lifecycleService.uniqueId(...args); }
+  endRun(...args: Parameters<LifecycleService['endRun']>): ReturnType<LifecycleService['endRun']> { return this.lifecycleService.endRun(...args); }
+  private finishStop(...args: Parameters<LifecycleService['finishStop']>): ReturnType<LifecycleService['finishStop']> { return this.lifecycleService.finishStop(...args); }
+  private retryStalledStops(...args: Parameters<LifecycleService['retryStalledStops']>): ReturnType<LifecycleService['retryStalledStops']> { return this.lifecycleService.retryStalledStops(...args); }
+  private runOpen(...args: Parameters<LifecycleService['runOpen']>): ReturnType<LifecycleService['runOpen']> { return this.lifecycleService.runOpen(...args); }
+  private stopRun(...args: Parameters<LifecycleService['stopRun']>): ReturnType<LifecycleService['stopRun']> { return this.lifecycleService.stopRun(...args); }
+  private removeRunWorktrees(...args: Parameters<LifecycleService['removeRunWorktrees']>): ReturnType<LifecycleService['removeRunWorktrees']> { return this.lifecycleService.removeRunWorktrees(...args); }
+  private stillWorking(...args: Parameters<LifecycleService['stillWorking']>): ReturnType<LifecycleService['stillWorking']> { return this.lifecycleService.stillWorking(...args); }
+  private endedRunAnswer(...args: Parameters<LifecycleService['endedRunAnswer']>): ReturnType<LifecycleService['endedRunAnswer']> { return this.lifecycleService.endedRunAnswer(...args); }
+  recordWorkspaceEvent(...args: Parameters<LifecycleService['recordWorkspaceEvent']>): ReturnType<LifecycleService['recordWorkspaceEvent']> { return this.lifecycleService.recordWorkspaceEvent(...args); }
+  recover(...args: Parameters<TurnService['recover']>): ReturnType<TurnService['recover']> { return this.turnService.recover(...args); }
+  private checkDetached(...args: Parameters<TurnService['checkDetached']>): ReturnType<TurnService['checkDetached']> { return this.turnService.checkDetached(...args); }
+  private parentSessionFor(...args: Parameters<TurnService['parentSessionFor']>): ReturnType<TurnService['parentSessionFor']> { return this.turnService.parentSessionFor(...args); }
+  private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
   handleTool(req: ToolRequest): Promise<ToolResponse> { return this.toolRouter.handleTool(req); }
 
   // ── settings ──────────────────────────────────────────────────────
@@ -205,162 +193,9 @@ export class Broker {
     this.d.store.setJson('quotaBackoffMinutes', v);
   }
 
-  // ── MCP tools ─────────────────────────────────────────────────────
-
-
-
-  /**
-   * Identity comes from what the shim observed (provider session id), never from the model.
-   * `agent_id` is only used to bind a freshly spawned worker on its first call (before its provider id is known),
-   * or as a last resort when the provider exposes no session id at all.
-   */
-
-
-  // ── user actions from the tab ─────────────────────────────────────
-
-
-
-  // ── worker slots ──────────────────────────────────────────────────
-  /** Includes turns owned by this process and turns found running after recovery. */
-
-  /**
-   * Whether a worker takes one of the MAX_WORKERS slots: it is working (or its turn outlived a restart), it is
-   * interrupted or paused (it will continue), it has work queued or in flight, or it is a writer whose unmerged worktree could still be merged.
-   * Finished read-only workers without pending messages, and ended/merged workers, hold none.
-   */
-  /** Rework for a worker that holds no slot needs a free one; null when it can be delivered as usual. */
-
-  /** A message to an interrupted worker is the decision to continue it in its session. */
-
-  /** A message to a paused worker waits for its resume. null when it is not paused. */
-
-  /**
-   * A worker's turn failed on a provider usage/rate limit: pause it until the quota resets (or the configured backoff)
-   * instead of marking it failed. `nudge`: CloudCLI had accepted the turn, so the resume must tell it that the turn was
-   * cut off. Messages carried by a turn that was never accepted are back in the queue and are simply delivered then.
-   */
-
-  /**
-   * Continues a paused, failed or interrupted worker in its own session (tick() for a due pause, or the user's Resume
-   * button). It goes idle and, when it was cut off mid-turn, gets one resume message. That message is an ordinary
-   * delivery: never repeated, and if this turn hits the limit again the worker is paused again with a fresh time.
-   */
-
-  /** The user cancelled a paused worker's auto-resume: it becomes interrupted and the lead decides. */
-
-  /** tick(): resumes every paused worker whose time has come (never in a run that is ending or ended). */
-
-  /** Opens one immutable review round and starts its purpose-built read-only reviewer. */
-
-
-  /**
-   * Ends one worker (lead tool `end_agent`, or the user from the tab): it stops receiving messages and frees its
-   * slot. Its worktree is only deleted when asked; its branch is always kept. `by` null = the user.
-   */
-
-  /** Frees a read-only worker only after report_result was accepted and its turn is no longer running. */
-
-  /** Validated rework is queued atomically with reopening, so auto-end can never cancel or strand it. */
-
-  /**
-   * Lead tool `handoff_agent`: moves a stopped worker's job to a new worker of the same role on `provider`, automating
-   * what a lead would otherwise do by hand (end the old worker, spawn a new one, carry over its branch and changes).
-   *  - Refused while the worker runs a turn (here, or per CloudCLI's session status).
-   *  - Writers: under the repository lock, the old worktree's full content (commits, uncommitted and untracked files)
-   *    is captured without modifying it; the new worktree starts at the old HEAD and gets the uncommitted content,
-   *    verified to be the identical tree. Any failure leaves everything as it was.
-   *  - Read-only roles just start on `provider` in the lead's directory.
-   * Then, in one transaction: the old worker ends (worktree and branch kept, slot freed, queued messages cancelled,
-   * pending merge gate rejected) and the new one is created with a hand-over task. Event `handoff` {from, to, provider}.
-   */
-
-  /** endAgent's worktree removal (caller holds the lead repository lock). Returns the sentence for the reply. */
-
-  /** Whether the agent's CloudCLI session is running a turn. false also when it never had a session or a turn. */
-
-
-  /**
-   * Ends a run (the user, from the tab):
-   *  1. the stop intent is persisted (runs.ending_at) at once: from then on nothing starts a turn or a spawn in it,
-   *     even across a broker restart (recover() completes the stop);
-   *  2. under the lead repository's lock, so it never interleaves with a merge, the synchronous stop barrier:
-   *     pending gates expire, queued messages are cancelled, the run and its agents end;
-   *  3. with `removeWorktrees`, each worktree is deleted only if its agent is provably not running a turn (CloudCLI is
-   *     asked outside the lock) and, re-checked under the lock, the path is still that agent's worktree of the lead
-   *     repository. Anything else is kept and returned. Calling endRun again on an ended run retries this step.
-   */
-
-  /** Completes a stop that endRun persisted but did not finish (restart, or an endRun that died). ending_at stays. */
-
-  /** tick(): a run marked ending for ENDING_RETRY_MS with no endRun in progress here gets its stop finished. */
-
-  /** Whether turns, spawns, gate decisions and merges may still happen in this run. */
-
-  /** The stop barrier of endRun. Synchronous on purpose. False when the run had already ended. */
-
-
-  /** Why an agent's worktree must not be deleted yet, or null when it is provably idle. */
-
-  /** Runs `fn` under the process-wide lock of the lead's repository (no lock if that repository is gone). */
-
-  /**
-   * A lead still blocked in gate_wait / gate_decide / wait_for_agents when the user ended its run gets the
-   * outcome instead of "not part of a run". null = not such a call.
-   */
-
-  /** User-requested cleanup, deliberately separate from endRun: branches are never removed automatically. */
-
 
   // ── state for the tab ─────────────────────────────────────────────
-  state(...args: Parameters<StateService['state']>) { return this.stateService.state(...args); }
-  stateVersion(...args: Parameters<StateService['stateVersion']>) { return this.stateService.stateVersion(...args); }
-  detail(...args: Parameters<StateService['detail']>) { return this.stateService.detail(...args); }
-
-  // ── delivery ──────────────────────────────────────────────────────
-  /** Schedules a delivery pass. Safe to call often. */
-
-  /** One delivery pass: push queued messages to every idle recipient. Also driven by a timer in server.ts. */
-
-  /** Pushes an agent's queued messages as one turn if it can take one now (queued → dispatching). */
-
-  /** A worker's first turn carries its task inside the rendered worker prompt; later turns are inbox batches. */
-
-  /**
-   * Messages left in `dispatching` by a process that is gone (lease expired, not carried by this process).
-   * A worker's are closed, never re-sent: the turn that carried them may have acted on them, so retrying is the
-   * lead's call. A lead's go back to the queue (known limitation: a lead turn cut off mid-way may repeat).
-   */
-
-  /**
-   * Startup recovery (awaited by server.ts before serving). Nothing is in flight in this fresh process, so for each
-   * worker still marked starting/running CloudCLI is asked whether its session is still processing:
-   *  - false → `interrupted`: the lead decides (continue via send_message, or end_agent);
-   *  - true  → stays `running`, detached from us: re-checked every DETACHED_CHECK_MS; its report_result still counts;
-   *  - null (unknown) → `interrupted`, and end_agent refuses to delete its worktree until CloudCLI says idle.
-   * Its in-flight messages are closed either way (never re-sent automatically). Orphaned lead dispatches whose
-   * lease expired go back to the queue; younger ones are swept by later ticks.
-   */
-
-  /** Follows workers whose turn outlived a restart until CloudCLI reports their session idle. */
-
-  /** Workers whose result is still expected soon (a paused one may take hours, so it does not hold back results). */
-
-  /**
-   * One poll of wait_for_agents. The shim repeats it until `pending` is false, so the lead's tool call stays open
-   * like a native subagent call. Returns at once on anything that needs the lead: a failure, a worker's question,
-   * a user message or gate decision.
-   */
-
-  /** Waits for every pending dispatch and delivery (used by tests and shutdown). */
-
-
-  /**
-   * The session a worker's NEW session nests under in CloudCLI's sidebar: the lead's (app id, else provider id). null
-   * for the lead itself, and unless the host says it supports child sessions (unknown = no).
-   */
-
-  /**
-   * Sends one turn carrying the claimed (dispatching) messages `msgIds` to an agent's session through CloudCLI.
-   * They become delivered when the turn was accepted and finished, and go back to the queue otherwise.
-   */
+  state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> { return this.stateService.state(...args); }
+  stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> { return this.stateService.stateVersion(...args); }
+  detail(...args: Parameters<StateService['detail']>): ReturnType<StateService['detail']> { return this.stateService.detail(...args); }
 }

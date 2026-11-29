@@ -11,7 +11,7 @@ export interface StateDeps {
 }
 
 export class StateService {
-  constructor(private d: StateDeps) {}
+  constructor(private d: StateDeps) { }
 
   state(appSessionId: string | null, runId: string | null, beforeEvent: number | null = null, beforeMessage: number | null = null,
     afterEvent: number | null = null, afterMessage: number | null = null): StateDTO {

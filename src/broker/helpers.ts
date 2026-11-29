@@ -38,7 +38,7 @@ export async function withRepoMutex<T>(key: string, fn: () => Promise<T>): Promi
   }
 }
 
-export function pushActivity(list: { ts: string; text: string; key?: string }[], event: Record<string, unknown>, text: string, ts: string) {
+export function pushActivity(list: { ts: string; text: string; key?: string; }[], event: Record<string, unknown>, text: string, ts: string) {
   const rawKey = event.toolId ?? event.toolCallId ?? event.itemId ?? event.id;
   const key = typeof rawKey === 'string' && rawKey ? rawKey : undefined;
   const next = list.slice();
@@ -95,8 +95,10 @@ export function parseFindings(value: unknown): ReviewFinding[] {
     const f = raw as Record<string, unknown>;
     const line = f.line === undefined || f.line === null ? null : Number(f.line);
     if (line !== null && (!Number.isInteger(line) || line < 1)) fail(`finding ${i + 1} line must be a positive integer.`);
-    return { severity: capped(str(f.severity, `findings[${i}].severity`), 80), file: capped(str(f.file, `findings[${i}].file`), 500), line,
-      problem: capped(str(f.problem, `findings[${i}].problem`), 2_000), fix: capped(str(f.fix, `findings[${i}].fix`), 2_000) };
+    return {
+      severity: capped(str(f.severity, `findings[${i}].severity`), 80), file: capped(str(f.file, `findings[${i}].file`), 500), line,
+      problem: capped(str(f.problem, `findings[${i}].problem`), 2_000), fix: capped(str(f.fix, `findings[${i}].fix`), 2_000)
+    };
   });
 }
 
@@ -125,7 +127,7 @@ function capped(value: string, max: number) { return value.length <= max ? value
 function untrustedBlock(label: string, value: string, max: number) { return `${label}\n\`\`\`text\n${capped(value, max).replace(/\`\`\`/g, '\`\`\u200b\`')}\n\`\`\``; }
 export const firstLine = (e: unknown) => (e as Error).message.split('\n')[0];
 
-export function handoverTask(old: AgentDTO, x: { activity: { text: string }[]; undelivered: MessageDTO[]; note: string | null; snap: WorkingTreeSnapshot | null; branch: string | null }): string {
+export function handoverTask(old: AgentDTO, x: { activity: { text: string; }[]; undelivered: MessageDTO[]; note: string | null; snap: WorkingTreeSnapshot | null; branch: string | null; }): string {
   const why = old.status === 'paused' ? `it was paused by a provider ${old.pauseReason ?? 'limit'}` : old.status === 'error' ? 'its turn failed' : old.status === 'interrupted' ? 'it was interrupted' : `it was ${old.status}`;
   const parts = [`You are taking over the work of ${old.id} (${old.role} on ${old.provider}); ${why}.`];
   if (x.snap) parts.push(`THE WORK SO FAR IS ALREADY IN YOUR WORKTREE${x.branch ? ` (branch \`${x.branch}\`)` : ''}: it starts at ${old.id}'s last commit ${x.snap.head.slice(0, 10)} (branch \`${old.branch}\`, all of its commits), and ${x.snap.changed.length ? `its ${x.snap.changed.length} uncommitted change(s) were carried over as uncommitted changes:\n${x.snap.changed.slice(0, 40).map((f) => `- ${f}`).join('\n')}${x.snap.changed.length > 40 ? `\n- … and ${x.snap.changed.length - 40} more` : ''}` : 'it had no uncommitted changes'}\nStart with git status, git diff and git log to see where it stood, then continue from there. Do not redo finished work and do not touch its old worktree (${old.worktreePath}).`);
@@ -147,7 +149,7 @@ export function clipLine(s: string, n: number): string {
 
 export function resumeText(a: Pick<AgentDTO, 'branch'>, reason: string): string { return `[coagent] Your previous turn was interrupted (${reason}). ${a.branch ? 'Check your worktree state (git status / git diff)' : 'Check where you left off'} and continue the task; report_result when done.`; }
 export function formatInbox(agentId: string, msgs: MessageDTO[]): string { return `[coagent] ${msgs.length} new message(s) for ${agentId}:\n\n${msgs.map((m) => `### From ${m.from ?? 'user'} · ${m.kind}\n${m.body}`).join('\n\n')}`; }
-export function formatResultSummary(worker: string, result: { summary: string; files: string[]; verification: string | null; openIssues: string | null }) {
+export function formatResultSummary(worker: string, result: { summary: string; files: string[]; verification: string | null; openIssues: string | null; }) {
   const parts = [result.summary];
   if (result.files.length) parts.push(`Files: ${compactResultPart(result.files.join(', '), worker, 'files')}`);
   if (result.verification) parts.push(`Verification: ${compactResultPart(result.verification, worker, 'verification')}`);

@@ -1,7 +1,7 @@
 /** Process-local broker coordination state; persistence remains owned by Store. */
 export interface RuntimeState {
   /** Delivery owns retry delays, leases, inflight turns, and per-agent dispatch message ids. */
-  backoff: Map<string, { until: number; ms: number }>;
+  backoff: Map<string, { until: number; ms: number; }>;
   leases: Map<string, number>;
   waiting: Set<string>;
   inflight: Set<Promise<unknown>>;
