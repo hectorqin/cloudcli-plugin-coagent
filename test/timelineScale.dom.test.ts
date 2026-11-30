@@ -161,6 +161,47 @@ describe('large timeline controls', () => {
     }
   });
 
+  it('replaces a reopened run cache so older paging starts at the newest page without a gap', async () => {
+    const d = detail();
+    const list: StateDTO = {
+      ...state(), current: null,
+      runs: [{ ...d.run, agentCount: d.agents.length, pendingGates: 0 }],
+    };
+    const page = (from: number, label: string, beforeMessage: number | null) => {
+      const current = detail();
+      current.messages = Array.from({ length: 200 }, (_, i) => ({
+        id: from + i, runId: 'r', from: 'lead', to: 'active-coder', kind: 'message' as const,
+        body: `${label}-${from + i}`, createdAt: new Date(1_800_000_000_000 + from + i).toISOString(),
+        deliveredAt: '', state: 'delivered' as const, attempts: 1,
+      }));
+      return { ...state(current), history: { beforeMessage, beforeEvent: null } };
+    };
+    const old = page(1, 'old', 1);
+    const newest = page(401, 'new', 401);
+    const older = page(201, 'middle', 201);
+    let opens = 0;
+    const paths: string[] = [];
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      paths.push(path);
+      const query = new URLSearchParams(path.split('?')[1]);
+      if (query.has('before_message')) return older;
+      if (query.has('run')) return opens++ === 0 ? old : newest;
+      return list;
+    }));
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('old-1'));
+    container.querySelector<HTMLButtonElement>('[data-act="back"]')!.click();
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('new-401'));
+    expect(container.textContent).not.toContain('old-1');
+    container.querySelector<HTMLButtonElement>('[data-act="load-older"]')!.click();
+    await vi.waitFor(() => expect(paths.some((path) => path.includes('before_message=401'))).toBe(true));
+    expect(paths.some((path) => path.includes('before_message=1'))).toBe(false);
+  });
+
   it('preserves focused end options and filter text across background state changes', async () => {
     vi.useFakeTimers();
     let revision = 'one';

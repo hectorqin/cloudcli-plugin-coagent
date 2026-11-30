@@ -186,14 +186,16 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       state = next;
       if (next.current) {
         const id = next.current.run.id;
-        const messages = loadedMessages.get(id) ?? new Map<number, MessageDTO>();
-        const events = loadedEvents.get(id) ?? new Map<number, EventDTO>();
-        const first = !loadedMessages.has(id);
+        const incremental = q.has('after_message') || q.has('after_event');
+        // A cursor-free response is the broker's newest page. Replace any partial cache for this run so an older
+        // visit cannot leave a gap between cached rows and the new page; paging back starts at this page's boundary.
+        const messages = incremental ? loadedMessages.get(id) ?? new Map<number, MessageDTO>() : new Map<number, MessageDTO>();
+        const events = incremental ? loadedEvents.get(id) ?? new Map<number, EventDTO>() : new Map<number, EventDTO>();
         for (const message of next.current.messages) messages.set(message.id, message);
         for (const event of next.current.events) events.set(event.id, event);
         loadedMessages.set(id, messages);
         loadedEvents.set(id, events);
-        if (first) {
+        if (!incremental) {
           moreOlderMessages.set(id, next.history?.beforeMessage != null);
           moreOlderEvents.set(id, next.history?.beforeEvent != null);
         }
