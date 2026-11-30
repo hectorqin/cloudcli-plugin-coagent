@@ -105,6 +105,8 @@ export const Git = {
 
   async head(cwd: string): Promise<string> { return Git.resolve(cwd, 'HEAD'); },
 
+  async currentBranch(cwd: string): Promise<string> { return git(cwd, 'branch', '--show-current'); },
+
   async status(cwd: string): Promise<string> { return git(cwd, 'status', '--porcelain'); },
 
   async isAncestor(cwd: string, ancestor: string, descendant: string): Promise<boolean> {
@@ -131,6 +133,7 @@ export const Git = {
   async mergeSnapshot(leadCwd: string, workerCwd: string, workerRef = 'HEAD'): Promise<MergeSnapshotData> {
     const workerHead = await Git.resolve(workerCwd, workerRef);
     const leadHead = await Git.head(leadCwd);
+    const baseBranch = await Git.currentBranch(leadCwd);
     const mergeBase = await git(leadCwd, 'merge-base', leadHead, workerHead);
     const range = `${mergeBase}..${workerHead}`;
     const [stat, rawNameStatus, numstat, fullDiff] = await Promise.all([
@@ -141,7 +144,7 @@ export const Git = {
     ]);
     const files = snapshotFiles(rawNameStatus, numstat);
     const nameStatus = files.map((f) => `${f.status}\t${f.oldPath ? `${f.oldPath}\t` : ''}${f.path}`).join('\n');
-    return { workerHead, leadHead, mergeBase, stat, nameStatus, files, diff: fullDiff.text, diffTruncated: fullDiff.truncated };
+    return { workerHead, leadHead, mergeBase, baseBranch, stat, nameStatus, files, diff: fullDiff.text, diffTruncated: fullDiff.truncated };
   },
 
   /**

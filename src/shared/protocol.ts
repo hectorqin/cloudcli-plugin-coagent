@@ -84,6 +84,8 @@ export interface MergeSnapshot {
   workerHead: string;
   leadHead: string;
   mergeBase: string;
+  /** Named lead branch captured with the reviewed snapshot; absent on pre-v0.5 snapshots. */
+  baseBranch?: string;
   files: MergeSnapshotFile[];
   diffTruncated: boolean;
   /** Review history captured when this merge gate was opened. */

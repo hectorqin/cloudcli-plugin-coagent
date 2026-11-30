@@ -40,6 +40,33 @@ describe('PullRequestService', () => {
     expect(runner.calls.some((c) => c.args[1] === 'create')).toBe(false);
   });
 
+  it('updates the recorded open PR with a non-force fast-forward push', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['def'];
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
+    expect(pr).toMatchObject({ number: 9, url: existing.url, headSha: 'def' });
+    expect(runner.calls).toContainEqual({ file: 'git', args: ['merge-base', '--is-ancestor', 'abc', 'def'] });
+    expect(runner.calls).toContainEqual({ file: 'git', args: ['push', 'origin', 'def:refs/heads/coagent/r/coder'] });
+    expect(runner.calls.some((c) => c.file === 'git' && c.args.includes('--force'))).toBe(false);
+    expect(runner.calls.some((c) => c.file === 'gh' && ['list', 'create'].includes(c.args[1]))).toBe(false);
+  });
+
+  it('refuses to update an open PR when the reviewed head is not a fast-forward', async () => {
+    const runner = new FakeRunner();
+    const original = runner.run.bind(runner);
+    runner.run = async (file, args) => {
+      if (file === 'git' && args.join(' ') === 'merge-base --is-ancestor abc def') throw new Error('not ancestor');
+      return original(file, args);
+    };
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
+      .rejects.toThrow(/does not fast-forward from recorded head abc/);
+    expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+  });
+
   it('does not reuse a closed PR and waits for the pushed head to become visible', async () => {
     const runner = new FakeRunner();
     runner.existing = [{ number: 8, url: 'https://github.test/pull/8', state: 'CLOSED', headRefOid: 'old', baseRefName: 'main' }];

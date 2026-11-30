@@ -31,10 +31,11 @@ export class PullRequestService {
   private async gh(cwd: string, ...args: string[]) { return (await this.runner.run('gh', args, cwd)).stdout.trim(); }
 
   async publish(input: { cwd: string; branch: string; headSha: string; mergeBase: string; title: string; body: string;
-    workerId: string; assertOwner?: () => void }): Promise<PullRequestDTO> {
+    workerId: string; existing?: PullRequestDTO | null; assertOwner?: () => void }): Promise<PullRequestDTO> {
     const remotes = (await this.git(input.cwd, 'remote')).split('\n').map((x) => x.trim()).filter(Boolean);
     if (!remotes.length) throw new Error('cannot publish PR: the lead repository has no git remote');
-    const remote = remotes.includes('origin') ? 'origin' : remotes[0];
+    const remote = input.existing?.remote ?? (remotes.includes('origin') ? 'origin' : remotes[0]);
+    if (!remotes.includes(remote)) throw new Error(`cannot update PR #${input.existing!.number}: recorded remote ${remote} no longer exists`);
     const base = await this.git(input.cwd, 'branch', '--show-current');
     if (!base) throw new Error('cannot publish PR: the lead is not on a named base branch');
     try { await this.gh(input.cwd, 'auth', 'status'); }
@@ -48,15 +49,20 @@ export class PullRequestService {
     } catch {
       throw new Error(`cannot publish PR: the remote ${remote}/${base} does not contain the reviewed base ${input.mergeBase}; push the lead branch first`);
     }
+    if (input.existing) {
+      if (input.existing.base !== base) throw new Error(`cannot update PR #${input.existing.number}: it targets ${input.existing.base}, not reviewed base branch ${base}`);
+      try { await this.git(input.cwd, 'merge-base', '--is-ancestor', input.existing.headSha, input.headSha); }
+      catch { throw new Error(`cannot update PR #${input.existing.number}: reviewed commit ${input.headSha} does not fast-forward from recorded head ${input.existing.headSha}`); }
+    }
     input.assertOwner?.();
     try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
     catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
 
-    let view = await this.findExisting(input.cwd, input.branch, base);
+    let view = input.existing ? { number: input.existing.number, url: input.existing.url } : await this.findExisting(input.cwd, input.branch, base);
     if (!view) {
       let url: string;
+      input.assertOwner?.();
       try {
-        input.assertOwner?.();
         url = await this.gh(input.cwd, 'pr', 'create', '--base', base, '--head', input.branch, '--title', input.title, '--body', input.body);
         view = { number: 0, url: url.trim() };
       } catch (e) {

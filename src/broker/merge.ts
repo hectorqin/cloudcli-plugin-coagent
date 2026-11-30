@@ -28,10 +28,21 @@ export class MergeService {
 
   private strategy(name: MergeStrategyName): MergeStrategy {
     const { git, pullRequests, store } = this.context.deps;
+    const branchMoved = async (input: StrategyInput) => {
+      const reviewed = input.gate.snapshot!.baseBranch;
+      if (reviewed === undefined) return null;
+      const current = await git.currentBranch(input.lead.cwd);
+      return current === reviewed ? null
+        : `the lead branch changed from ${reviewed || '(detached HEAD)'} to ${current || '(detached HEAD)'} after review`;
+    };
     if (name === 'local') return {
       name,
-      validate: async ({ gate, lead, leadHead }) => await git.isAncestor(lead.cwd, gate.snapshot!.leadHead, leadHead)
-        ? null : 'the lead branch diverged from the reviewed head',
+      validate: async (input) => {
+        const moved = await branchMoved(input);
+        if (moved) return moved;
+        return await git.isAncestor(input.lead.cwd, input.gate.snapshot!.leadHead, input.leadHead)
+          ? null : 'the lead branch diverged from the reviewed head';
+      },
       execute: async ({ gate, worker, lead, leadHead }) => {
         const snapshot = gate.snapshot!;
         try {
@@ -43,7 +54,7 @@ export class MergeService {
     };
     return {
       name,
-      validate: async () => null,
+      validate: branchMoved,
       execute: async ({ gate, worker, lead }) => {
         const snapshot = gate.snapshot!;
         const review = gate.snapshot?.reviews?.at(-1);
@@ -51,9 +62,11 @@ export class MergeService {
         const title = summary.split('\n')[0].slice(0, 120);
         const verdict = review ? `Review round ${review.round}: ${review.verdict ?? review.status}` : 'Review: skipped by the lead';
         const body = `${summary}\n\n${verdict}\n\nReviewed commit: ${snapshot.workerHead}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`;
+        const existing = store.pullRequest(worker.id);
         try {
           const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead,
-            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id, assertOwner: () => store.assertOwner() });
+            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id, existing,
+            assertOwner: () => store.assertOwner() });
           store.savePullRequest(pr);
           return { ok: true, kind: 'pull_request', pr };
         } catch (e) { return { ok: false, reason: (e as Error).message, conflicts: [] }; }

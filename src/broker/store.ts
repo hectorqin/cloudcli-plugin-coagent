@@ -321,7 +321,9 @@ function installLeaseGuards(db: DatabaseSync, owner: string) {
     AND name NOT LIKE 'sqlite_%' AND name != 'broker_lease'`).all() as Row[]).map((row) => String(row.name));
   for (const table of tables) {
     for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
-      db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lease_${table}_${action.toLowerCase()} BEFORE ${action} ON main.${table}
+      const trigger = `lease_${table}_${action.toLowerCase()}`;
+      db.exec(`DROP TRIGGER IF EXISTS temp.${trigger}`);
+      db.exec(`CREATE TEMP TRIGGER ${trigger} BEFORE ${action} ON main.${table}
         WHEN NOT EXISTS (SELECT 1 FROM broker_lease WHERE singleton=1 AND owner='${expected}')
         BEGIN SELECT RAISE(ABORT, 'broker database lease lost'); END`);
     }
@@ -937,7 +939,8 @@ export class Store {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       runId, kind, requestedBy, subjectAgent, payload, this.ts(), snapshot?.workerHead ?? null, snapshot?.leadHead ?? null,
       snapshot?.mergeBase ?? null, snapshot?.stat ?? null, snapshot?.nameStatus ?? null,
-      snapshot ? JSON.stringify(snapshot.files) : null, snapshot?.diff ?? null, snapshot ? Number(snapshot.diffTruncated) : null,
+      snapshot ? JSON.stringify({ files: snapshot.files, baseBranch: snapshot.baseBranch }) : null,
+      snapshot?.diff ?? null, snapshot ? Number(snapshot.diffTruncated) : null,
       JSON.stringify(reviews), skipReviewReason, mergeStrategy);
     return Number(r.lastInsertRowid);
   }
@@ -1250,9 +1253,12 @@ function toMessage(r: Row): MessageDTO {
   };
 }
 function toGate(r: Row): GateDTO {
+  const stored = JSON.parse(String(r.snapshot_files ?? '[]')) as MergeSnapshot['files'] | { files?: MergeSnapshot['files']; baseBranch?: unknown };
+  const files = Array.isArray(stored) ? stored : (stored.files ?? []);
+  const baseBranch = Array.isArray(stored) || typeof stored.baseBranch !== 'string' ? undefined : stored.baseBranch;
   const snapshot = r.worker_head == null ? null : {
     workerHead: String(r.worker_head), leadHead: String(r.lead_head), mergeBase: String(r.merge_base),
-    files: JSON.parse(String(r.snapshot_files ?? '[]')) as MergeSnapshot['files'],
+    baseBranch, files,
     diffTruncated: Boolean(r.diff_truncated),
     reviews: JSON.parse(String(r.review_rounds ?? '[]')) as ReviewDTO[],
     skipReviewReason: s(r.skip_review_reason),
