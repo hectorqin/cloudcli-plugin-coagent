@@ -96,7 +96,10 @@ export class ToolRouter {
           : a.auto_handoff_after_minutes === null ? null : positiveNumber(a.auto_handoff_after_minutes, 'auto_handoff_after_minutes');
         const budget = a.budget_tokens === undefined ? run.budgetTokens ?? null
           : a.budget_tokens === null ? null : positiveInt(a.budget_tokens, 0, 'budget_tokens');
-        store.setRunQuotaPolicy(run.id, a.provider_caps === undefined ? run.providerCaps ?? {} : caps, autoHandoff, budget);
+        const expiredBudgetGates = store.setRunQuotaPolicy(run.id, a.provider_caps === undefined ? run.providerCaps ?? {} : caps, autoHandoff, budget);
+        for (const gate of expiredBudgetGates) store.addEvent(run.id, agent.id, 'gate_decided', {
+          gate, kind: 'budget', status: 'expired', reason: 'budget changed',
+        });
         this.context.checkBudgetWarning(run.id);
         const prev = store.pendingGate(run.id, 'plan', null);
         if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {

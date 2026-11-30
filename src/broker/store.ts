@@ -731,10 +731,22 @@ export class Store {
     this.db.prepare('UPDATE runs SET merge_strategy = ? WHERE id = ?').run(strategy, runId);
   }
   setRunQuotaPolicy(runId: string, providerCaps: Partial<Record<Provider, number>>,
-    autoHandoffAfterMinutes: number | null, budgetTokens: number | null) {
-    this.db.prepare(`UPDATE runs SET provider_caps=?, auto_handoff_after_minutes=?, budget_tokens=?,
-      budget_warned=CASE WHEN budget_tokens IS ? THEN budget_warned ELSE 0 END WHERE id=?`)
-      .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, budgetTokens, runId);
+    autoHandoffAfterMinutes: number | null, budgetTokens: number | null): number[] {
+    return this.transaction(() => {
+      const current = this.db.prepare('SELECT budget_tokens FROM runs WHERE id=?').get(runId) as Row | undefined;
+      const oldBudget = n(current?.budget_tokens);
+      const changed = oldBudget !== budgetTokens;
+      this.db.prepare(`UPDATE runs SET provider_caps=?, auto_handoff_after_minutes=?, budget_tokens=?,
+        budget_warned=CASE WHEN ? THEN 0 ELSE budget_warned END,
+        budget_spawn_overrides=CASE WHEN ? THEN 0 ELSE budget_spawn_overrides END WHERE id=?`)
+        .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, Number(changed), Number(changed), runId);
+      if (!changed) return [];
+      const ids = (this.db.prepare("SELECT id FROM gates WHERE run_id=? AND kind='budget' AND status='pending'")
+        .all(runId) as Row[]).map((row) => Number(row.id));
+      const expire = this.db.prepare("UPDATE gates SET status='expired', comment='budget changed', decided_at=? WHERE id=? AND status='pending'");
+      for (const id of ids) expire.run(this.ts(), id);
+      return ids;
+    });
   }
   markBudgetWarned(runId: string): boolean {
     return Number(this.db.prepare('UPDATE runs SET budget_warned=1 WHERE id=? AND budget_warned=0').run(runId).changes) > 0;

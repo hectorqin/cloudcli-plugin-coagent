@@ -52,7 +52,8 @@ The soft token budget counts only the reliable summable unit CloudCLI exposes to
 tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
 and tab get a one-time warning. At 100%, each new `spawn_agent` or `handoff_agent` needs a budget gate approval; that
 approval permits exactly one spawn. It is consumed atomically with agent creation, so a failed spawn/handoff can be
-retried without another approval. Existing workers keep running and no dollar estimates are shown.
+retried without another approval. Changing `budget_tokens` clears old one-shot approvals and expires pending budget
+gates, since they referred to the previous limit. Existing workers keep running and no dollar estimates are shown.
 
 ## Install / Upgrade / Uninstall
 

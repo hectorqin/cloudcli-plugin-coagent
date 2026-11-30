@@ -61,7 +61,7 @@ export class Broker {
       retryStalledStops: () => this.retryStalledStops(), runOpen: (id) => this.runOpen(id),
       runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
       slotWait: (a) => this.slotWait(a), autoHandoffDue: () => this.autoHandoffDue(),
-      providerCapError: (run, provider, except) => this.providerCapError(run, provider, except),
+      providerTurnCapError: (run, provider, except) => this.providerTurnCapError(run, provider, except),
     });
     this.reviewService = new ReviewService({
       ...base,
@@ -230,6 +230,14 @@ export class Broker {
     const used = this.providerInUse(runId, provider, except);
     return cap !== null && used.length >= cap
       ? `${provider} concurrency cap reached (${used.length}/${cap} working). Wait for a ${provider} worker to finish or use the other provider; paused workers do not count.`
+      : null;
+  }
+  providerTurnCapError(runId: string, provider: Provider, except?: string): string | null {
+    const cap = this.effectiveProviderCap(runId, provider);
+    const used = this.d.store.agents(runId).filter((a) => a.role !== 'lead' && a.provider === provider && a.id !== except
+      && (a.busy || this.runtime.dispatches.has(a.id) || this.runtime.detached.has(a.id) || a.status === 'running'));
+    return cap !== null && used.length >= cap
+      ? `${provider} concurrency cap reached (${used.length}/${cap} turns working). Wait for a ${provider} turn to finish or use the other provider.`
       : null;
   }
   private budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null {

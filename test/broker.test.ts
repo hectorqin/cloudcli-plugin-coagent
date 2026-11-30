@@ -2787,6 +2787,24 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     expect(aCalls()).toBe(before + 1);
   });
 
+  it('does not deadlock undispatched starting workers when the cap is lowered', async () => {
+    const run = await startApprovedRun();
+    store.setRunQuotaPolicy(run.id, { codex: 1 }, null, null);
+    for (const id of ['queued-a', 'queued-b']) {
+      store.createAgent({ id, runId: run.id, role: 'planner', provider: 'codex', cwd: repo, status: 'starting', task: id });
+      store.addMessage(run.id, run.leadAgentId, id, 'message', id);
+    }
+    cc.next.push('hold');
+    await broker.tick();
+    for (let i = 0; i < 50 && !cc.holds.length; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    const workerCalls = () => cc.calls.filter((c) => c.sessionId !== 'lead-app');
+    expect(workerCalls()).toHaveLength(1);
+    expect(store.agents(run.id).filter((a) => a.status === 'starting')).toHaveLength(1);
+    cc.holds.shift()!(); await broker.settle();
+    await broker.tick(); await broker.settle();
+    expect(workerCalls()).toHaveLength(2);
+  });
+
   it('warns once at 80%, gates spawns at 100%, and consumes each approval once', async () => {
     await call('submit_plan', { plan: 'p', budget_tokens: 100 });
     const run = store.runs()[0];
@@ -2867,6 +2885,21 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     expect(state.revision).toBe(broker.stateVersion('lead-app', null).revision);
   });
 
+  it('clears one-shot approvals and expires pending budget gates when the budget changes', async () => {
+    await call('submit_plan', { plan: 'p', budget_tokens: 1 });
+    const run = store.runs()[0];
+    await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
+    cc.events.push([codexBudget(1, 0)]); await spawn('planner', 'spend', 'codex');
+    const blocked = await call('spawn_agent', { role: 'planner', task: 'blocked', provider: 'claude' });
+    store.grantBudgetSpawnOverride(run.id);
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(true);
+    await call('submit_plan', { plan: 'raised budget', budget_tokens: 2 });
+    expect(store.gate(blocked.gate!.id)!.status).toBe('expired');
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+    expect(store.events(run.id).some((e) => e.type === 'gate_decided' && e.data.gate === blocked.gate!.id
+      && e.data.status === 'expired')).toBe(true);
+  });
+
   it('auto-hands off a usage-limited worker after the configured fake-clock delay', async () => {
     clock = Date.now();
     await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 5 });
@@ -2935,6 +2968,49 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     clock += 60_000; await broker.tick(); await broker.settle();
     expect(statusChecks).toBe(firstChecks);
     expect(store.messages(run.id).filter((m) => m.body.includes(`auto-handoff of ${old.id} failed`))).toHaveLength(1);
+  });
+
+  it('rechecks budget in the automatic handoff transaction and never consumes an approval', async () => {
+    clock = Date.now();
+    await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1, budget_tokens: 1 });
+    const run = store.runs()[0];
+    await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
+    cc.next.push('accepted-error'); cc.errorText.push("You've hit your usage limit. Upgrade your plan.");
+    const old = await spawn('planner', 'paused', 'claude');
+    store.grantBudgetSpawnOverride(run.id);
+    let crossed = false;
+    cc.status = () => {
+      if (!crossed) {
+        crossed = true;
+        const turn = store.startTurn(old.id, run.id);
+        store.setTurnUsage(turn, { kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 1,
+          outputTokens: 0, cacheReadTokens: null, cacheCreationTokens: null });
+        store.finishTurn(turn, 'ok');
+      }
+      return false;
+    };
+    clock += 2 * 60_000; await broker.tick(); await broker.settle();
+    expect(store.agent(old.id)!.status).toBe('paused');
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(true);
+    expect(store.messages(run.id).some((m) => /over budget; waiting for manual handoff/.test(m.body))).toBe(true);
+  });
+
+  it('prunes automatic-handoff failure markers when a pause clears or an agent ends', async () => {
+    clock = Date.now();
+    await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1 });
+    const run = store.runs()[0];
+    await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
+    cc.next.push('accepted-error'); cc.errorText.push("You've hit your usage limit. Upgrade your plan.");
+    const old = await spawn('planner', 'paused', 'claude');
+    cc.status = () => null;
+    clock += 2 * 60_000; await broker.tick(); await broker.settle();
+    const failures = (broker as unknown as { runtime: { autoHandoffFailures: Map<string, unknown> } }).runtime.autoHandoffFailures;
+    expect(failures.has(old.id)).toBe(true);
+    broker.resumeWorker(old.id, 'user'); await broker.settle();
+    expect(failures.has(old.id)).toBe(false);
+    failures.set(old.id, {});
+    await broker.endAgent(old.id, false, run.leadAgentId);
+    expect(failures.has(old.id)).toBe(false);
   });
 
   it('skips auto-handoff while the alternate provider also has a paused worker', async () => {

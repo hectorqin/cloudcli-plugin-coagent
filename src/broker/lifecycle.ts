@@ -125,6 +125,7 @@ export class LifecycleService {
       if (nudge) store.addMessage(a.runId, null, a.id, 'system', resumeText(a, reason));
       store.addEvent(a.runId, a.id, 'resumed', { by, from: a.status, reason, nudge });
     });
+    this.context.runtime.autoHandoffFailures.delete(a.id);
     this.context.runtime.backoff.delete(a.id);
     this.context.deliver(a.id);
     return `Resumed ${a.id} in its own session${nudge ? '' : ' (its queued messages are delivered now)'}.`;
@@ -145,6 +146,7 @@ export class LifecycleService {
         + 'interrupted and waits for you: send_message it to continue in its session, handoff_agent it to another '
         + 'provider, or end_agent it.');
     });
+    this.context.runtime.autoHandoffFailures.delete(a.id);
     this.context.kick();
     return `Cancelled the auto-resume of ${a.id}; the lead was told.`;
   }
@@ -241,6 +243,7 @@ export class LifecycleService {
             `The user ended ${w.id}. It no longer receives messages and no longer counts as a worker.`);
         }
       });
+      this.context.runtime.autoHandoffFailures.delete(w.id);
       this.context.runtime.detached.delete(w.id);
       if (by === null) this.context.kick();
       const cleanup = removeWorktree && w.worktreePath ? await this.removeAgentWorktree(w, lead)
@@ -370,7 +373,11 @@ export class LifecycleService {
             const cappedNow = this.context.providerCapError(runId, provider);
             if (cappedNow) fail(`${cappedNow} Nothing was changed.`, 409);
             const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch });
-            this.context.consumeBudgetSpawnAuthorization(runId);
+            const latestRun = store.run(runId)!;
+            if (automatic && budgetState(reliableTokenTotal(latestRun.usage), latestRun.budgetTokens ?? null) === 'exceeded') {
+              fail('over budget; waiting for manual handoff', 409);
+            }
+            if (!automatic) this.context.consumeBudgetSpawnAuthorization(runId);
             store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task });
             store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
             store.addEvent(runId, cur.id, 'handoff', { from: cur.id, to: id, provider, carried: snap?.changed.length ?? 0 });
@@ -392,6 +399,7 @@ export class LifecycleService {
     }
     this.context.runtime.detached.delete(wid);
     this.context.runtime.backoff.delete(wid);
+    this.context.runtime.autoHandoffFailures.delete(wid);
     this.context.deliver(out.id);
     this.context.kick();
     const { id, cwd, branch, snap, gate, carriedMessages } = out;

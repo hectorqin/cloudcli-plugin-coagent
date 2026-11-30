@@ -274,4 +274,5 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
   usage。Claude 上报 context snapshot，不能相加，故明确排除；UI tooltip 也说明这一点，不推算美元。达到 80% 时用
   `budget_warned` 做一次性消息/事件；达到 100% 后新 spawn/handoff 开 `budget` gate。批准只增加一个 persisted
   `budget_spawn_overrides`，下一次成功创建 agent 的事务内原子消费（任何 preflight/git/transaction 失败都保留 override）；
-  用户也可重新 submit_plan 提高 budget。budget 改变会重置 warning edge，并立即按新阈值复核。已运行 worker 永不终止。
+  用户也可重新 submit_plan 提高 budget。budget 改变会清零旧 override、expire pending budget gates、重置 warning edge，
+  并立即按新阈值复核。已运行 worker 永不终止。
