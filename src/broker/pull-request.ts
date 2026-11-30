@@ -53,11 +53,13 @@ export class PullRequestService {
         .catch((e) => { throw new Error(`cannot update PR #${number}: gh pr view failed (${firstLine(e)})`); });
       const state = recorded.state?.toUpperCase();
       if (state === 'CLOSED') existing = null;
-      else if (state === 'MERGED') throw new Error(`cannot update PR #${existing.number}: it was merged; call pr_status first`);
+      else if (state === 'MERGED') {
+        throw new Error(`cannot update PR #${existing.number}: it was merged at ${recorded.headRefOid ?? existing.headSha}; call pr_status to record the merge, then request_merge again for reviewed head ${input.headSha}`);
+      }
       else if (state !== 'OPEN') throw new Error(`cannot update PR #${existing.number}: remote state is ${state ?? 'unknown'}; call pr_status first`);
       else if (recorded.headRefOid === input.headSha) alreadyPushed = true;
       else if (recorded.headRefOid && recorded.headRefOid !== existing.headSha) {
-        throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha}; call pr_status first`);
+        throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha} and reviewed head ${input.headSha}; the PR branch was changed outside coagent, so close the PR or reset its branch to a known head, then retry`);
       }
     }
     try {

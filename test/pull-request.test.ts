@@ -87,7 +87,7 @@ describe('PullRequestService', () => {
     const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
       headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
     await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
-      .rejects.toThrow(/remote head unexpected differs from recorded head abc; call pr_status first/);
+      .rejects.toThrow(/remote head unexpected differs from recorded head abc and reviewed head def.*changed outside coagent.*close the PR or reset its branch/);
     expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
   });
 
@@ -106,7 +106,7 @@ describe('PullRequestService', () => {
     const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
       headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
     await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
-      .rejects.toThrow(/was merged; call pr_status first/);
+      .rejects.toThrow(/was merged at abc; call pr_status to record the merge, then request_merge again for reviewed head def/);
     expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
     expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'create')).toBe(false);
   });

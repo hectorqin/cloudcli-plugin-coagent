@@ -303,9 +303,6 @@ export class ToolRouter {
         if (published?.state?.toUpperCase() === 'OPEN') {
           if (strategy === 'local') fail(`${wid} already has open PR #${published.number} (${published.url}); call pr_status instead of merging it locally.`);
         }
-        if (published?.state?.toUpperCase() === 'MERGED') {
-          fail(`${wid} has merged PR #${published.number} (${published.url}); call pr_status to finish the merged transition before requesting another merge.`);
-        }
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : (w!.result ?? '(no summary)');
         const worktreePath = w!.worktreePath!;
         // Serialized with merges and endRun on this repository: the worktree cannot be removed under us.
@@ -324,6 +321,9 @@ export class ToolRouter {
           recheck();
           if (published?.state?.toUpperCase() === 'OPEN' && published.headSha === snapshot.workerHead) {
             fail(`${wid} already has open PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status instead of publishing it again.`);
+          }
+          if (published?.state?.toUpperCase() === 'MERGED' && published.headSha === snapshot.workerHead) {
+            fail(`${wid} has merged PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status to finish the merged transition before requesting another merge.`);
           }
           const exempt = this.context.reviewExemptForFiles(w!.role, snapshot.files);
           const latest = store.latestReview(run.id, wid);
