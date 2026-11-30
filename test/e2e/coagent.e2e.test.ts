@@ -374,6 +374,45 @@ describe('hermetic CloudCLI chain', () => {
     expect((await state(fixture, run)).current.run.id).toBe(run);
   });
 
+  test('a broker orphaned by a kill -9 host exits and a fresh host spawn becomes ready', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    const run = await createRun(fixture);
+    await stopBroker(fixture.broker, 'SIGTERM');
+
+    const wrapperCode = `const {spawn}=require('node:child_process');`
+      + `spawn(process.execPath,[process.argv[1]],{env:process.env,stdio:['ignore','inherit','inherit']});`
+      + `setInterval(()=>{},1000);`;
+    const child = spawnGrouped(process.execPath, ['-e', wrapperCode, serverPath], {
+      cwd: projectRoot,
+      env: { HOME: fixture.home, PATH: process.env.PATH, NODE_ENV: 'test', COAGENT_DATA_DIR: fixture.dataDir,
+        GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    let stdout = '', stderr = '';
+    child.stdout!.setEncoding('utf8'); child.stderr!.setEncoding('utf8');
+    child.stdout!.on('data', (chunk) => { stdout += chunk; }); child.stderr!.on('data', (chunk) => { stderr += chunk; });
+    const wrapped = { child, port: 0, get stdout() { return stdout; }, get stderr() { return stderr; } } as BrokerProcess;
+    processes.add(wrapped);
+    await until(() => {
+      for (const line of stdout.split('\n')) {
+        try { const ready = JSON.parse(line) as { ready?: boolean; port?: number }; if (ready.ready && ready.port) {
+          wrapped.port = ready.port; return true;
+        } } catch { /* log line */ }
+      }
+      return false;
+    }, 'wrapped broker did not become ready');
+    fixture.broker = wrapped;
+    const orphanPid = Number((JSON.parse(fs.readFileSync(path.join(fixture.dataDir, 'runtime.json'), 'utf8')) as { pid: number }).pid);
+
+    process.kill(child.pid!, 'SIGKILL'); // kill only the host wrapper, leaving its broker child orphaned
+    await until(() => child.exitCode !== null || child.signalCode !== null, 'host wrapper did not die');
+    processes.delete(wrapped);
+    fixture.broker = await startBroker(fixture); // startup lock notices reparenting and retires the orphan
+    expect((await state(fixture, run)).current.run.id).toBe(run);
+    await until(() => {
+      try { process.kill(orphanPid, 0); return false; } catch { return true; }
+    }, 'orphan broker stayed alive');
+  });
+
   test('accepted lead delivery is not replayed when broker dies before the response completes', async () => {
     let fixture!: Fixture;
     let entered = false;

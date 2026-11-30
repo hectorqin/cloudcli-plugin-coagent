@@ -440,7 +440,7 @@ export class Store {
   constructor(file: string, private now: () => Date = () => new Date(),
     opts: { maxBackupBytes?: number; migrations?: readonly VersionedMigration[] } = {}) {
     this.migrations = opts.migrations ?? MIGRATIONS;
-    this.db = new DatabaseSync(file);
+    this.db = new DatabaseSync(file, { timeout: 5_000 });
     try {
       assertSupported(this.db, this.latestVersion);
       if (this.needsMigration()) this.backupOrSkip(file, opts.maxBackupBytes ?? MAX_BACKUP_BYTES);
@@ -627,10 +627,14 @@ export class Store {
     this.transaction(() => this.db.prepare(`INSERT INTO operations(id,kind,state,payload,created_at,updated_at)
       VALUES(?,?,'pending',?,?,?)`).run(id, kind, JSON.stringify(payload), this.ts(), this.ts()));
   }
-  pendingOperations(): { id: string; kind: string; payload: Record<string, unknown> }[] {
-    return (this.db.prepare("SELECT id,kind,payload FROM operations WHERE state='pending' ORDER BY created_at").all() as Row[])
-      .map((r) => ({ id: String(r.id), kind: String(r.kind), payload: JSON.parse(String(r.payload)) as Record<string, unknown> }));
+  pendingOperations(): { id: string; kind: string; state: string; payload: Record<string, unknown> }[] {
+    return (this.db.prepare("SELECT id,kind,state,payload FROM operations WHERE state IN ('pending','created') ORDER BY created_at").all() as Row[])
+      .map((r) => ({ id: String(r.id), kind: String(r.kind), state: String(r.state),
+        payload: JSON.parse(String(r.payload)) as Record<string, unknown> }));
   }
+  setOperationState(id: string, state: 'created') { this.transaction(() => {
+    this.db.prepare('UPDATE operations SET state=?, updated_at=? WHERE id=?').run(state, this.ts(), id);
+  }); }
   completeOperation(id: string) { this.transaction(() => { this.db.prepare('DELETE FROM operations WHERE id=?').run(id); }); }
 
   // ── runs ──────────────────────────────────────────────────────────

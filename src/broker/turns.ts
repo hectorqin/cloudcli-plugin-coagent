@@ -46,7 +46,7 @@ export class TurnService {
       const repo = String(operation.payload.repo ?? '');
       const worktreePath = String(operation.payload.worktreePath ?? '');
       const branch = String(operation.payload.branch ?? '');
-      if (!store.agent(agentId) && repo && worktreePath && branch) {
+      if (operation.state === 'created' && !store.agent(agentId) && repo && worktreePath && branch) {
         await this.context.deps.git.discardWorktree(repo, worktreePath, branch);
         this.context.log('compensated interrupted spawn', { agentId, worktreePath, branch });
       }

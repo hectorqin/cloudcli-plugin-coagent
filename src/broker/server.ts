@@ -246,6 +246,68 @@ class LeaseHeldError extends Error { }
 const pidAlive = (pid: number) => {
   try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
 };
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const parentPid = (pid: number): number | null => {
+  try {
+    const match = /^PPid:\s+(\d+)$/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return match ? Number(match[1]) : null;
+  } catch { return null; }
+};
+const processStartTicks = (pid: number): string | null => {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/); // starts at proc field 3
+    return fields[19] ?? null; // field 22: process start time since boot
+  } catch { return null; }
+};
+
+interface ProcessLock { release(): void; }
+interface LockRecord { pid?: number; parentPid?: number; startTicks?: string | null; instance?: string; }
+/** Serializes startup before Store can migrate/open WAL, and also identifies an owner orphaned by its host. */
+async function acquireProcessLock(file: string, instance: string): Promise<ProcessLock> {
+  const mine = JSON.stringify({ pid: process.pid, parentPid: process.ppid, startTicks: processStartTicks(process.pid), instance });
+  const deadline = Date.now() + 4_000;
+  while (true) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      fs.writeFileSync(fd, mine); fs.closeSync(fd);
+      let held = true;
+      return { release: () => {
+        if (!held) return;
+        held = false;
+        try { if (fs.readFileSync(file, 'utf8') === mine) fs.rmSync(file); } catch { /* stale/already removed */ }
+      } };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let holder: LockRecord | null = null;
+      try { holder = JSON.parse(fs.readFileSync(file, 'utf8')) as LockRecord; } catch {
+        if (Date.now() >= deadline) throw new LeaseHeldError('database startup lock is busy');
+        await sleep(50); continue;
+      }
+      const pid = Number(holder?.pid);
+      const sameProcess = holder?.startTicks == null || holder.startTicks === processStartTicks(pid);
+      if (!Number.isSafeInteger(pid) || !pidAlive(pid) || !sameProcess) {
+        try { fs.rmSync(file); } catch { /* another starter won */ }
+        continue;
+      }
+      const currentParent = parentPid(pid);
+      if (currentParent !== null && currentParent !== Number(holder?.parentPid)) {
+        writeLog('warn', 'retiring broker orphaned by its CloudCLI host', { pid, previousParent: holder?.parentPid, currentParent });
+        try { process.kill(pid, 'SIGTERM'); } catch { /* exited meanwhile */ }
+        if (Date.now() < deadline) { await sleep(50); continue; }
+      }
+      throw new LeaseHeldError(`database lease held by live broker pid ${pid} (${holder?.instance ?? 'starting'}); this respawn is excluded`);
+    }
+  }
+}
+
+async function excludeLiveLegacyRuntime() {
+  let runtime: { pid?: number; instance?: string } | null = null;
+  try { runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string }; } catch { return; }
+  const pid = Number(runtime?.pid);
+  if (!Number.isSafeInteger(pid) || pid === process.pid || !pidAlive(pid)) return;
+  throw new LeaseHeldError(`runtime belongs to live legacy broker pid ${pid}; this respawn is excluded before migration`);
+}
 
 export async function start() {
   secureDataPaths();
@@ -253,19 +315,37 @@ export async function start() {
   const pluginRoot = path.resolve(here, '..');
   const shimPath = path.join(pluginRoot, 'dist', 'mcp-shim.js');
   const instance = crypto.randomUUID();
+  const processLock = await acquireProcessLock(`${DB_FILE}.lock`, instance);
+  process.once('exit', processLock.release);
+  await excludeLiveLegacyRuntime().catch((error) => { processLock.release(); throw error; });
   const store = new Store(DB_FILE);
   const lease = store.acquireLease(instance, process.pid, DB_LEASE_MS, pidAlive);
   if (!lease.acquired) {
     store.close();
+    processLock.release();
     throw new LeaseHeldError(`database lease held by live broker pid ${lease.pid} (${lease.owner}); this respawn is excluded`);
   }
   // Recovery can query several CloudCLI sessions and outlast one lease period, so heartbeat before serving too.
   const leaseHeartbeat = setInterval(() => {
-    if (store.renewLease(DB_LEASE_MS)) return;
-    writeLog('error', 'database lease lost; broker is stopping', { instance });
-    process.exit(0);
+    try {
+      if (store.renewLease(DB_LEASE_MS)) return;
+      writeLog('error', 'database lease lost; broker is stopping', { instance });
+      process.exit(0);
+    } catch (error) {
+      // A brief SQLite writer overlap is not evidence that ownership changed; the next heartbeat retries.
+      writeLog('warn', 'database lease heartbeat delayed', { instance, error });
+    }
   }, 3000);
   leaseHeartbeat.unref();
+  const originalParent = process.ppid;
+  const parentWatch = setInterval(() => {
+    if (process.ppid === originalParent) return;
+    writeLog('warn', 'CloudCLI host parent disappeared; broker is stopping', { instance, originalParent, currentParent: process.ppid });
+    try { store.releaseLease(); } catch { /* lease already lost */ }
+    processLock.release();
+    process.exit(0);
+  }, 500);
+  parentWatch.unref();
   const cloudcli = new HttpCloudCli();
   let registration: Record<string, string> = {};
   const broker = new Broker({ store, cloudcli, git: Git, prompts: filePrompts(path.join(pluginRoot, 'prompts')), log: brokerLog, setupInfo: () => registration });
@@ -301,7 +381,9 @@ export async function start() {
   });
   const shutdown = () => {
     clearInterval(leaseHeartbeat);
-    store.releaseLease();
+    clearInterval(parentWatch);
+    try { store.releaseLease(); } catch { /* best-effort shutdown */ }
+    processLock.release();
     try {
       const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string };
       if (rt.pid === process.pid && rt.instance === instance) fs.rmSync(RUNTIME_FILE);

@@ -116,6 +116,7 @@ export class ToolRouter {
               worktreePath: planned.worktreePath, branch: planned.branch });
             store.assertOwner();
             ({ worktreePath, branch } = await this.context.deps.git.createWorktree(lead.cwd, run.id, id));
+            store.setOperationState(operationId, 'created');
           } catch (e) {
             store.completeOperation(operationId);
             fail(`Could not create a worktree for the ${role}: ${(e as Error).message.split('\n')[0]}`);

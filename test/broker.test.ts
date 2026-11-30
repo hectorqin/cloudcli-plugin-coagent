@@ -1103,10 +1103,36 @@ describe('crash recovery', () => {
     store.addOperation(`spawn:${id}`, 'spawn_worktree', { agentId: id, repo: plan.repo,
       worktreePath: plan.worktreePath, branch: plan.branch });
     await Git.createWorktree(repo, run.id, id);
+    store.setOperationState(`spawn:${id}`, 'created');
     expect(fs.existsSync(plan.worktreePath)).toBe(true);
     await restart().recover();
     expect(fs.existsSync(plan.worktreePath)).toBe(false);
     expect(sh(repo, 'branch', '--list', plan.branch)).toBe('');
+    expect(store.pendingOperations()).toEqual([]);
+  });
+
+  it('retains a created spawn when its agent transaction committed, and never deletes a merely planned path', async () => {
+    const run = await startApprovedRun();
+    const retained = 'coder-retained';
+    const retainedPlan = await Git.worktreePlan(repo, run.id, retained);
+    store.addOperation(`spawn:${retained}`, 'spawn_worktree', { agentId: retained, repo: retainedPlan.repo,
+      worktreePath: retainedPlan.worktreePath, branch: retainedPlan.branch });
+    await Git.createWorktree(repo, run.id, retained);
+    store.setOperationState(`spawn:${retained}`, 'created');
+    store.createAgent({ id: retained, runId: run.id, role: 'coder', provider: 'claude', cwd: retainedPlan.worktreePath,
+      branch: retainedPlan.branch, worktreePath: retainedPlan.worktreePath, status: 'starting', task: 'retained' });
+
+    const existing = 'coder-existing';
+    const existingPlan = await Git.worktreePlan(repo, run.id, existing);
+    await Git.createWorktree(repo, run.id, existing);
+    store.addOperation(`spawn:${existing}`, 'spawn_worktree', { agentId: existing, repo: existingPlan.repo,
+      worktreePath: existingPlan.worktreePath, branch: existingPlan.branch }); // createWorktree would have rejected it
+
+    await restart().recover();
+    expect(fs.existsSync(retainedPlan.worktreePath)).toBe(true);
+    expect(store.agent(retained)).not.toBeNull();
+    expect(fs.existsSync(existingPlan.worktreePath)).toBe(true);
+    expect(sh(repo, 'branch', '--list', existingPlan.branch)).toContain(existingPlan.branch);
     expect(store.pendingOperations()).toEqual([]);
   });
 
