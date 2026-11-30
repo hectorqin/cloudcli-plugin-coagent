@@ -317,7 +317,9 @@ const fragmentStep = (version: number, description: string, fragments: readonly 
 
 function installLeaseGuards(db: DatabaseSync, owner: string) {
   const expected = owner.replaceAll("'", "''");
-  for (const table of ['runs', 'agents', 'messages', 'gates', 'events', 'turns', 'reviews', 'kv', 'operations']) {
+  const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+    AND name NOT LIKE 'sqlite_%' AND name != 'broker_lease'`).all() as Row[]).map((row) => String(row.name));
+  for (const table of tables) {
     for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
       db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lease_${table}_${action.toLowerCase()} BEFORE ${action} ON main.${table}
         WHEN NOT EXISTS (SELECT 1 FROM broker_lease WHERE singleton=1 AND owner='${expected}')
@@ -944,13 +946,13 @@ export class Store {
     return r ? toPullRequest(r) : null;
   }
   savePullRequest(pr: PullRequestDTO) {
-    this.db.prepare(`INSERT INTO pull_requests
+    this.transaction(() => { this.db.prepare(`INSERT INTO pull_requests
       (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
       number=excluded.number, head_sha=excluded.head_sha, base=excluded.base, state=excluded.state,
       mergeable=excluded.mergeable, merge_state_status=excluded.merge_state_status, checks=excluded.checks,
       checked_at=excluded.checked_at`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
-      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt);
+      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt); });
   }
   gate(id: number): GateDTO | null {
     const r = this.db.prepare('SELECT * FROM gates WHERE id = ?').get(id) as Row | undefined;

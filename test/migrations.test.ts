@@ -70,11 +70,17 @@ describe('versioned schema migrations', () => {
     const { file } = tempFile();
     const first = new Store(file);
     const second = new Store(file);
+    first.createRun('r', 'lead', '/repo');
+    first.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
+    first.createAgent({ id: 'coder', runId: 'r', role: 'coder', provider: 'claude', cwd: '/repo', status: 'reported' });
     expect(first.acquireLease('one', 101, 15_000, () => true).acquired).toBe(true);
     expect(second.acquireLease('two', 202, 15_000, () => true)).toMatchObject({ acquired: false, owner: 'one', pid: 101 });
     expect(second.acquireLease('two', 202, 15_000, () => false).acquired).toBe(true);
     expect(() => first.setJson('must-not-write', true)).toThrow(/lease lost/);
     expect(() => first.setJson('still-must-not-write', true)).toThrow(/lease lost/);
+    expect(() => first.savePullRequest({ workerId: 'coder', remote: 'origin', url: 'https://example.test/pr/1', number: 1,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', checks: [], checkedAt: null }))
+      .toThrow(/lease lost/);
     second.setJson('owner-write', true);
     second.releaseLease();
     first.close(); second.close();
@@ -91,6 +97,15 @@ describe('versioned schema migrations', () => {
     const old = new DatabaseSync(file);
     old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 10');
     old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v10-data', 'preserved');
+    old.prepare(`INSERT INTO runs(id,lead_agent_id,project_path,merge_strategy,created_at)
+      VALUES('r-pr','lead-pr','/repo','pull_request','t')`).run();
+    old.prepare(`INSERT INTO agents(id,run_id,role,provider,cwd,status,created_at)
+      VALUES('lead-pr','r-pr','lead','claude','/repo','lead','t'),
+      ('coder-pr','r-pr','coder','claude','/repo','reported','t')`).run();
+    old.prepare(`INSERT INTO gates(run_id,kind,requested_by,subject_agent,payload,status,merge_strategy,created_at)
+      VALUES('r-pr','merge','lead-pr','coder-pr','publish','pending','pull_request','t')`).run();
+    old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
+      VALUES('coder-pr','origin','https://example.test/pr/42',42,'reviewed-sha','main','OPEN','[]')`).run();
     expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations']);
     old.close();
 
@@ -100,6 +115,10 @@ describe('versioned schema migrations', () => {
     expect(db.prepare("SELECT v FROM kv WHERE k='v10-data'").get()).toEqual({ v: 'preserved' });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pull_requests'").get())
       .toEqual({ name: 'pull_requests' });
+    expect(db.prepare("SELECT merge_strategy FROM runs WHERE id='r-pr'").get()).toEqual({ merge_strategy: 'pull_request' });
+    expect(db.prepare("SELECT merge_strategy FROM gates WHERE run_id='r-pr'").get()).toEqual({ merge_strategy: 'pull_request' });
+    expect(db.prepare("SELECT remote,url,number,head_sha,base,state FROM pull_requests WHERE worker_id='coder-pr'").get())
+      .toEqual({ remote: 'origin', url: 'https://example.test/pr/42', number: 42, head_sha: 'reviewed-sha', base: 'main', state: 'OPEN' });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('broker_lease','operations') ORDER BY name").all())
       .toEqual([{ name: 'broker_lease' }, { name: 'operations' }]);
     expect(pendingMigrations(db)).toEqual([]);

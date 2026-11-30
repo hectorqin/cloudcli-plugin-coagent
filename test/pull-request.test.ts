@@ -62,6 +62,21 @@ describe('PullRequestService', () => {
     await expect(new PullRequestService(unpushedBase).publish(input)).rejects.toThrow(/push the lead branch first/);
   });
 
+  it('rechecks database ownership immediately before push and PR creation', async () => {
+    const beforePush = new FakeRunner();
+    await expect(new PullRequestService(beforePush).publish({ ...input, assertOwner: () => { throw new Error('lease lost'); } }))
+      .rejects.toThrow(/lease lost/);
+    expect(beforePush.calls.some((call) => call.file === 'git' && call.args[0] === 'push')).toBe(false);
+
+    const beforeCreate = new FakeRunner();
+    let checks = 0;
+    await expect(new PullRequestService(beforeCreate).publish({ ...input, assertOwner: () => {
+      if (++checks === 2) throw new Error('lease lost before create');
+    } })).rejects.toThrow(/lease lost before create/);
+    expect(beforeCreate.calls.some((call) => call.file === 'git' && call.args[0] === 'push')).toBe(true);
+    expect(beforeCreate.calls.some((call) => call.file === 'gh' && call.args[1] === 'create')).toBe(false);
+  });
+
   it('refuses a status result whose PR head moved away from the reviewed commit', async () => {
     const runner = new FakeRunner(); runner.viewHeads = ['different'];
     await expect(new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
