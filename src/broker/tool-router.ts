@@ -303,6 +303,9 @@ export class ToolRouter {
         if (published?.state?.toUpperCase() === 'OPEN') {
           if (strategy === 'local') fail(`${wid} already has open PR #${published.number} (${published.url}); call pr_status instead of merging it locally.`);
         }
+        if (published?.state?.toUpperCase() === 'MERGED') {
+          fail(`${wid} has merged PR #${published.number} (${published.url}); call pr_status to finish the merged transition before requesting another merge.`);
+        }
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : (w!.result ?? '(no summary)');
         const worktreePath = w!.worktreePath!;
         // Serialized with merges and endRun on this repository: the worktree cannot be removed under us.

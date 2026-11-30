@@ -46,11 +46,16 @@ export class PullRequestService {
       const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
       throw new Error(missing ? 'cannot publish PR: gh is not installed' : `cannot publish PR: gh is not authenticated (${firstLine(e)})`);
     }
+    let alreadyPushed = false;
     if (existing) {
       const number = existing.number;
       const recorded = await this.view(input.cwd, existing.url)
         .catch((e) => { throw new Error(`cannot update PR #${number}: gh pr view failed (${firstLine(e)})`); });
-      if (recorded.state?.toUpperCase() !== 'OPEN') existing = null;
+      const state = recorded.state?.toUpperCase();
+      if (state === 'CLOSED') existing = null;
+      else if (state === 'MERGED') throw new Error(`cannot update PR #${existing.number}: it was merged; call pr_status first`);
+      else if (state !== 'OPEN') throw new Error(`cannot update PR #${existing.number}: remote state is ${state ?? 'unknown'}; call pr_status first`);
+      else if (recorded.headRefOid === input.headSha) alreadyPushed = true;
       else if (recorded.headRefOid && recorded.headRefOid !== existing.headSha) {
         throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha}; call pr_status first`);
       }
@@ -61,14 +66,18 @@ export class PullRequestService {
     } catch {
       throw new Error(`cannot publish PR: the remote ${remote}/${base} does not contain the reviewed base ${input.mergeBase}; push the lead branch first`);
     }
-    if (existing) {
-      if (existing.base !== base) throw new Error(`cannot update PR #${existing.number}: it targets ${existing.base}, not reviewed base branch ${base}`);
+    if (existing && existing.base !== base) {
+      throw new Error(`cannot update PR #${existing.number}: it targets ${existing.base}, not reviewed base branch ${base}`);
+    }
+    if (existing && !alreadyPushed) {
       try { await this.git(input.cwd, 'merge-base', '--is-ancestor', existing.headSha, input.headSha); }
       catch { throw new Error(`cannot update PR #${existing.number}: reviewed commit ${input.headSha} does not fast-forward from recorded head ${existing.headSha}`); }
     }
-    input.assertOwner?.();
-    try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
-    catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
+    if (!alreadyPushed) {
+      input.assertOwner?.();
+      try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
+      catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
+    }
 
     if (existing) {
       input.assertOwner?.();

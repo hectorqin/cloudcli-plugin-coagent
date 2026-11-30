@@ -509,6 +509,8 @@ describe('merge gate', () => {
     expect(store.agent(w.id)!.status).not.toBe('merged');
     expect(fs.existsSync(w.worktreePath!)).toBe(true);
     store.busy.delete(w.id);
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'pull_request', skip_review: true, reason: 'fixture' })).text)
+      .toMatch(/has merged PR #12.*call pr_status/);
     status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
     expect(status.ok, status.text).toBe(true);
     expect(store.agent(w.id)!.status).toBe('merged');
