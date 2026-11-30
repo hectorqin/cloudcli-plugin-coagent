@@ -42,13 +42,17 @@ merged, the worker becomes merged and its worktree is cleaned up.
 `auto_handoff_after_minutes`, and `budget_tokens`. Provider caps count only workers currently starting/running (including
 detached live turns); idle, reported, finished, and paused workers do not count. Missing caps are unlimited unless the
 global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually launched broker) supplies one. Reviews
-fall back to the other provider when possible. Auto-handoff is off by default; when enabled, a worker paused on a usage
-limit for the configured time is handed to the other available, uncapped provider unless it has a pending merge gate.
+fall back to the other provider when possible. Rework/resume messages remain queued while another turn fills that
+provider's cap. Auto-handoff is off by default; when enabled, a worker paused on a usage limit for the configured time
+is handed to the other available, uncapped provider unless it has a pending merge gate. An automatic handoff never
+opens or consumes a budget approval; above budget it waits for a manual handoff. A failed automatic handoff tells the
+lead once and backs off for 30 minutes before retrying the same pause episode.
 
 The soft token budget counts only the reliable summable unit CloudCLI exposes today: Codex per-turn input plus output
 tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
 and tab get a one-time warning. At 100%, each new `spawn_agent` or `handoff_agent` needs a budget gate approval; that
-approval permits exactly one spawn. Existing workers keep running and no dollar estimates are shown.
+approval permits exactly one spawn. It is consumed atomically with agent creation, so a failed spawn/handoff can be
+retried without another approval. Existing workers keep running and no dollar estimates are shown.
 
 ## Install / Upgrade / Uninstall
 

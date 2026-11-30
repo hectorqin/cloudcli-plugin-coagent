@@ -64,6 +64,21 @@ describe('tab attention notifications', () => {
     expect(deduper.next(d).map((n) => n.key)).toEqual(['finished:r:20']);
   });
 
+  it('labels and renders a budget-exceeded gate with budget progress', async () => {
+    const d = detail();
+    const deduper = new NotificationDeduper();
+    expect(deduper.next(d)).toEqual([]);
+    d.run.budgetTokens = 100;
+    d.run.usage = { turns: 1, totalMs: 10, inputTokens: 80, outputTokens: 20 };
+    d.gates.push({ id: 8, runId: 'r', kind: 'budget', requestedBy: 'lead', subjectAgent: null,
+      payload: 'Budget exceeded (100/100). Allow this spawn?', status: 'pending', comment: null, createdAt: '', snapshot: null });
+    const notice = deduper.next(d);
+    expect(notice[0]).toMatchObject({ key: 'gate:8', body: 'Budget-exceeded spawn #8 is waiting' });
+    const container = tab(async () => state(d));
+    await vi.waitFor(() => expect(container.textContent).toContain('budget-exceeded spawn (#8)'));
+    expect(container.textContent).toContain('Budget 100/100 · exceeded');
+  });
+
   it('re-baselines when the run changes or on reset, so switching runs does not flood', () => {
     const a = detail();
     const deduper = new NotificationDeduper();

@@ -1,11 +1,11 @@
 /** Worker lifecycle: capacity, pause/resume, handoff, ending, cleanup, and run shutdown. */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentDTO, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, Provider, ToolRequest } from '../shared/protocol.js';
 import type { WorkingTreeSnapshot } from './git.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from './helpers.js';
-import { DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, type QuotaHit } from './quota.js';
+import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, reliableTokenTotal, type QuotaHit } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
 import { ENDING_RETRY_MS, GONE, MAX_WORKERS, READONLY_ROLES, RESUMABLE, type FailedWorktree } from './constants.js';
 
@@ -15,8 +15,8 @@ export interface LifecycleContext extends BaseFeatureContext {
   kick(): void;
   queueMessage(worker: AgentDTO, from: string | null, body: string): { wait: string | null; };
   quotaBackoffMinutes(): number;
-  budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
   providerCapError(runId: string, provider: Provider): string | null;
+  consumeBudgetSpawnAuthorization(runId: string): void;
   track(promise: Promise<unknown>): void;
   withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T>;
 }
@@ -164,13 +164,30 @@ export class LifecycleService {
       const worker = store.agent(id);
       const run = store.run(runId);
       if (!worker || !run || this.workerInFlight(id) || this.context.runtime.handingOff.has(id)) continue;
+      const failure = this.context.runtime.autoHandoffFailures.get(id);
+      if (failure && failure.pausedAt !== (worker.pausedAt ?? null)) this.context.runtime.autoHandoffFailures.delete(id);
+      else if (failure && failure.until > this.context.now()) continue;
       if (store.pendingGate(runId, 'merge', id)) continue;
       const provider: Provider = worker.provider === 'claude' ? 'codex' : 'claude';
       if (store.agents(runId).some((a) => a.provider === provider && a.status === 'paused')) continue;
       if (this.context.providerCapError(runId, provider)) continue;
-      if (this.context.budgetSpawnGate(runId, run.leadAgentId)) continue;
+      // Timer work never opens or consumes a user's one-shot budget approval. A manual handoff can open that gate.
+      if (budgetState(reliableTokenTotal(run.usage), run.budgetTokens ?? null) === 'exceeded') continue;
       const lead = store.agent(run.leadAgentId)!;
-      this.context.track(this.handoffAgent(runId, lead, id, provider, null, true).catch((error) => {
+      this.context.runtime.autoHandoffFailures.set(id, { pausedAt: worker.pausedAt ?? null, until: Infinity, notified: failure?.notified ?? false });
+      this.context.track(this.handoffAgent(runId, lead, id, provider, null, true).then(() => {
+        this.context.runtime.autoHandoffFailures.delete(id);
+      }).catch((error) => {
+        const previous = this.context.runtime.autoHandoffFailures.get(id);
+        const notified = previous?.notified ?? false;
+        this.context.runtime.autoHandoffFailures.set(id, {
+          pausedAt: worker.pausedAt ?? null, until: this.context.now() + 30 * 60_000, notified: true,
+        });
+        if (!notified) {
+          store.addMessage(runId, null, run.leadAgentId, 'system',
+            `auto-handoff of ${id} failed: ${firstLine(error)}; still waiting for resume`);
+          this.context.kick();
+        }
         this.context.log('auto-handoff failed', { runId, agentId: id, provider, error });
       }));
     }
@@ -353,6 +370,7 @@ export class LifecycleService {
             const cappedNow = this.context.providerCapError(runId, provider);
             if (cappedNow) fail(`${cappedNow} Nothing was changed.`, 409);
             const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch });
+            this.context.consumeBudgetSpawnAuthorization(runId);
             store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task });
             store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
             store.addEvent(runId, cur.id, 'handoff', { from: cur.id, to: id, provider, carried: snap?.changed.length ?? 0 });

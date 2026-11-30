@@ -732,8 +732,9 @@ export class Store {
   }
   setRunQuotaPolicy(runId: string, providerCaps: Partial<Record<Provider, number>>,
     autoHandoffAfterMinutes: number | null, budgetTokens: number | null) {
-    this.db.prepare(`UPDATE runs SET provider_caps=?, auto_handoff_after_minutes=?, budget_tokens=? WHERE id=?`)
-      .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, runId);
+    this.db.prepare(`UPDATE runs SET provider_caps=?, auto_handoff_after_minutes=?, budget_tokens=?,
+      budget_warned=CASE WHEN budget_tokens IS ? THEN budget_warned ELSE 0 END WHERE id=?`)
+      .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, budgetTokens, runId);
   }
   markBudgetWarned(runId: string): boolean {
     return Number(this.db.prepare('UPDATE runs SET budget_warned=1 WHERE id=? AND budget_warned=0').run(runId).changes) > 0;
@@ -744,6 +745,10 @@ export class Store {
   consumeBudgetSpawnOverride(runId: string): boolean {
     return Number(this.db.prepare(`UPDATE runs SET budget_spawn_overrides=budget_spawn_overrides-1
       WHERE id=? AND budget_spawn_overrides>0`).run(runId).changes) > 0;
+  }
+  hasBudgetSpawnOverride(runId: string): boolean {
+    const row = this.db.prepare('SELECT budget_spawn_overrides AS n FROM runs WHERE id=?').get(runId) as Row | undefined;
+    return Number(row?.n ?? 0) > 0;
   }
   /** Persists the intent to end an active run (no-op otherwise). From now on nothing may start a turn in it. */
   markEnding(runId: string) {
@@ -1253,7 +1258,7 @@ export class Store {
       branch: s(r.branch), worktreePath: s(r.worktree_path), status: String(r.status) as AgentStatus,
       task: s(r.task), result: s(r.result), resultFiles: parseStringArray(r.result_files),
       resultVerification: s(r.result_verification), resultOpenIssues: s(r.result_open_issues), lastError: s(r.last_error),
-      resumeAt: s(r.resume_at), pauseReason: s(r.pause_reason), busy: this.busy.has(String(r.id)),
+      resumeAt: s(r.resume_at), pauseReason: s(r.pause_reason), pausedAt: s(r.paused_at), busy: this.busy.has(String(r.id)),
       activity: (this.activity.get(String(r.id)) ?? []).map(({ ts, text }) => ({ ts, text })),
       usage: usage ? usage.get(String(r.id)) ?? emptyAgentUsage() : this.agentUsage(String(r.id)),
     };

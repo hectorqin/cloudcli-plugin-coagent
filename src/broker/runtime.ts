@@ -23,6 +23,8 @@ export interface RuntimeState {
   handingOff: Set<string>;
   /** Same-subject request_review calls currently snapshotting/spawning. */
   reviewing: Set<string>;
+  /** Failed automatic handoffs are retried only after a backoff; pausedAt distinguishes a fresh pause episode. */
+  autoHandoffFailures: Map<string, { pausedAt: string | null; until: number; notified: boolean }>;
 }
 
 export function createRuntimeState(): RuntimeState {
@@ -31,5 +33,6 @@ export function createRuntimeState(): RuntimeState {
     inflight: new Set(), dispatches: new Map(),
     detached: new Map(), openTurns: new Set(), checkingDetached: false,
     endRunsInProgress: new Map(), finishing: new Set(), handingOff: new Set(), reviewing: new Set(),
+    autoHandoffFailures: new Map(),
   };
 }

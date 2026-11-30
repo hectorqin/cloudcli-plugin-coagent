@@ -196,6 +196,7 @@ export interface AgentDTO {
   /** Paused workers: when the broker resumes it (ISO), and why it paused ("usage limit" / "rate limit"). */
   resumeAt?: string | null;
   pauseReason?: string | null;
+  pausedAt?: string | null;
   busy: boolean;
   /** Most recent things the agent did in turns the broker ran (newest last; in memory only). */
   activity: { ts: string; text: string }[];

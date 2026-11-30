@@ -264,11 +264,14 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
   时沿用全局 kv `providerCaps`（手工启动 broker 也可用 `COAGENT_PROVIDER_CAPS` JSON），再未设即无限制。
 - provider “in use” 只指 `starting`/`running`、进程内 busy 或 restart 后 detached 的 worker。paused 不计 provider
   cap（它没有占用 provider 执行并发），但仍按 §4.2 占一般 worker slot。spawn/handoff 超限明确要求等待或换 provider；
-  review 优先换到未 capped 的 provider。
+  review 优先换到未 capped 的 provider；已有 idle/reported worker 的 rework/resume 消息在同 provider turn 满额时留在
+  queue，空出后再投递，因此 cap 约束实际并发 turn，不只是新 worker admission。
 - auto-handoff 默认关闭。开启后按 `agents.paused_at` 用 broker clock 检查 usage-limit pause 年龄；pending merge gate
   存在时跳过，另一 provider 不可用/capped 时等待。实际切换复用 §15 的 `handoffAgent`、`operations` intent、DB owner
-  fencing 与 repo lock；成功给 lead 发 `auto-handed off X → Y`。
+  fencing 与 repo lock；成功给 lead 发 `auto-handed off X → Y`。timer 在 soft budget 已超时只等待，不创建/消费用户
+  budget gate；失败按 pause episode 只通知 lead 一次并退避 30 分钟，避免每个 tick 重做 status/git 操作。
 - `budget_tokens` 的唯一计量是 `usage_kind='turn'` 的 input+output 总和，即当前 CloudCLI 能可靠按 turn 求和的 Codex
   usage。Claude 上报 context snapshot，不能相加，故明确排除；UI tooltip 也说明这一点，不推算美元。达到 80% 时用
   `budget_warned` 做一次性消息/事件；达到 100% 后新 spawn/handoff 开 `budget` gate。批准只增加一个 persisted
-  `budget_spawn_overrides`，下一次 spawn/handoff 原子消费；用户也可重新 submit_plan 提高 budget。已运行 worker 永不终止。
+  `budget_spawn_overrides`，下一次成功创建 agent 的事务内原子消费（任何 preflight/git/transaction 失败都保留 override）；
+  用户也可重新 submit_plan 提高 budget。budget 改变会重置 warning edge，并立即按新阈值复核。已运行 worker 永不终止。

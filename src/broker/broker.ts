@@ -1,4 +1,4 @@
-import type { AgentDTO, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, Provider, RunDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
 import type { GitOps } from './git.js';
@@ -61,6 +61,7 @@ export class Broker {
       retryStalledStops: () => this.retryStalledStops(), runOpen: (id) => this.runOpen(id),
       runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
       slotWait: (a) => this.slotWait(a), autoHandoffDue: () => this.autoHandoffDue(),
+      providerCapError: (run, provider, except) => this.providerCapError(run, provider, except),
     });
     this.reviewService = new ReviewService({
       ...base,
@@ -77,8 +78,9 @@ export class Broker {
       deliver: (id) => this.deliver(id), failActiveReviewer: (id, reason) => this.failActiveReviewer(id, reason),
       kick: () => this.kick(), queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
       quotaBackoffMinutes: () => this.quotaBackoffMinutes(), track: (promise) => this.track(promise),
-      withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
+      withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn),
       providerCapError: (run, provider) => this.providerCapError(run, provider),
+      consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
     });
     this.turnService = new TurnService({
       ...base,
@@ -100,6 +102,8 @@ export class Broker {
       handoffAgent: (run, lead, worker, provider, note) => this.handoffAgent(run, lead, worker, provider, note),
       budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
       providerCapError: (run, provider) => this.providerCapError(run, provider),
+      consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
+      checkBudgetWarning: (run) => this.checkBudgetWarning(run),
       holdLease: (id) => this.holdLease(id), kick: () => this.kick(),
       queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
       requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
@@ -216,13 +220,14 @@ export class Broker {
     const run = this.d.store.run(runId)!;
     return run.providerCaps?.[provider] ?? this.providerCaps()[provider] ?? null;
   }
-  providerInUse(runId: string, provider: Provider): AgentDTO[] {
+  providerInUse(runId: string, provider: Provider, except?: string): AgentDTO[] {
     return this.d.store.agents(runId).filter((a) => a.role !== 'lead' && a.provider === provider
+      && a.id !== except
       && (a.busy || this.runtime.detached.has(a.id) || a.status === 'starting' || a.status === 'running'));
   }
-  providerCapError(runId: string, provider: Provider): string | null {
+  providerCapError(runId: string, provider: Provider, except?: string): string | null {
     const cap = this.effectiveProviderCap(runId, provider);
-    const used = this.providerInUse(runId, provider);
+    const used = this.providerInUse(runId, provider, except);
     return cap !== null && used.length >= cap
       ? `${provider} concurrency cap reached (${used.length}/${cap} working). Wait for a ${provider} worker to finish or use the other provider; paused workers do not count.`
       : null;
@@ -231,7 +236,7 @@ export class Broker {
     const run = this.d.store.run(runId)!;
     const used = reliableTokenTotal(run.usage);
     if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded') return null;
-    if (this.d.store.consumeBudgetSpawnOverride(runId)) return null;
+    if (this.d.store.hasBudgetSpawnOverride(runId)) return null;
     let gate = this.d.store.pendingGate(runId, 'budget', null);
     if (!gate) {
       const payload = `Budget exceeded (${used}/${run.budgetTokens}). Allow this spawn?`;
@@ -241,6 +246,12 @@ export class Broker {
     }
     return { text: `Budget exceeded (${used}/${run.budgetTokens}). Spawn requires user approval (gate #${gate.id}).`,
       gate: { id: gate.id, kind: 'budget', title: 'Allow one spawn over budget?', body: gate.payload } };
+  }
+  /** Called inside the create-agent transaction, so any later failure rolls the one-shot approval back. */
+  private consumeBudgetSpawnAuthorization(runId: string) {
+    const run = this.d.store.run(runId)!;
+    if (budgetState(reliableTokenTotal(run.usage), run.budgetTokens ?? null) !== 'exceeded') return;
+    if (!this.d.store.consumeBudgetSpawnOverride(runId)) fail('Budget approval is no longer available; retry to open a new budget gate.', 409);
   }
   checkBudgetWarning(runId: string) {
     const run = this.d.store.run(runId)!;
@@ -263,12 +274,16 @@ export class Broker {
   state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> {
     const state = this.stateService.state(...args);
     const globalCaps = this.providerCaps();
-    const effective = (run: typeof state.runs[number]) => ({ ...run,
+    const effective = <T extends RunDTO>(run: T): T => ({ ...run,
       providerCaps: { ...globalCaps, ...(run.providerCaps ?? {}) } });
     state.runs = state.runs.map(effective);
-    if (state.current) state.current.run = effective({ ...state.current.run, agentCount: 0, pendingGates: 0 });
+    if (state.current) state.current.run = effective(state.current.run);
+    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}`;
     return state;
   }
-  stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> { return this.stateService.stateVersion(...args); }
+  stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> {
+    const version = this.stateService.stateVersion(...args);
+    return version.revision ? { ...version, revision: `${version.revision}.${JSON.stringify(this.providerCaps())}` } : version;
+  }
   detail(...args: Parameters<StateService['detail']>): ReturnType<StateService['detail']> { return this.stateService.detail(...args); }
 }

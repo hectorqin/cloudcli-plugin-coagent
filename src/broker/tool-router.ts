@@ -14,6 +14,8 @@ export interface ToolRouterContext extends BaseFeatureContext {
   handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null, automatic?: boolean): Promise<string>;
   budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
   providerCapError(runId: string, provider: Provider): string | null;
+  consumeBudgetSpawnAuthorization(runId: string): void;
+  checkBudgetWarning(runId: string): void;
   holdLease(agentId: string): void;
   kick(): void;
   queueMessage(worker: AgentDTO, from: string | null, body: string): { wait: string | null; };
@@ -95,6 +97,7 @@ export class ToolRouter {
         const budget = a.budget_tokens === undefined ? run.budgetTokens ?? null
           : a.budget_tokens === null ? null : positiveInt(a.budget_tokens, 0, 'budget_tokens');
         store.setRunQuotaPolicy(run.id, a.provider_caps === undefined ? run.providerCaps ?? {} : caps, autoHandoff, budget);
+        this.context.checkBudgetWarning(run.id);
         const prev = store.pendingGate(run.id, 'plan', null);
         if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
           store.addEvent(run.id, agent.id, 'gate_decided', { gate: prev.id, kind: 'plan', status: 'rejected', comment: 'superseded by a newer plan' });
@@ -169,6 +172,7 @@ export class ToolRouter {
             full(); // re-checked: another spawn may have finished while the worktree was created
             const cappedNow = this.context.providerCapError(run.id, provider);
             if (cappedNow) fail(cappedNow, 409);
+            this.context.consumeBudgetSpawnAuthorization(run.id);
             store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task });
             const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
             if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${id}`, {
