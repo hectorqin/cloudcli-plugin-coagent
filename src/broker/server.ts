@@ -20,6 +20,7 @@ import { DATA_DIR, DB_FILE, RUNTIME_FILE } from './paths.js';
 import { filePrompts } from './prompts.js';
 import { ensureRegistered, unregister } from './registration.js';
 import { Store } from './store.js';
+import { DB_LEASE_MS } from './constants.js';
 
 const MAX_BODY = 1024 * 1024;
 const NONCE_TTL = 5 * 60_000;
@@ -238,15 +239,33 @@ function reportStartupFailure(error: unknown, server?: http.Server) {
   console.log(startupFailureJson(error));
   writeLog('error', 'CoAgent broker refused to start', { error });
   server?.close();
-  process.exitCode = 1;
+  process.exitCode = error instanceof LeaseHeldError ? 0 : 1;
 }
+
+class LeaseHeldError extends Error { }
+const pidAlive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+};
 
 export async function start() {
   secureDataPaths();
   const here = path.dirname(fileURLToPath(import.meta.url));
   const pluginRoot = path.resolve(here, '..');
   const shimPath = path.join(pluginRoot, 'dist', 'mcp-shim.js');
+  const instance = crypto.randomUUID();
   const store = new Store(DB_FILE);
+  const lease = store.acquireLease(instance, process.pid, DB_LEASE_MS, pidAlive);
+  if (!lease.acquired) {
+    store.close();
+    throw new LeaseHeldError(`database lease held by live broker pid ${lease.pid} (${lease.owner}); this respawn is excluded`);
+  }
+  // Recovery can query several CloudCLI sessions and outlast one lease period, so heartbeat before serving too.
+  const leaseHeartbeat = setInterval(() => {
+    if (store.renewLease(DB_LEASE_MS)) return;
+    writeLog('error', 'database lease lost; broker is stopping', { instance });
+    process.exit(0);
+  }, 3000);
+  leaseHeartbeat.unref();
   const cloudcli = new HttpCloudCli();
   let registration: Record<string, string> = {};
   const broker = new Broker({ store, cloudcli, git: Git, prompts: filePrompts(path.join(pluginRoot, 'prompts')), log: brokerLog, setupInfo: () => registration });
@@ -257,7 +276,6 @@ export async function start() {
     }
   }, (e) => writeLog('error', 'startup recovery failed', { error: e }));
   const token = crypto.randomBytes(24).toString('hex');
-  const instance = crypto.randomUUID();
   const server = http.createServer(createHandler({
     broker, store, cloudcli, token, dbFile: DB_FILE, registration: () => registration,
     register: async (action) => (registration = action === 'unregister' ? await unregister() : await ensureRegistered(shimPath)),
@@ -282,6 +300,8 @@ export async function start() {
     } catch (e) { reportStartupFailure(e, server); }
   });
   const shutdown = () => {
+    clearInterval(leaseHeartbeat);
+    store.releaseLease();
     try {
       const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string };
       if (rt.pid === process.pid && rt.instance === instance) fs.rmSync(RUNTIME_FILE);

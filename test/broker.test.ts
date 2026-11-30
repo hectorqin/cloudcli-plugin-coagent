@@ -1096,13 +1096,26 @@ describe('crash recovery', () => {
     return broker;
   }
 
+  it('compensates a persisted writable spawn that died after worktree creation but before its agent row', async () => {
+    const run = await startApprovedRun();
+    const id = 'coder-orphan';
+    const plan = await Git.worktreePlan(repo, run.id, id);
+    store.addOperation(`spawn:${id}`, 'spawn_worktree', { agentId: id, repo: plan.repo,
+      worktreePath: plan.worktreePath, branch: plan.branch });
+    await Git.createWorktree(repo, run.id, id);
+    expect(fs.existsSync(plan.worktreePath)).toBe(true);
+    await restart().recover();
+    expect(fs.existsSync(plan.worktreePath)).toBe(false);
+    expect(sh(repo, 'branch', '--list', plan.branch)).toBe('');
+    expect(store.pendingOperations()).toEqual([]);
+  });
+
   it('a message stuck in dispatching is re-queued after its lease and delivered exactly once', async () => {
     await call('submit_plan', { plan: 'p' });
     const run = store.runs()[0];
-    cc.next.push('hold'); // the lead's turn carrying the approval never finishes: the broker dies mid-turn
-    await broker.decideGate(store.gates(run.id)[0].id, true, null);
-    await new Promise((r) => setTimeout(r, 0));
-    const [m] = store.messages(run.id).filter((x) => x.to === run.leadAgentId);
+    const id = store.addMessage(run.id, null, run.leadAgentId, 'system', 'APPROVED your plan');
+    store.claimForDispatch([id], clock + 120_000); // crash before CloudCLI accepts the dispatch
+    const m = store.messages(run.id).find((x) => x.id === id)!;
     expect(m).toMatchObject({ state: 'dispatching', attempts: 1, deliveredAt: null });
 
     // Restart before the lease runs out: not touched yet (another process might still own it).
@@ -1125,9 +1138,8 @@ describe('crash recovery', () => {
   it('expired dispatches are re-queued at startup', async () => {
     await call('submit_plan', { plan: 'p' });
     const run = store.runs()[0];
-    cc.next.push('hold');
-    await broker.decideGate(store.gates(run.id)[0].id, false, 'no');
-    await new Promise((r) => setTimeout(r, 0));
+    const id = store.addMessage(run.id, null, run.leadAgentId, 'system', 'REJECTED your plan');
+    store.claimForDispatch([id], clock + 120_000); // crash before acceptance
     const res = await restart(10 * 60_000).recover();
     expect(res.requeued).toHaveLength(1);
     await broker.settle();
@@ -1244,7 +1256,7 @@ describe('review fixes (rework)', () => {
     await startApprovedRun();
     const w = await spawnHeld('coder', 'write x');
     const task = store.messages(w.runId).find((m) => m.to === w.id)!;
-    expect(task.state).toBe('dispatching');
+    expect(task.state).toBe('delivered'); // acceptance callback is the durable ack boundary
     await broker.handleTool({ tool: 'report_result', args: { summary: 'done', agent_id: w.id }, caller: workerCaller(provOf(w.id)) });
     expect(store.messages(w.runId).find((m) => m.id === task.id)!.state).toBe('delivered');
 

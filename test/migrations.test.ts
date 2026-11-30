@@ -50,33 +50,39 @@ function historicalShape(file: string, version: number) {
 }
 
 describe('versioned schema migrations', () => {
+  it('atomically excludes a live owner and fences a stale owner after takeover', () => {
+    const { file } = tempFile();
+    const first = new Store(file);
+    const second = new Store(file);
+    expect(first.acquireLease('one', 101, 15_000, () => true).acquired).toBe(true);
+    expect(second.acquireLease('two', 202, 15_000, () => true)).toMatchObject({ acquired: false, owner: 'one', pid: 101 });
+    expect(second.acquireLease('two', 202, 15_000, () => false).acquired).toBe(true);
+    expect(() => first.setJson('must-not-write', true)).toThrow(/lease lost/);
+    second.setJson('owner-write', true);
+    second.releaseLease();
+    first.close(); second.close();
+  });
+
   it('has an ordered, gap-free, append-only ledger', () => {
     expect(MIGRATIONS.map((m) => m.version)).toEqual(Array.from({ length: SCHEMA_VERSION }, (_, i) => i + 1));
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);
   });
 
-  it('upgrades v8 to the v9 review schema, preserves data, and repairs its structure', () => {
+  it('upgrades v9 to the v10 lease/operations schema and preserves data', () => {
     const { dir, file } = tempFile();
     new Store(file).close();
     const old = new DatabaseSync(file);
-    old.exec('DROP TABLE reviews');
-    old.exec('ALTER TABLE gates DROP COLUMN review_rounds');
-    old.exec('ALTER TABLE gates DROP COLUMN skip_review_reason');
-    old.exec('PRAGMA user_version = 8');
-    old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v8-data', 'preserved');
-    expect(pendingMigrations(old)).toEqual(['v9: structured worker review rounds']);
+    old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 9');
+    old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v9-data', 'preserved');
+    expect(pendingMigrations(old)).toEqual(['v10: broker ownership lease and persisted operations']);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(9);
-    expect(db.prepare("SELECT v FROM kv WHERE k='v8-data'").get()).toEqual({ v: 'preserved' });
-    expect((db.prepare('PRAGMA table_info(reviews)').all() as { name: string }[]).map((x) => x.name)).toEqual(expect.arrayContaining([
-      'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict', 'findings', 'worker_head',
-      'created_at', 'decided_at',
-    ]));
-    expect((db.prepare('PRAGMA table_info(gates)').all() as { name: string }[]).map((x) => x.name))
-      .toEqual(expect.arrayContaining(['review_rounds', 'skip_review_reason']));
+    expect(userVersion(db)).toBe(10);
+    expect(db.prepare("SELECT v FROM kv WHERE k='v9-data'").get()).toEqual({ v: 'preserved' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('broker_lease','operations') ORDER BY name").all())
+      .toEqual([{ name: 'broker_lease' }, { name: 'operations' }]);
     expect(pendingMigrations(db)).toEqual([]);
     db.close();
     expect(fs.readdirSync(path.join(dir, 'backups'))).toHaveLength(1);
@@ -119,7 +125,7 @@ describe('versioned schema migrations', () => {
 
     new Store(file).close();
     const upgraded = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(upgraded)).toBe(9);
+    expect(userVersion(upgraded)).toBe(10);
     expect((upgraded.prepare('PRAGMA table_info(agents)').all() as { name: string }[]).map((x) => x.name))
       .toEqual(expect.arrayContaining(['result_details', 'result_files', 'result_verification', 'result_open_issues']));
     expect(upgraded.prepare("SELECT result FROM agents WHERE id = 'lead'").get()).toEqual({ result: 'existing summary' });

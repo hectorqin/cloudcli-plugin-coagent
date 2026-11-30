@@ -113,6 +113,7 @@ export class ReviewService {
 
       const round = (active?.round ?? 0) + 1;
       const reviewerId = this.context.uniqueId('reviewer', (x: string) => !!store.agent(x));
+      store.assertOwner();
       await this.context.deps.git.commitAll(worktreePath, `coagent: uncommitted work from ${subject.id} before review`);
       const snapshot = await this.context.deps.git.mergeSnapshot(lead.cwd, worktreePath, branch);
       const task = reviewTask(subject, store.resultDetails(subject.id)?.details, round, snapshot, focus, worktreePath);

@@ -73,6 +73,7 @@ export class MergeService {
           // only if the merge landed; a merge that fails or throws leaves it 'failed', and the lead is told either way.
           let res: Awaited<ReturnType<typeof git.merge>>;
           try {
+            store.assertOwner();
             res = await git.merge(leadAgent.cwd, snapshot.workerHead, `coagent: merge ${w.branch} (${w.role} ${w.id})`, leadHead);
           } catch (e) {
             res = { ok: false, reason: (e as Error).message.split('\n')[0] || 'git merge failed', conflicts: [] };

@@ -107,10 +107,17 @@ export class ToolRouter {
         let cwd = lead.cwd;
         let branch: string | null = null;
         let worktreePath: string | null = null;
+        const operationId = `spawn:${id}`;
         if (!READONLY_ROLES.has(role)) {
           try {
+            store.assertOwner();
+            const planned = await this.context.deps.git.worktreePlan(lead.cwd, run.id, id);
+            store.addOperation(operationId, 'spawn_worktree', { agentId: id, repo: planned.repo,
+              worktreePath: planned.worktreePath, branch: planned.branch });
+            store.assertOwner();
             ({ worktreePath, branch } = await this.context.deps.git.createWorktree(lead.cwd, run.id, id));
           } catch (e) {
+            store.completeOperation(operationId);
             fail(`Could not create a worktree for the ${role}: ${(e as Error).message.split('\n')[0]}`);
           }
           cwd = worktreePath!;
@@ -132,8 +139,10 @@ export class ToolRouter {
           });
         } catch (e) {
           if (worktreePath) await this.context.deps.git.discardWorktree(lead.cwd, worktreePath, branch!);
+          if (worktreePath) store.completeOperation(operationId);
           throw e;
         }
+        if (worktreePath) store.completeOperation(operationId);
         this.context.deliver(id);
         return `Spawned ${id} (role ${role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}. `
           + 'Spawn any other workers you need, then call wait_for_agents (mode "all" for independent parallel tasks, '
@@ -283,6 +292,7 @@ export class ToolRouter {
           recheck(); // e.g. end_agent got the lock first
           const existing = store.pendingGate(run.id, 'merge', wid);
           if (existing) return existing.id;
+          store.assertOwner();
           await this.context.deps.git.commitAll(worktreePath, `coagent: uncommitted work from ${w!.id}`);
           const snapshot = await this.context.deps.git.mergeSnapshot(lead.cwd, worktreePath, w!.branch!);
           recheck();

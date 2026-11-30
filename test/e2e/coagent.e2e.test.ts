@@ -323,7 +323,7 @@ describe('hermetic CloudCLI chain', () => {
     expect([...fixture.fake.sessions.values()].find((session) => session.agentId === worker)?.turns).toBe(2);
   });
 
-  test('kill -9 recovery preserves queued messages; a second broker is currently not excluded', async () => {
+  test('kill -9 recovery preserves queued messages and a live owner excludes a second broker', async () => {
     let release!: () => void;
     const hung = new Promise<void>((resolve) => { release = resolve; });
     const fixture = await makeFixture(async (turn, host) => {
@@ -353,11 +353,55 @@ describe('hermetic CloudCLI chain', () => {
     expect(recoveryPrompt).not.toContain('Make the scripted change and report.');
     expect(fixture.fake.turns.filter((turn) => turn.session.agentId === worker)).toHaveLength(2);
 
-    const second = await startBroker(fixture);
-    expect(second.port).not.toBe(fixture.broker.port);
-    const response = await fetch(`http://127.0.0.1:${second.port}/state?run=${run}`, { headers: { 'x-plugin-secret-apikey': fixture.fake.apiKey } });
-    expect(response.ok).toBe(true);
-    await stopBroker(second);
+    const child = spawnGrouped(process.execPath, [serverPath], {
+      cwd: projectRoot,
+      env: { HOME: fixture.home, PATH: process.env.PATH, NODE_ENV: 'test', COAGENT_DATA_DIR: fixture.dataDir,
+        GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1' },
+    });
+    let output = '';
+    child.stdout!.setEncoding('utf8'); child.stdout!.on('data', (chunk) => { output += chunk; });
+    await until(() => child.exitCode !== null, 'excluded broker did not exit');
+    expect(child.exitCode).toBe(0);
+    expect(output).toContain('database lease held by live broker');
+    expect(output).toContain('this respawn is excluded');
+  });
+
+  test('graceful broker shutdown releases the lease for immediate redeploy handover', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    const run = await createRun(fixture);
+    await stopBroker(fixture.broker, 'SIGTERM');
+    fixture.broker = await startBroker(fixture);
+    expect((await state(fixture, run)).current.run.id).toBe(run);
+  });
+
+  test('accepted lead delivery is not replayed when broker dies before the response completes', async () => {
+    let fixture!: Fixture;
+    let entered = false;
+    let release!: () => void;
+    const hold = new Promise<void>((resolve) => { release = resolve; });
+    fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (id?.startsWith('coder-')) {
+        await host.callShim(turn.session, 'report_result', { agent_id: id, summary: 'crash-window-result' });
+      } else if (!id && turn.message.includes('crash-window-result')) {
+        entered = true;
+        await hold; // CloudCLI accepted and emitted session-id, but its response stream has not completed.
+      }
+    });
+    const run = await createRun(fixture);
+    await spawnCoder(fixture);
+    await until(async () => {
+      if (!entered) return false;
+      const message = (await state(fixture, run)).current.messages.find((item: any) => item.body.includes('crash-window-result'));
+      return message?.state === 'delivered';
+    }, 'accepted delivery was not durably acknowledged');
+    await stopBroker(fixture.broker, 'SIGKILL');
+    release();
+    fixture.broker = await startBroker(fixture);
+    await sleep(500);
+    expect(fixture.fake.turns.filter((turn) => !turn.session.agentId && turn.message.includes('crash-window-result'))).toHaveLength(1);
+    const detail = (await state(fixture, run)).current;
+    expect(detail.messages.find((message: any) => message.body.includes('crash-window-result')).state).toBe('delivered');
   });
 
   test('a shim tool call survives a broker restart in progress', async () => {

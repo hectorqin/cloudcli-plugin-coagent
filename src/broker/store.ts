@@ -204,6 +204,32 @@ const GATE_REVIEWS_FRAGMENT: SchemaFragment = {
   table: 'gates', columns: { review_rounds: "TEXT NOT NULL DEFAULT '[]'", skip_review_reason: 'TEXT' },
 };
 
+const OWNER_LEASE_FRAGMENT: SchemaFragment = {
+  table: 'broker_lease',
+  create: `CREATE TABLE IF NOT EXISTS broker_lease (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    owner TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
+  columns: { singleton: 'INTEGER', owner: 'TEXT', pid: 'INTEGER', heartbeat_at: 'INTEGER', expires_at: 'INTEGER' },
+};
+
+const OPERATIONS_FRAGMENT: SchemaFragment = {
+  table: 'operations',
+  create: `CREATE TABLE IF NOT EXISTS operations (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  columns: { id: 'TEXT', kind: 'TEXT', state: 'TEXT', payload: 'TEXT', created_at: 'TEXT', updated_at: 'TEXT' },
+  indexes: { operations_state: 'CREATE INDEX IF NOT EXISTS operations_state ON operations(state, created_at)' },
+};
+
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
   indexes: {
@@ -278,6 +304,17 @@ const fragmentStep = (version: number, description: string, fragments: readonly 
   up: (db) => { for (const f of fragments) applyFragment(db, f); },
 });
 
+function installLeaseGuards(db: DatabaseSync, owner: string) {
+  const expected = owner.replaceAll("'", "''");
+  for (const table of ['runs', 'agents', 'messages', 'gates', 'events', 'turns', 'reviews', 'kv', 'operations']) {
+    for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lease_${table}_${action.toLowerCase()} BEFORE ${action} ON main.${table}
+        WHEN NOT EXISTS (SELECT 1 FROM broker_lease WHERE singleton=1 AND owner='${expected}')
+        BEGIN SELECT RAISE(ABORT, 'broker database lease lost'); END`);
+    }
+  }
+}
+
 /**
  * The schema ledger. PRAGMA user_version records the last step applied; Store applies every newer step in order, each
  * in its own transaction together with the user_version bump, and backs the database up first whenever a step is
@@ -309,6 +346,10 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(7, 'hot-path query indexes', [HOT_INDEXES_FRAGMENT]),
   fragmentStep(8, 'structured agent result details', [RESULT_DETAILS_FRAGMENT], 'agents'),
   fragmentStep(9, 'structured worker review rounds', [REVIEWS_FRAGMENT, GATE_REVIEWS_FRAGMENT], 'reviews'),
+  { version: 10, description: 'broker ownership lease and persisted operations', table: 'broker_lease',
+    repair: [OWNER_LEASE_FRAGMENT, OPERATIONS_FRAGMENT], up: (db) => {
+      applyFragment(db, OWNER_LEASE_FRAGMENT); applyFragment(db, OPERATIONS_FRAGMENT);
+    } },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -393,6 +434,7 @@ export class Store {
   readonly activity = new Map<string, { ts: string; text: string; key?: string }[]>();
 
   private readonly migrations: readonly VersionedMigration[];
+  private leaseOwner: string | null = null;
 
   /** `opts.migrations` replaces the ledger (tests only). */
   constructor(file: string, private now: () => Date = () => new Date(),
@@ -494,6 +536,8 @@ export class Store {
       turns: ['id', ...Object.keys(TURN_COLUMNS)],
       reviews: ['id', 'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict',
         'findings', 'worker_head', 'created_at', 'decided_at'],
+      broker_lease: ['singleton', 'owner', 'pid', 'heartbeat_at', 'expires_at'],
+      operations: ['id', 'kind', 'state', 'payload', 'created_at', 'updated_at'],
       kv: ['k', 'v'],
     };
     const missingColumns: Record<string, string[]> = {};
@@ -520,19 +564,74 @@ export class Store {
       stuckBusy: [...this.busySince.entries()].filter(([, since]) => now - since > 30 * 60_000)
         .map(([agentId, since]) => ({ agentId, since: new Date(since).toISOString() })),
       undelivered: { total: Number(undelivered.count), byAgent: undeliveredByAgent },
-      endingRuns: this.endingRuns(),
+      endingRuns: this.endingRuns(), lease: this.leaseStatus(),
     };
   }
   private ts() { return this.now().toISOString(); }
 
   private txDepth = 0;
+  private assertLease() {
+    if (!this.leaseOwner) return;
+    const row = this.db.prepare('SELECT owner FROM broker_lease WHERE singleton = 1').get() as Row | undefined;
+    if (row?.owner !== this.leaseOwner) throw new Error('broker database lease lost; refusing to mutate shared state');
+  }
+  /** Fencing check before a non-SQL side effect (git/CloudCLI). No-op for unleased unit-test stores. */
+  assertOwner() { this.assertLease(); }
   /** Runs `fn` atomically. Nested calls join the outer transaction. */
   transaction<T>(fn: () => T): T {
     if (this.txDepth) { this.txDepth++; try { return fn(); } finally { this.txDepth--; } }
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     this.txDepth = 1;
-    try { const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; } finally { this.txDepth = 0; }
+    try { this.assertLease(); const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; } finally { this.txDepth = 0; }
   }
+
+  /** Atomically takes an absent/stale lease. A live pid plus an unexpired heartbeat excludes this process. */
+  acquireLease(owner: string, pid: number, ttlMs: number, pidAlive: (pid: number) => boolean): { acquired: boolean; owner: string; pid: number; expiresAt: number } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = this.now().getTime();
+      const row = this.db.prepare('SELECT owner, pid, expires_at FROM broker_lease WHERE singleton = 1').get() as Row | undefined;
+      const live = row && Number(row.expires_at) > now && pidAlive(Number(row.pid));
+      if (live && String(row.owner) !== owner) {
+        this.db.exec('ROLLBACK');
+        return { acquired: false, owner: String(row.owner), pid: Number(row.pid), expiresAt: Number(row.expires_at) };
+      }
+      const expiresAt = now + ttlMs;
+      this.db.prepare(`INSERT INTO broker_lease(singleton, owner, pid, heartbeat_at, expires_at) VALUES(1,?,?,?,?)
+        ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,
+        heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at`).run(owner, pid, now, expiresAt);
+      this.db.exec('COMMIT');
+      this.leaseOwner = owner;
+      installLeaseGuards(this.db, owner);
+      return { acquired: true, owner, pid, expiresAt };
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  renewLease(ttlMs: number): boolean {
+    if (!this.leaseOwner) return false;
+    const now = this.now().getTime();
+    const changed = Number(this.db.prepare(`UPDATE broker_lease SET heartbeat_at=?, expires_at=?
+      WHERE singleton=1 AND owner=?`).run(now, now + ttlMs, this.leaseOwner).changes) > 0;
+    if (!changed) this.leaseOwner = null;
+    return changed;
+  }
+  releaseLease() {
+    if (!this.leaseOwner) return;
+    this.db.prepare('DELETE FROM broker_lease WHERE singleton=1 AND owner=?').run(this.leaseOwner);
+    this.leaseOwner = null;
+  }
+  leaseStatus() {
+    const row = this.db.prepare('SELECT owner,pid,heartbeat_at,expires_at FROM broker_lease WHERE singleton=1').get() as Row | undefined;
+    return row ? { owner: String(row.owner), pid: Number(row.pid), heartbeatAt: Number(row.heartbeat_at), expiresAt: Number(row.expires_at), owned: row.owner === this.leaseOwner } : null;
+  }
+  addOperation(id: string, kind: string, payload: Record<string, unknown>) {
+    this.transaction(() => this.db.prepare(`INSERT INTO operations(id,kind,state,payload,created_at,updated_at)
+      VALUES(?,?,'pending',?,?,?)`).run(id, kind, JSON.stringify(payload), this.ts(), this.ts()));
+  }
+  pendingOperations(): { id: string; kind: string; payload: Record<string, unknown> }[] {
+    return (this.db.prepare("SELECT id,kind,payload FROM operations WHERE state='pending' ORDER BY created_at").all() as Row[])
+      .map((r) => ({ id: String(r.id), kind: String(r.kind), payload: JSON.parse(String(r.payload)) as Record<string, unknown> }));
+  }
+  completeOperation(id: string) { this.transaction(() => { this.db.prepare('DELETE FROM operations WHERE id=?').run(id); }); }
 
   // ── runs ──────────────────────────────────────────────────────────
   createRun(id: string, leadAgentId: string, projectPath: string) {

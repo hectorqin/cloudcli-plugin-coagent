@@ -38,6 +38,20 @@ export class TurnService {
     const { store } = this.context.deps;
     const interrupted: { a: AgentDTO; known: boolean; }[] = [];
     const detached: AgentDTO[] = [];
+    // A writable spawn records its deterministic worktree before invoking git. If no agent row committed, the
+    // worktree/branch can contain no accepted task and is safe to compensate; otherwise only clear the intent.
+    for (const operation of store.pendingOperations()) {
+      if (operation.kind !== 'spawn_worktree') continue;
+      const agentId = String(operation.payload.agentId ?? '');
+      const repo = String(operation.payload.repo ?? '');
+      const worktreePath = String(operation.payload.worktreePath ?? '');
+      const branch = String(operation.payload.branch ?? '');
+      if (!store.agent(agentId) && repo && worktreePath && branch) {
+        await this.context.deps.git.discardWorktree(repo, worktreePath, branch);
+        this.context.log('compensated interrupted spawn', { agentId, worktreePath, branch });
+      }
+      store.completeOperation(operation.id);
+    }
     // No turn row survives a restart: whatever happens in CloudCLI now, this process never sees its end or usage.
     store.interruptOpenTurns(this.context.runtime.openTurns);
     // An endRun that the previous process did not finish: complete the stop (cleanup stays retryable from the tab).
@@ -153,6 +167,7 @@ export class TurnService {
  */
   async runTurn(agent: AgentDTO, message: string, msgIds: number[]): Promise<boolean> {
     const { store, cloudcli } = this.context.deps;
+    store.assertOwner();
     if (store.busy.has(agent.id)) { store.requeue(msgIds); return false; }
     store.busy.add(agent.id);
     store.busySince.set(agent.id, this.context.now());
@@ -176,6 +191,10 @@ export class TurnService {
         (appId) => {
           // CloudCLI only announces the session once it accepted the run, so a 409 never opens a turn.
           started = true;
+          // Acceptance is the durable acknowledgement boundary. The agent can act as soon as CloudCLI emits this;
+          // persisting it synchronously here prevents a broker killed before the response stream closes from
+          // replaying messages the agent already saw.
+          store.completeDispatch(msgIds);
           openTurn();
           store.addEvent(agent.runId, agent.id, 'turn_start', { turn: turnId });
           if (!agent.appSessionId) store.updateAgent(agent.id, { appSessionId: appId });
@@ -203,8 +222,9 @@ export class TurnService {
     // them automatically. Only a 409 or an error before acceptance puts them back in the queue.
     // An aborted run was accepted (CloudCLI only aborts a registered run), so it is closed like any accepted turn.
     const accepted = started || res.status === 'ok' || res.status === 'aborted';
-    if (accepted) store.completeDispatch(msgIds);
-    else {
+    if (accepted) {
+      if (!started) store.completeDispatch(msgIds);
+    } else {
       store.requeue(msgIds);
       if (store.run(agent.runId)?.status !== 'active') store.cancelQueued(agent.id); // the run ended meanwhile
     }

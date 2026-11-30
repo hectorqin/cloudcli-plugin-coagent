@@ -117,6 +117,17 @@ export const Git = {
     return fs.promises.realpath(common);
   },
 
+  /** Deterministic paths persisted before a writable spawn, so restart can compensate a half-created worktree. */
+  async worktreePlan(leadCwd: string, runId: string, agentId: string): Promise<{ repo: string; worktreePath: string; branch: string }> {
+    const repo = await Git.repoRoot(leadCwd);
+    if (!repo) throw new Error(`${leadCwd} is not inside a git repository; writing agents need one for worktrees`);
+    return {
+      repo,
+      worktreePath: path.join(path.dirname(repo), `${path.basename(repo)}-worktrees`, `coagent-${runId}-${agentId}`),
+      branch: `coagent/${runId}/${agentId}`,
+    };
+  },
+
   async mergeSnapshot(leadCwd: string, workerCwd: string, workerRef = 'HEAD'): Promise<MergeSnapshotData> {
     const workerHead = await Git.resolve(workerCwd, workerRef);
     const leadHead = await Git.head(leadCwd);
@@ -140,12 +151,9 @@ export const Git = {
    * behind.
    */
   async createWorktree(leadCwd: string, runId: string, agentId: string, startPoint = 'HEAD'): Promise<{ worktreePath: string; branch: string }> {
-    const root = await Git.repoRoot(leadCwd);
-    if (!root) throw new Error(`${leadCwd} is not inside a git repository; writing agents need one for worktrees`);
+    const { repo: root, worktreePath, branch } = await Git.worktreePlan(leadCwd, runId, agentId);
     const container = path.join(path.dirname(root), `${path.basename(root)}-worktrees`);
     fs.mkdirSync(container, { recursive: true });
-    const worktreePath = path.join(container, `coagent-${runId}-${agentId}`);
-    const branch = `coagent/${runId}/${agentId}`;
     if (fs.existsSync(worktreePath)) throw new Error(`${worktreePath} already exists`);
     if (await git(root, 'branch', '--list', branch)) throw new Error(`branch ${branch} already exists`);
     try {
