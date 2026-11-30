@@ -1,5 +1,5 @@
 /** Tool-name routing, caller identity, argument validation, and protocol response normalization. */
-import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategyName, Provider, PullRequestDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError } from './helpers.js';
 import { formatUtc } from './quota.js';
@@ -26,6 +26,7 @@ export interface ToolRouterContext extends BaseFeatureContext {
   waitForAgents(runId: string, leadId: string, args: Record<string, unknown>): string | Omit<ToolResponse, 'ok'>;
   withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T>;
   workerInFlight(agentId: string): boolean;
+  prStatus(workerId: string): Promise<PullRequestDTO>;
 }
 
 export class ToolRouter {
@@ -69,6 +70,11 @@ export class ToolRouter {
       case 'submit_plan': {
         requireLead();
         const plan = str(a.plan, 'plan');
+        if (a.merge_strategy !== undefined) {
+          const strategy = a.merge_strategy as MergeStrategyName;
+          if (strategy !== 'local' && strategy !== 'pull_request') fail('merge_strategy must be local or pull_request.');
+          store.setMergeStrategy(run.id, strategy);
+        }
         if (a.auto_review === true) store.setJson(`autoReview:${run.id}`, {
           enabled: true, maxRounds: positiveInt(a.max_rounds, 3, 'max_rounds'),
         });
@@ -271,6 +277,8 @@ export class ToolRouter {
         if (this.context.workerInFlight(wid)) fail(`${wid} is still running; wait for it to finish before requesting a merge.`);
         const skip = a.skip_review === true;
         const skipReason = skip ? str(a.reason, 'reason') : null;
+        const strategy = (a.merge_strategy ?? run.mergeStrategy ?? 'local') as MergeStrategyName;
+        if (strategy !== 'local' && strategy !== 'pull_request') fail('merge_strategy must be local or pull_request.');
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : (w!.result ?? '(no summary)');
         const worktreePath = w!.worktreePath!;
         // Serialized with merges and endRun on this repository: the worktree cannot be removed under us.
@@ -298,7 +306,7 @@ export class ToolRouter {
           }
           return store.transaction(() => {
             let rounds = store.reviews(run.id, wid);
-            const gateId = store.addGate(run.id, 'merge', agent.id, wid, note, snapshot, rounds, skipReason);
+            const gateId = store.addGate(run.id, 'merge', agent.id, wid, note, snapshot, rounds, skipReason, strategy);
             if (skip && (!latest || latest.status !== 'skipped' || latest.workerHead !== snapshot.workerHead)) {
               store.skipReview(run.id, wid, (latest?.round ?? 0) + 1, w!.provider, snapshot.workerHead);
               rounds = store.reviews(run.id, wid);
@@ -311,13 +319,23 @@ export class ToolRouter {
         if (typeof opened === 'number') return `Merge request for ${wid} is already pending as gate #${opened}. END YOUR TURN.`;
         const { gateId: id, snapshot, rounds } = opened;
         return {
-          text: `Merge request for ${wid} (${w!.branch} → your checked-out branch) submitted as gate #${id}. `
+          text: `${strategy === 'pull_request' ? 'Pull request publication' : 'Merge request'} for ${wid} (${w!.branch} → ${strategy === 'pull_request' ? 'remote PR' : 'your checked-out branch'}) submitted as gate #${id}. `
             + 'END YOUR TURN; the outcome arrives as a new message.',
           gate: {
-            id, kind: 'merge', title: `Merge ${wid} (${w!.branch}) into ${lead.id}'s branch?`, body: skipReason ? `${note}\n\nReview skipped: ${skipReason}` : note,
+            id, kind: 'merge', title: strategy === 'pull_request' ? `Publish PR for ${wid} (${w!.branch})?` : `Merge ${wid} (${w!.branch}) into ${lead.id}'s branch?`, body: skipReason ? `${note}\n\nReview skipped: ${skipReason}` : note,
             snapshot: { ...snapshotSummary(snapshot), reviews: rounds, skipReviewReason: skipReason }
           },
         };
+      }
+
+      case 'pr_status': {
+        requireLead();
+        const wid = str(a.worker, 'worker');
+        const w = store.agent(wid);
+        if (!w || w.runId !== run.id) fail(`No worker "${wid}" in this run.`);
+        const pr = await this.context.prStatus(wid);
+        return `PR #${pr.number}: ${pr.state ?? 'unknown'}; mergeable ${pr.mergeable ?? 'unknown'}; merge state ${pr.mergeStateStatus ?? 'unknown'}; `
+          + `CI checks ${JSON.stringify(pr.checks)}; head ${pr.headSha}; base ${pr.base}; ${pr.url}`;
       }
 
       case 'wait_for_agents':

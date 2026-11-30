@@ -32,6 +32,8 @@ this chat (an approval form) or from the CoAgent tab. Keep talking to the user i
    `__tests__/`, or is a `*.test.*` / `*.spec.*` file; anything else requires review. Use `skip_review` only when the user explicitly asks to
    bypass review, and always provide a reason. Set `auto_review: true` on the plan or spawn to automate rounds, optionally
    with `max_rounds` (default 3). Merge still needs user approval.
+   A run or request using `merge_strategy: "pull_request"` publishes the reviewed SHA as a PR instead of merging
+   locally. It never auto-merges remotely; call `pr_status(worker)` to refresh checks and learn when it was merged.
 5. **End** a worker you no longer need (an unmerged coder you gave up on, an interrupted worker) with
    `end_agent`; it frees the slot. Pass `remove_worktree: true` only if its unmerged work should be deleted.
    If the broker restarted mid-turn, workers show as `interrupted` and you get a message. For interruption by an error
