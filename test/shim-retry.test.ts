@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { call, retryableConnectError } from '../src/shim/mcp-shim.js';
+import { call, pollUntilDone, retryableConnectError } from '../src/shim/mcp-shim.js';
 import type { Caller } from '../src/shared/protocol.js';
 
 const caller: Caller = { provider: 'claude', providerSessionId: 'session', cwd: '/repo' };
@@ -97,7 +97,34 @@ describe('shim broker restart retries', () => {
       runtimeFile: file, retryLimitMs: 2, retryInitialMs: 1, retryMaxMs: 1,
     });
     expect(failed.text).toMatch(/after waiting .* s/i);
+    expect(failed.text).toMatch(/enable the CoAgent plugin in CloudCLI/i);
     expect(failed.text).toMatch(/open the CoAgent tab to respawn the broker/i);
+  });
+
+  it('uses one monotonic progress sequence for retries and normal wait polling', async () => {
+    const file = runtime({ port: 1234, token: 't', protocol: 1 });
+    let attempt = 0;
+    const fetchFn = vi.fn<typeof fetch>(async () => {
+      attempt++;
+      if (attempt === 1) throw connectError();
+      if (attempt === 2) return new Response(JSON.stringify({
+        ok: true, text: 'waiting', pending: true, progress: 'worker: running',
+      }));
+      return new Response(JSON.stringify({ ok: true, text: 'finished' }));
+    });
+    const notifications: { method: 'notifications/progress'; params: Record<string, unknown> }[] = [];
+    const controller = new AbortController();
+    const result = await pollUntilDone('wait_for_agents', {}, caller, {
+      _meta: { progressToken: 'same-token' }, signal: controller.signal,
+      sendNotification: async (notification) => { notifications.push(notification); },
+    }, 100, controller.signal, undefined, {
+      pollMs: 1,
+      callOptions: { runtimeFile: file, retryLimitMs: 100, retryInitialMs: 1, retryMaxMs: 1, fetchFn },
+    });
+
+    expect(result).toMatchObject({ ok: true, text: 'finished' });
+    expect(notifications.map((notification) => notification.params.progressToken)).toEqual(['same-token', 'same-token']);
+    expect(notifications.map((notification) => notification.params.progress)).toEqual([1, 2]);
   });
 
   it('classifies only errors that prove connection was never established', () => {
