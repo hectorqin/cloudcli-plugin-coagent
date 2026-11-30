@@ -5,6 +5,43 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-11-30
+
+### Added
+
+- PR-first merging: a `local | pull_request` merge strategy. Set it per run with `submit_plan(merge_strategy)` or per
+  request with `request_merge(merge_strategy)`; `local` stays the default. When approved, `pull_request` pushes the
+  exact reviewed SHA and opens a PR with `gh`, or reuses an open PR for the same base. The remote base must already
+  contain the reviewed merge base. CoAgent records the remote, PR URL and number, head SHA and base, and never merges
+  remotely by itself. The lead tool `pr_status` and the tab show CI checks and merge state. A PR merged remotely marks
+  the worker merged and cleans up its worktree, under the repository lock and only for an idle worker whose head is
+  unchanged. A worker with an open PR cannot be merged locally or published a second time.
+- End run confirmation lists the workers it will stop (active, and paused on a usage limit with their resume time),
+  and warns that paused workers will not auto-resume.
+
+### Changed
+
+- Only one broker can use a database at a time. Each start goes through a pre-migration election backed by a lock
+  file and a `broker_lease` row with a heartbeat. A second broker (for example a duplicate respawn) refuses to start
+  while a live owner holds the lease. A stale lease (owner killed with `kill -9`, or PID reuse) is taken over safely,
+  and a broker whose CloudCLI host has gone away releases its lease and exits. SQLite triggers fence every business
+  table, and git and remote side effects recheck ownership.
+- Persisted operations: messages move through queued, dispatching and acked, and are acked once CloudCLI accepts the
+  turn. A broker restart no longer redelivers results the lead has already handled. Spawn and handoff record their
+  worktree operations, so recovery cleans up only what they created. Ambiguous cases are kept for inspection rather
+  than deleted.
+- Schema v11: v10 adds the merge strategy and pull requests, and v11 adds the lease and operations. The database is
+  backed up before migrating, except on a fresh install.
+- The MCP shim survives a broker restart. It re-reads the runtime file and retries for up to 60 s
+  (`COAGENT_BROKER_RETRY_MS`), only when the request certainly did not reach the broker. Its progress notifications
+  increase monotonically per request.
+
+### Fixed
+
+- The "workers finished" notification fired for waits that were already satisfied on their first poll.
+- After switching runs, or reopening a run that had grown since it was last viewed, the timeline loaded stale or
+  partial pages, and **Load older** could skip rows.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

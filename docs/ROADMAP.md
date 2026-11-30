@@ -298,3 +298,21 @@
 ### 进展
 - **v0.4 第一波（2026-11-28，run `r-8038eb`）已合并到 main**：B7 版本化迁移 + 热点索引（`user_version` 账本，现为 v9；拒绝打开更新版本的 DB）、A4 待处理计数与浏览器通知、A1 已结束 agent 卫生与 `/state` 分页、A2 结果摘要 + `get_result`（典型等待结果 14.5 KB → 0.3 KB）、A3 审查协议（`request_review` / `report_review`，合并须最新审查通过且对应当前 HEAD）。均由 Codex 实现、Claude 跨 provider 审查（每项 2–3 轮）；Codex 额度耗尽时 B7 修复与 A3 rebase 经 `handoff_agent` 交给 Claude 完成。
 - **v0.4.0 发布（2026-11-29，run `r-376be4`）**：第二波合并——A5 时间线折叠/分组/过滤 + `/state/version` 增量轮询（60 agent / 2k 事件渲染 60 ms）、B6 broker 在 facade 下拆为类型化模块（broker.ts 2065 → 约 200 行，行为不变）、B8 封闭式 CI 端到端（真实 shim/broker/SQLite + fake CloudCLI，5 个场景约 16 s）。全部经 `request_review` 协议由 Claude 跨 provider 审查（自用新审查流程）。已知限制：双 broker 进程未互斥（B9，v0.5）。C11 文档 PR 已提交（siteboon/claudecodeui#1885，附截图，GIF 后补）。
+- **v0.5.0 发布（2026-11-30，run `r-6e4d60`）**：
+  - 第一波修了 4 个 v0.4 遗留问题：
+    - broker 重启后，shim 重新读 runtime 文件并重试。
+    - End run 确认面板列出将被停止的暂停中和活跃 worker。
+    - 切换 run 后时间线从最新页加载，不再缺页。
+    - 「workers finished」通知只在等待期间确有完成时才弹。
+  - 第二波并行完成两项：
+    - **C10**：`local|pull_request` 合并策略。推送审查过的 SHA、开 PR 或复用已开的 PR，提供 `pr_status`，不自动远程合并。
+    - **B9**：DB 单一所有者租约。迁移前用锁文件选出所有者，`broker_lease` 有心跳，失效租约可接管，宿主消失时 broker 退出，SQLite 触发器隔离所有业务表。操作也做了持久化：消息在 CloudCLI 受理时确认，重启不再重复投递；spawn 和 handoff 有补偿记录。
+  - schema 现为 v11。
+  - 全部由 Codex 实现、Claude 跨 provider 审查：B9 审了 5 轮，C10 审了 2 轮，小修审了 2–3 轮。
+  - 真实环境冒烟：部署后由新 broker 接管租约，手动启动的第二个 broker 被拒绝。
+  - 遗留低优先级项：
+    - PR 返工后更新到新的审查 head。
+    - 在快照中记录 base 分支。
+    - spawn 失败时租约错误的上报方式。
+    - 临时触发器 owner 写死。
+  - B9 和 C10 已完成；C12 移到 v0.6。
