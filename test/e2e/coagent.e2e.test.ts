@@ -379,7 +379,7 @@ describe('hermetic CloudCLI chain', () => {
     const run = await createRun(fixture);
     await stopBroker(fixture.broker, 'SIGTERM');
     fs.writeFileSync(path.join(fixture.dataDir, 'runtime.json'), JSON.stringify({
-      pid: process.ppid, instance: 'stale-reused-pid', port: 1, token: 'stale', protocol: 1,
+      pid: process.ppid, instance: 'stale-reused-pid', port: 1, token: 'stale', protocol: 2,
     }));
     fixture.broker = await startBroker(fixture);
     expect((await state(fixture, run)).current.run.id).toBe(run);

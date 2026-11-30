@@ -3,6 +3,7 @@ import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategy
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError } from './helpers.js';
 import { formatUtc } from './quota.js';
+import { loadTemplates } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
 export interface ToolRouterContext extends BaseFeatureContext {
@@ -67,16 +68,34 @@ export class ToolRouter {
     }
 
     switch (req.tool) {
+      case 'list_templates': {
+        requireLead();
+        const templates = loadTemplates(lead.cwd);
+        return templates.length ? templates.map((template) => `- ${template.name} [${template.source}]: ${template.description}\n`
+          + `  steps: ${template.steps.map((step) => `${step.role}${step.provider ? ` (${step.provider})` : ''}${step.note ? ` — ${step.note}` : ''}`).join(' → ')}`).join('\n')
+          : 'No plan templates are available.';
+      }
+
       case 'submit_plan': {
         requireLead();
-        const plan = str(a.plan, 'plan');
-        if (a.merge_strategy !== undefined) {
-          const strategy = a.merge_strategy as MergeStrategyName;
+        const templateName = a.template === undefined ? null : str(a.template, 'template');
+        const template = templateName === null ? null : loadTemplates(lead.cwd).find((item) => item.name === templateName)
+          ?? fail(`Unknown plan template "${templateName}". Call list_templates to see the available templates.`);
+        const leadPlan = a.plan === undefined ? null : str(a.plan, 'plan');
+        if (!template && !leadPlan) fail('submit_plan requires plan, template, or both.');
+        const plan = [template?.body, leadPlan].filter((value): value is string => !!value).join('\n\n');
+        const strategyArg = a.merge_strategy ?? template?.mergeStrategy;
+        if (strategyArg !== undefined) {
+          const strategy = strategyArg as MergeStrategyName;
           if (strategy !== 'local' && strategy !== 'pull_request') fail('merge_strategy must be local or pull_request.');
           store.setMergeStrategy(run.id, strategy);
         }
-        if (a.auto_review === true) store.setJson(`autoReview:${run.id}`, {
-          enabled: true, maxRounds: positiveInt(a.max_rounds, 3, 'max_rounds'),
+        store.setTemplate(run.id, template?.name ?? null);
+        const ignoredTemplateFields = template ? store.setOptionalTemplateFields(run.id, template) : [];
+        const autoReview = a.auto_review === undefined ? template?.autoReview : a.auto_review;
+        const maxRoundsDefault = template?.maxRounds ?? 3;
+        if (autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
+          enabled: autoReview === true, maxRounds: positiveInt(a.max_rounds, maxRoundsDefault, 'max_rounds'),
         });
         const prev = store.pendingGate(run.id, 'plan', null);
         if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
@@ -86,7 +105,8 @@ export class ToolRouter {
         store.setPlanStatus(run.id, 'pending');
         store.addEvent(run.id, agent.id, 'gate_opened', { gate: id, kind: 'plan' });
         return {
-          text: `${preface}Plan submitted as gate #${id}. The user reviews it in the CoAgent tab. `
+          text: `${preface}Plan submitted as gate #${id}${template ? ` using template ${template.name}` : ''}.`
+            + `${ignoredTemplateFields.length ? ` Template field(s) ${ignoredTemplateFields.join(', ')} were validated but are not supported by this broker and were ignored.` : ''} The user reviews it in the CoAgent tab. `
             + 'END YOUR TURN NOW; the decision will arrive as a new message.',
           gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: plan },
         };

@@ -23,13 +23,18 @@ them, and merges their branches. The user approves the plan and every merge in t
 - **Tab** (`dist/index.js`) shows the run the current session belongs to (or all runs): agents, messages, and
   pending plan/merge approvals.
 
-Tools: `submit_plan`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
+Tools: `list_templates`, `submit_plan`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
 `report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
 summary in ordinary delivery; `get_result` fetches full details on demand. With a Claude lead, plan and merge approvals
 appear as a form in the lead's chat (MCP elicitation), and
 `wait_for_agents` keeps the call open until the workers are done, so delegation reads like native subagents. With the
 CloudCLI fork's `toolRenderers` extension point, these calls render as live worker cards.
 Protocol prompts live in `prompts/` and are read fresh on every use.
+
+Plan templates are Markdown files with strict YAML frontmatter and a plan skeleton body. Built-ins live in `templates/`;
+users can add `<data-dir>/templates/*.md`, and a lead repository can add `.coagent/templates/*.md`. Repository templates
+override user templates, which override same-named built-ins. Use `list_templates`, then pass `template` to
+`submit_plan`; explicit review/round/merge arguments override its defaults and optional plan text is appended to its body.
 
 Merge strategy defaults to `local`: approval merges the exact reviewed snapshot into the lead's checked-out branch.
 Pass `merge_strategy: "pull_request"` to `submit_plan` to make it the run default, or to `request_merge` for one request.

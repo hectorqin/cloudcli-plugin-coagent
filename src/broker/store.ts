@@ -240,6 +240,7 @@ const PULL_REQUEST_FRAGMENT: SchemaFragment = {
   )`,
 };
 const GATE_STRATEGY_FRAGMENT: SchemaFragment = { table: 'gates', columns: { merge_strategy: 'TEXT' } };
+const RUN_TEMPLATE_FRAGMENT: SchemaFragment = { table: 'runs', columns: { template: 'TEXT' } };
 
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
@@ -345,7 +346,8 @@ function installLeaseGuards(db: DatabaseSync, owner: string) {
  * - Also update Store.diagnostics() (its `expected` column map) for new tables/columns; pendingMigrations() and the
  *   repair list follow from `repair` automatically.
  * - Add the shape to test/migrations.test.ts (upgrade from N-1, idempotent, backup only on the version change).
- * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10), v11 = lease/operations (B9).
+ * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10), v11 = lease/operations (B9),
+ *   v12 = selected plan template (C12).
  *   Parallel branches must renumber
  *   their appended step when rebasing if another migration lands first.
  */
@@ -365,6 +367,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
     repair: [OWNER_LEASE_FRAGMENT, OPERATIONS_FRAGMENT], up: (db) => {
       applyFragment(db, OWNER_LEASE_FRAGMENT); applyFragment(db, OPERATIONS_FRAGMENT);
     } },
+  fragmentStep(12, 'plan template selected for a run', [RUN_TEMPLATE_FRAGMENT], 'runs'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -569,7 +572,7 @@ export class Store {
 
   diagnostics(now = Date.now()) {
     const expected: Record<string, string[]> = {
-      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy'],
+      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy', 'template'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
         'result_details', 'result_files', 'result_verification', 'result_open_issues'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
@@ -715,6 +718,24 @@ export class Store {
   }
   setMergeStrategy(runId: string, strategy: MergeStrategyName) {
     this.db.prepare('UPDATE runs SET merge_strategy = ? WHERE id = ?').run(strategy, runId);
+  }
+  setTemplate(runId: string, template: string | null) {
+    this.db.prepare('UPDATE runs SET template = ? WHERE id = ?').run(template, runId);
+  }
+  /** Forward-compatible with optional C12 fields that may be supplied by a parallel run-schema migration. */
+  setOptionalTemplateFields(runId: string, fields: { budget?: number; autoHandoffAfterMinutes?: number }): string[] {
+    const columns = new Set((this.db.prepare('PRAGMA table_info(runs)').all() as Row[]).map((row) => String(row.name)));
+    const ignored: string[] = [];
+    if (fields.budget !== undefined) {
+      if (columns.has('budget')) this.db.prepare('UPDATE runs SET budget = ? WHERE id = ?').run(fields.budget, runId);
+      else ignored.push('budget');
+    }
+    if (fields.autoHandoffAfterMinutes !== undefined) {
+      if (columns.has('auto_handoff_after_minutes')) this.db.prepare('UPDATE runs SET auto_handoff_after_minutes = ? WHERE id = ?')
+        .run(fields.autoHandoffAfterMinutes, runId);
+      else ignored.push('auto_handoff_after_minutes');
+    }
+    return ignored;
   }
   /** Persists the intent to end an active run (no-op otherwise). From now on nothing may start a turn in it. */
   markEnding(runId: string) {
@@ -1225,6 +1246,7 @@ export class Store {
       id: String(r.id), leadAgentId: String(r.lead_agent_id), projectPath: String(r.project_path),
       status: String(r.status) as RunDTO['status'], planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
       mergeStrategy: r.merge_strategy === 'pull_request' ? 'pull_request' : 'local',
+      template: s(r.template),
       ...(r.ending_at != null && String(r.status) === 'active' ? { ending: true } : {}),
       usage: usage ? usage.get(String(r.id)) ?? emptyRunUsage() : this.runUsage(String(r.id)),
     };

@@ -4,6 +4,7 @@ export type Provider = 'claude' | 'codex';
 export const SUPPORTED_PROVIDERS: readonly Provider[] = ['claude', 'codex'];
 
 export type ToolName =
+  | 'list_templates'
   | 'submit_plan'
   | 'spawn_agent'
   | 'send_message'
@@ -51,6 +52,13 @@ export interface ToolResponse {
 export type RunStatus = 'active' | 'ended';
 export type MergeStrategyName = 'local' | 'pull_request';
 export type PlanStatus = 'none' | 'pending' | 'approved' | 'rejected';
+export interface TemplateStepDTO { role: string; provider?: Provider; note?: string }
+export interface TemplateDTO {
+  name: string;
+  description: string;
+  source: 'repo' | 'user' | 'built-in';
+  steps: TemplateStepDTO[];
+}
 /**
  * `interrupted`: the broker restarted while this worker had a turn open (or the user cancelled its auto-resume); the
  * lead decides whether to continue or end it. `paused`: its turn hit a provider usage/rate limit; the broker resumes it
@@ -132,6 +140,7 @@ export interface RunDTO {
   ending?: boolean;
   planStatus: PlanStatus;
   mergeStrategy?: MergeStrategyName;
+  template?: string | null;
   createdAt: string;
   /** Totals over every turn the broker ran in this run (lead and workers). */
   usage: RunUsageDTO;
@@ -291,6 +300,8 @@ export interface StateDTO {
   me: string | null;
   current: RunDetailDTO | null;
   runs: (RunDTO & { agentCount: number; pendingGates: number })[];
+  /** Templates visible to the selected/current lead repository, in override order. */
+  templates?: TemplateDTO[];
   /** Total run count; `runs` contains only the newest 50. */
   runsCount?: number;
   /** Non-null ids mean older timeline rows can be requested with the corresponding `before_*` query. */

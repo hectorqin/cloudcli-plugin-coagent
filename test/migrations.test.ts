@@ -106,12 +106,14 @@ describe('versioned schema migrations', () => {
       VALUES('r-pr','merge','lead-pr','coder-pr','publish','pending','pull_request','t')`).run();
     old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
       VALUES('coder-pr','origin','https://example.test/pr/42',42,'reviewed-sha','main','OPEN','[]')`).run();
-    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations']);
+    expect(pendingMigrations(old)).toEqual([
+      'v11: broker ownership lease and persisted operations', 'v12: plan template selected for a run',
+    ]);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(11);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare("SELECT v FROM kv WHERE k='v10-data'").get()).toEqual({ v: 'preserved' });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pull_requests'").get())
       .toEqual({ name: 'pull_requests' });
@@ -138,6 +140,7 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v9: structured worker review rounds', 'v10: pull request merge strategy',
       'v11: broker ownership lease and persisted operations',
+      'v12: plan template selected for a run',
     ]);
     old.close();
 
@@ -166,6 +169,7 @@ describe('versioned schema migrations', () => {
     old.exec('PRAGMA user_version = 9');
     expect(pendingMigrations(old)).toEqual([
       'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
+      'v12: plan template selected for a run',
     ]);
     old.close();
     const store = new Store(file);

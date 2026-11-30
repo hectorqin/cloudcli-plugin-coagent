@@ -155,10 +155,10 @@ describe('state revision', () => {
 });
 
 describe('shim caller identity', () => {
-  it('treats a legacy runtime without a protocol as v1', () => {
-    expect(protocolMismatch(undefined)).toBeNull();
-    expect(protocolMismatch(1)).toBeNull();
-    expect(protocolMismatch(2)).toMatch(/restart this session/i);
+  it('rejects a legacy v1 runtime now that the tool protocol is v2', () => {
+    expect(protocolMismatch(undefined)).toMatch(/restart this session/i);
+    expect(protocolMismatch(1)).toMatch(/restart this session/i);
+    expect(protocolMismatch(2)).toBeNull();
   });
   it('uses the Codex turn metadata thread id', () => {
     const meta = { 'x-codex-turn-metadata': { thread_id: 't-1', session_id: 't-1' }, threadId: 't-1' };

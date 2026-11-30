@@ -34,7 +34,7 @@ describe('shim broker restart retries', () => {
       onRetry: () => {
         waits++;
         if (waits === 1) fs.writeFileSync(file, '{invalid');
-        if (waits === 2) fs.writeFileSync(file, JSON.stringify({ port: 4321, token: 'new-token', protocol: 1, instance: 'new' }));
+        if (waits === 2) fs.writeFileSync(file, JSON.stringify({ port: 4321, token: 'new-token', protocol: 2, instance: 'new' }));
       },
     });
     expect(result).toMatchObject({ ok: true, text: 'worked' });
@@ -44,14 +44,14 @@ describe('shim broker restart retries', () => {
   });
 
   it('retries connection establishment errors and stale credentials using fresh runtime data', async () => {
-    const file = runtime({ port: 1111, token: 'old', protocol: 1, instance: 'old' });
+    const file = runtime({ port: 1111, token: 'old', protocol: 2, instance: 'old' });
     const seen: string[] = [];
     const fetchFn = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
       const token = new Headers(init?.headers).get('x-coagent-token')!;
       seen.push(token);
       if (seen.length === 1) throw connectError();
       if (seen.length === 2) {
-        fs.writeFileSync(file, JSON.stringify({ port: 2222, token: 'new', protocol: 1, instance: 'new' }));
+        fs.writeFileSync(file, JSON.stringify({ port: 2222, token: 'new', protocol: 2, instance: 'new' }));
         return new Response('stale', { status: 403 });
       }
       return ok();
@@ -71,7 +71,7 @@ describe('shim broker restart retries', () => {
       .toMatch(/protocol mismatch/i);
     expect(fetchFn).not.toHaveBeenCalled();
 
-    const file = runtime({ port: 1234, token: 't', protocol: 1 });
+    const file = runtime({ port: 1234, token: 't', protocol: 2 });
     fetchFn.mockResolvedValueOnce(new Response(JSON.stringify({ error: 'ordinary failure' })));
     expect((await call('read_inbox', {}, caller, { runtimeFile: file, retryLimitMs: 10, fetchFn })).text)
       .toBe('broker error: ordinary failure');
@@ -102,7 +102,7 @@ describe('shim broker restart retries', () => {
   });
 
   it('uses one monotonic progress sequence for retries and normal wait polling', async () => {
-    const file = runtime({ port: 1234, token: 't', protocol: 1 });
+    const file = runtime({ port: 1234, token: 't', protocol: 2 });
     let attempt = 0;
     const fetchFn = vi.fn<typeof fetch>(async () => {
       attempt++;

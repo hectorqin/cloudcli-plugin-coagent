@@ -169,6 +169,28 @@ describe('identity and promotion', () => {
     expect(store.runs()[0].mergeStrategy).toBe('pull_request');
   });
 
+  it('lists templates and submits a template body with explicit defaults winning', async () => {
+    const listed = await call('list_templates', {});
+    expect(listed.ok).toBe(false); // listing is lead-only and does not silently create a run
+    const submitted = await call('submit_plan', {
+      template: 'bugfix', plan: 'Only touch parser.ts.', auto_review: false, max_rounds: 7, merge_strategy: 'pull_request',
+    });
+    expect(submitted.ok, submitted.text).toBe(true);
+    const run = store.runs()[0];
+    expect(run).toMatchObject({ template: 'bugfix', mergeStrategy: 'pull_request' });
+    const gate = store.gates(run.id)[0];
+    expect(gate.payload).toMatch(/first reproduce the bug[\s\S]*Only touch parser\.ts\./);
+    expect(store.getJson(`autoReview:${run.id}`, { enabled: true, maxRounds: 0 })).toEqual({ enabled: false, maxRounds: 7 });
+    const templates = await call('list_templates', {});
+    expect(templates.text).toMatch(/bugfix \[built-in\][\s\S]*coder/);
+  });
+
+  it('submits a template body without a separate plan', async () => {
+    const result = await call('submit_plan', { template: 'feature-pair' });
+    expect(result.ok, result.text).toBe(true);
+    expect(store.gates(store.runs()[0].id)[0].payload).toMatch(/Implement the feature with a coder/);
+  });
+
   it('refuses to promote a session CloudCLI does not know', async () => {
     const r = await call('submit_plan', { plan: 'p' }, { provider: 'claude', providerSessionId: 'stranger', cwd: '/x' });
     expect(r.ok).toBe(false);

@@ -3,6 +3,7 @@ import type { RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
 import { historyFacts } from './helpers.js';
 import type { Store } from './store.js';
+import { loadTemplates } from './templates.js';
 
 export interface StateDeps {
   store: Store;
@@ -18,11 +19,15 @@ export class StateService {
     const { store, cloudcli } = this.d;
     const me = appSessionId ? store.agentByAppSession(appSessionId) : null;
     const showRun = runId ?? me?.runId ?? null;
+    const templateRepo = showRun ? store.run(showRun)?.projectPath
+      : me ? store.run(me.runId)?.projectPath
+        : appSessionId ? cloudcli.sessionByAppId(appSessionId)?.projectPath : null;
     return {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
       current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
       runs: store.runSummaries(), runsCount: store.runCount(),
+      templates: loadTemplates(templateRepo ?? null).map(({ name, description, source, steps }) => ({ name, description, source, steps })),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
     };
