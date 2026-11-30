@@ -54,8 +54,9 @@ CloudCLI Claude/Codex 会话并停止。每个安装目录带 `.coagent-owned` �
 ### 4.2 `plugin/` 后端 = broker
 
 - 状态：插件自有 SQLite（`~/.cloudcli-coagent/coagent.db`）为唯一事实源。原定的 `.coagent/` markdown 导出**未实现**。
-- **DB 单所有者租约**：进程先以 `coagent.db.lock` 原子串行化启动（因此被排除者不会先迁移/备份 DB），再用
-  `BEGIN IMMEDIATE` 获取 `broker_lease` 单行（instance、pid、heartbeat、expiry）。pid 仍存活且心跳未过期时，新进程打印明确的 excluded 状态并退出（CloudCLI
+- **DB 单所有者租约**：`coagent.db.lock` 提供 host-parent/orphan 身份提示；真正的启动选举在任何备份/迁移
+  之前，以独立 SQLite 连接 `BEGIN IMMEDIATE` 创建/获取 `broker_lease` 单行（instance、pid、heartbeat、expiry），
+  因而即使多个 starter 同时处理 stale lock 也只有 DB 选举胜者能迁移。pid 仍存活且心跳未过期时，新进程打印明确的 excluded 状态并退出（CloudCLI
   的 tab RPC 会在真正需要时再次拉起，不需要常驻等待进程）。pid 已死或心跳过期可立即接管；3 秒心跳续租，
   所有持久化业务写入由 SQLite trigger 按 instance fencing，旧进程恢复执行也不能继续写。SIGTERM/SIGINT
   主动释放，因此开发安装重启可立即交接；kill -9 由 dead-pid/expiry 接管。broker 同时监视启动它的 CloudCLI
@@ -66,7 +67,9 @@ CloudCLI Claude/Codex 会话并停止。每个安装目录带 `.coagent-owned` �
 - **持久化操作**：可写 worker 创建 worktree 前先写 `operations` spawn intent（确定的 repo/path/branch），成功
   创建后标为 `created`，agent、spawned event 和首条 queued message 再在同一事务落库。启动恢复只对 `created`
   且没有 agent row 的 intent 删除孤儿 worktree/branch（仅 `pending` 的 path/branch 可能是 spawn 从未创建的既有
-  数据，绝不删除）；已有 agent row 则清除 intent并继续 queued 投递，避免永久 `starting`。消息在 CloudCLI 发出
+  数据，绝不删除）；已有 agent row 则清除 intent并继续 queued 投递，避免永久 `starting`。若进程恰好死在
+  `git worktree add` 成功与 `created` 落库之间，无法证明目录归属，恢复会保留 intent 和目录并在 diagnostics
+  暴露，交给人工清理而不冒险删数据。消息在 CloudCLI 发出
   session/turn acceptance 回调时同步 ack，而不是等 stream 结束，所以 acceptance 后、bookkeeping 前被 kill 也不会重投。
 - 启动恢复（`Broker.recover()`，server 启动时 await，请求和 tick 都等它完成）：对仍标 `starting/running` 的 worker 调 CloudCLI `GET /api/agent/sessions/:id`（fork 新增，`capabilities.sessionStatus`）：`processing=false` → `interrupted`；`true` → 保持 `running` 但不归本进程所有（detached），每 30s 复查，结束且未汇报则置 `idle` 并通知 lead，期间其 `report_result` 照常生效、不推新 turn；未知（宿主无该接口或出错）→ `interrupted`，且 `end_agent remove_worktree` 被拒（该操作只在会话确认空闲时允许）。lead 收到 system 消息（`send_message` 续跑或 `end_agent`），任务从不自动重发；记 `recovered` 事件。
 - **已知限制：acceptance 是不可逆的投递边界。** CloudCLI 发出 session-id / turn-start 后消息立即记为 delivered，

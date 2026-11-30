@@ -354,6 +354,33 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
 
+/**
+ * The authoritative startup election, deliberately run before Store can back up or migrate. Creating the v10 lease
+ * table early is idempotent; BEGIN IMMEDIATE makes stale takeover and owner exclusion atomic across all starters.
+ */
+export function acquireLeaseBeforeMigration(file: string, owner: string, pid: number, ttlMs: number,
+  pidAlive: (pid: number) => boolean, now = Date.now()): { acquired: boolean; owner: string; pid: number; expiresAt: number } {
+  const db = new DatabaseSync(file, { timeout: 5_000 });
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(OWNER_LEASE_FRAGMENT.create!);
+    const row = db.prepare('SELECT owner, pid, expires_at FROM broker_lease WHERE singleton=1').get() as Row | undefined;
+    if (row && String(row.owner) !== owner && Number(row.expires_at) > now && pidAlive(Number(row.pid))) {
+      db.exec('ROLLBACK');
+      return { acquired: false, owner: String(row.owner), pid: Number(row.pid), expiresAt: Number(row.expires_at) };
+    }
+    const expiresAt = now + ttlMs;
+    db.prepare(`INSERT INTO broker_lease(singleton,owner,pid,heartbeat_at,expires_at) VALUES(1,?,?,?,?)
+      ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,
+      heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at`).run(owner, pid, now, expiresAt);
+    db.exec('COMMIT');
+    return { acquired: true, owner, pid, expiresAt };
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* transaction never began */ }
+    throw error;
+  } finally { db.close(); }
+}
+
 const hasColumn = (db: DatabaseSync, table: string, column: string) =>
   (db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).some((r) => String(r.name) === column);
 const hasTable = (db: DatabaseSync, table: string) => !!db.prepare(
@@ -564,7 +591,7 @@ export class Store {
       stuckBusy: [...this.busySince.entries()].filter(([, since]) => now - since > 30 * 60_000)
         .map(([agentId, since]) => ({ agentId, since: new Date(since).toISOString() })),
       undelivered: { total: Number(undelivered.count), byAgent: undeliveredByAgent },
-      endingRuns: this.endingRuns(), lease: this.leaseStatus(),
+      endingRuns: this.endingRuns(), lease: this.leaseStatus(), operations: this.pendingOperations(),
     };
   }
   private ts() { return this.now().toISOString(); }

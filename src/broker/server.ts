@@ -19,7 +19,7 @@ import { brokerLog, writeLog } from './log.js';
 import { DATA_DIR, DB_FILE, RUNTIME_FILE } from './paths.js';
 import { filePrompts } from './prompts.js';
 import { ensureRegistered, unregister } from './registration.js';
-import { Store } from './store.js';
+import { acquireLeaseBeforeMigration, Store } from './store.js';
 import { DB_LEASE_MS } from './constants.js';
 
 const MAX_BODY = 1024 * 1024;
@@ -263,8 +263,26 @@ const processStartTicks = (pid: number): string | null => {
 
 interface ProcessLock { release(): void; }
 interface LockRecord { pid?: number; parentPid?: number; startTicks?: string | null; instance?: string; }
+function quarantineStaleLock(file: string, observed: string, instance: string): boolean {
+  const stale = `${file}.stale.${instance}.${crypto.randomBytes(6).toString('hex')}`;
+  try { fs.renameSync(file, stale); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    if (fs.readFileSync(stale, 'utf8') !== observed) {
+      try { fs.renameSync(stale, file); } catch { /* another starter created the authoritative lock */ }
+      return false;
+    }
+    fs.rmSync(stale);
+    return true;
+  } catch (error) {
+    try { fs.rmSync(stale, { force: true }); } catch { /* preserve original error */ }
+    throw error;
+  }
+}
 /** Serializes startup before Store can migrate/open WAL, and also identifies an owner orphaned by its host. */
-async function acquireProcessLock(file: string, instance: string): Promise<ProcessLock> {
+export async function acquireProcessLock(file: string, instance: string): Promise<ProcessLock> {
   const mine = JSON.stringify({ pid: process.pid, parentPid: process.ppid, startTicks: processStartTicks(process.pid), instance });
   const deadline = Date.now() + 4_000;
   while (true) {
@@ -280,14 +298,15 @@ async function acquireProcessLock(file: string, instance: string): Promise<Proce
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       let holder: LockRecord | null = null;
-      try { holder = JSON.parse(fs.readFileSync(file, 'utf8')) as LockRecord; } catch {
+      let observed = '';
+      try { observed = fs.readFileSync(file, 'utf8'); holder = JSON.parse(observed) as LockRecord; } catch {
         if (Date.now() >= deadline) throw new LeaseHeldError('database startup lock is busy');
         await sleep(50); continue;
       }
       const pid = Number(holder?.pid);
       const sameProcess = holder?.startTicks == null || holder.startTicks === processStartTicks(pid);
       if (!Number.isSafeInteger(pid) || !pidAlive(pid) || !sameProcess) {
-        try { fs.rmSync(file); } catch { /* another starter won */ }
+        quarantineStaleLock(file, observed, instance);
         continue;
       }
       const currentParent = parentPid(pid);
@@ -301,11 +320,27 @@ async function acquireProcessLock(file: string, instance: string): Promise<Proce
   }
 }
 
-async function excludeLiveLegacyRuntime() {
-  let runtime: { pid?: number; instance?: string } | null = null;
-  try { runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string }; } catch { return; }
+interface RuntimeInfo { pid?: number; parentPid?: number; instance?: string; startTicks?: string | null; lockVersion?: number; }
+function processRunsScript(pid: number, script: string) {
+  try {
+    const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+    return args.some((arg) => path.isAbsolute(arg) && path.resolve(arg) === path.resolve(script));
+  } catch { return false; }
+}
+function removeOwnedRuntime(instance: string) {
+  try {
+    const runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as RuntimeInfo;
+    if (runtime.pid === process.pid && runtime.instance === instance) fs.rmSync(RUNTIME_FILE);
+  } catch { /* missing, corrupt, or already replaced */ }
+}
+async function excludeLiveLegacyRuntime(script: string) {
+  let runtime: RuntimeInfo | null = null;
+  try { runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as RuntimeInfo; } catch { return; }
+  if (runtime.lockVersion === 1) return; // lock-era owners are serialized by coagent.db.lock
   const pid = Number(runtime?.pid);
   if (!Number.isSafeInteger(pid) || pid === process.pid || !pidAlive(pid)) return;
+  const currentStart = processStartTicks(pid);
+  if (runtime.startTicks != null ? runtime.startTicks !== currentStart : !processRunsScript(pid, script)) return;
   throw new LeaseHeldError(`runtime belongs to live legacy broker pid ${pid}; this respawn is excluded before migration`);
 }
 
@@ -317,7 +352,12 @@ export async function start() {
   const instance = crypto.randomUUID();
   const processLock = await acquireProcessLock(`${DB_FILE}.lock`, instance);
   process.once('exit', processLock.release);
-  await excludeLiveLegacyRuntime().catch((error) => { processLock.release(); throw error; });
+  await excludeLiveLegacyRuntime(fileURLToPath(import.meta.url)).catch((error) => { processLock.release(); throw error; });
+  const startupLease = acquireLeaseBeforeMigration(DB_FILE, instance, process.pid, DB_LEASE_MS, pidAlive);
+  if (!startupLease.acquired) {
+    processLock.release();
+    throw new LeaseHeldError(`database lease held by live broker pid ${startupLease.pid} (${startupLease.owner}); this respawn is excluded`);
+  }
   const store = new Store(DB_FILE);
   const lease = store.acquireLease(instance, process.pid, DB_LEASE_MS, pidAlive);
   if (!lease.acquired) {
@@ -330,6 +370,7 @@ export async function start() {
     try {
       if (store.renewLease(DB_LEASE_MS)) return;
       writeLog('error', 'database lease lost; broker is stopping', { instance });
+      removeOwnedRuntime(instance);
       process.exit(0);
     } catch (error) {
       // A brief SQLite writer overlap is not evidence that ownership changed; the next heartbeat retries.
@@ -342,6 +383,7 @@ export async function start() {
     if (process.ppid === originalParent) return;
     writeLog('warn', 'CloudCLI host parent disappeared; broker is stopping', { instance, originalParent, currentParent: process.ppid });
     try { store.releaseLease(); } catch { /* lease already lost */ }
+    removeOwnedRuntime(instance);
     processLock.release();
     process.exit(0);
   }, 500);
@@ -365,7 +407,8 @@ export async function start() {
     try {
       const addr = server.address();
       if (!addr || typeof addr === 'string') throw new Error('no port');
-      fs.writeFileSync(RUNTIME_FILE, JSON.stringify({ port: addr.port, token, pid: process.pid, instance, protocol: PROTOCOL_VERSION }), { mode: 0o600 });
+      fs.writeFileSync(RUNTIME_FILE, JSON.stringify({ port: addr.port, token, pid: process.pid, instance,
+        parentPid: originalParent, startTicks: processStartTicks(process.pid), lockVersion: 1, protocol: PROTOCOL_VERSION }), { mode: 0o600 });
       fs.chmodSync(RUNTIME_FILE, 0o600);
       console.log(JSON.stringify({ ready: true, port: addr.port }));
       writeLog('info', 'broker listening', { port: addr.port, instance });
@@ -384,10 +427,7 @@ export async function start() {
     clearInterval(parentWatch);
     try { store.releaseLease(); } catch { /* best-effort shutdown */ }
     processLock.release();
-    try {
-      const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string };
-      if (rt.pid === process.pid && rt.instance === instance) fs.rmSync(RUNTIME_FILE);
-    } catch { /* already gone */ }
+    removeOwnedRuntime(instance);
     process.exit(0);
   };
   process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);

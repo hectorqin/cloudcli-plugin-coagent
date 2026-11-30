@@ -374,6 +374,20 @@ describe('hermetic CloudCLI chain', () => {
     expect((await state(fixture, run)).current.run.id).toBe(run);
   });
 
+  test('a stale runtime naming an unrelated live pid does not block startup', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    const run = await createRun(fixture);
+    await stopBroker(fixture.broker, 'SIGTERM');
+    fs.writeFileSync(path.join(fixture.dataDir, 'runtime.json'), JSON.stringify({
+      pid: process.ppid, instance: 'stale-reused-pid', port: 1, token: 'stale', protocol: 1,
+    }));
+    fixture.broker = await startBroker(fixture);
+    expect((await state(fixture, run)).current.run.id).toBe(run);
+    const runtime = JSON.parse(fs.readFileSync(path.join(fixture.dataDir, 'runtime.json'), 'utf8')) as Record<string, unknown>;
+    expect(runtime).toMatchObject({ pid: fixture.broker.child.pid, lockVersion: 1 });
+    expect(runtime.startTicks).toEqual(expect.any(String));
+  });
+
   test('a broker orphaned by a kill -9 host exits and a fresh host spawn becomes ready', async () => {
     const fixture = await makeFixture(async () => undefined);
     const run = await createRun(fixture);

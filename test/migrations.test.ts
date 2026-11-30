@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MIGRATIONS, pendingMigrations, SCHEMA_VERSION, schemaVersion, Store, type VersionedMigration } from '../src/broker/store.js';
+import { acquireLeaseBeforeMigration, MIGRATIONS, pendingMigrations, SCHEMA_VERSION, schemaVersion, Store, type VersionedMigration } from '../src/broker/store.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -50,6 +50,15 @@ function historicalShape(file: string, version: number) {
 }
 
 describe('versioned schema migrations', () => {
+  it('elects exactly one database owner before migration and permits stale takeover', () => {
+    const { file } = tempFile();
+    const first = acquireLeaseBeforeMigration(file, 'first', 101, 15_000, () => true, 1_000);
+    expect(first.acquired).toBe(true);
+    expect(acquireLeaseBeforeMigration(file, 'second', 202, 15_000, () => true, 1_001))
+      .toMatchObject({ acquired: false, owner: 'first', pid: 101 });
+    expect(acquireLeaseBeforeMigration(file, 'second', 202, 15_000, () => false, 1_002).acquired).toBe(true);
+  });
+
   it('atomically excludes a live owner and fences a stale owner after takeover', () => {
     const { file } = tempFile();
     const first = new Store(file);

@@ -1111,6 +1111,22 @@ describe('crash recovery', () => {
     expect(store.pendingOperations()).toEqual([]);
   });
 
+  it('contains an acceptance callback ack failure and retries it after the CloudCLI stream', async () => {
+    await startApprovedRun();
+    const complete = store.completeDispatch.bind(store);
+    let injected = true;
+    store.completeDispatch = (ids: number[]) => {
+      if (injected) { injected = false; throw new Error('injected acceptance ack failure'); }
+      complete(ids);
+    };
+    const response = await call('spawn_agent', { role: 'planner', task: 'inspect' });
+    const id = response.text.match(/Spawned (\S+)/)![1];
+    const task = store.messages(store.agent(id)!.runId).find((message) => message.to === id)!;
+    expect(task.state).toBe('delivered');
+    expect(task.attempts).toBe(1);
+    expect(store.turns(id)).toHaveLength(1);
+  });
+
   it('retains a created spawn when its agent transaction committed, and never deletes a merely planned path', async () => {
     const run = await startApprovedRun();
     const retained = 'coder-retained';
@@ -1133,7 +1149,7 @@ describe('crash recovery', () => {
     expect(store.agent(retained)).not.toBeNull();
     expect(fs.existsSync(existingPlan.worktreePath)).toBe(true);
     expect(sh(repo, 'branch', '--list', existingPlan.branch)).toContain(existingPlan.branch);
-    expect(store.pendingOperations()).toEqual([]);
+    expect(store.pendingOperations()).toEqual([expect.objectContaining({ id: `spawn:${existing}`, state: 'pending' })]);
   });
 
   it('a message stuck in dispatching is re-queued after its lease and delivered exactly once', async () => {

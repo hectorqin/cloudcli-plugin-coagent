@@ -46,7 +46,14 @@ export class TurnService {
       const repo = String(operation.payload.repo ?? '');
       const worktreePath = String(operation.payload.worktreePath ?? '');
       const branch = String(operation.payload.branch ?? '');
-      if (operation.state === 'created' && !store.agent(agentId) && repo && worktreePath && branch) {
+      const existingAgent = store.agent(agentId);
+      if (operation.state === 'pending' && !existingAgent) {
+        // The process may have died in the few instructions between git success and marking this `created`.
+        // Ownership cannot be proven, so preserve both data and the operation for diagnostics/manual cleanup.
+        this.context.log('ambiguous interrupted spawn preserved', { operation: operation.id, agentId, worktreePath, branch });
+        continue;
+      }
+      if (operation.state === 'created' && !existingAgent && repo && worktreePath && branch) {
         await this.context.deps.git.discardWorktree(repo, worktreePath, branch);
         this.context.log('compensated interrupted spawn', { agentId, worktreePath, branch });
       }
@@ -176,6 +183,7 @@ export class TurnService {
     if (!isLead) store.updateAgent(agent.id, { status: 'running' });
     let res;
     let started = false;
+    let dispatchAcked = false;
     let turnId: number | null = null;
     let lastUsage: TurnUsage | null = null;
     const openTurn = () => {
@@ -194,7 +202,14 @@ export class TurnService {
           // Acceptance is the durable acknowledgement boundary. The agent can act as soon as CloudCLI emits this;
           // persisting it synchronously here prevents a broker killed before the response stream closes from
           // replaying messages the agent already saw.
-          store.completeDispatch(msgIds);
+          try {
+            store.completeDispatch(msgIds);
+            dispatchAcked = true;
+          } catch (error) {
+            // The stream callback must never throw: CloudCLI has accepted the turn. Retry the durable ack after send()
+            // settles; until then recovery treats this as possibly accepted rather than blindly replaying it.
+            this.context.log('acceptance acknowledgement delayed', { agentId: agent.id, messages: msgIds, error });
+          }
           openTurn();
           store.addEvent(agent.runId, agent.id, 'turn_start', { turn: turnId });
           if (!agent.appSessionId) store.updateAgent(agent.id, { appSessionId: appId });
@@ -223,7 +238,7 @@ export class TurnService {
     // An aborted run was accepted (CloudCLI only aborts a registered run), so it is closed like any accepted turn.
     const accepted = started || res.status === 'ok' || res.status === 'aborted';
     if (accepted) {
-      if (!started) store.completeDispatch(msgIds);
+      if (!dispatchAcked) store.completeDispatch(msgIds);
     } else {
       store.requeue(msgIds);
       if (store.run(agent.runId)?.status !== 'active') store.cancelQueued(agent.id); // the run ended meanwhile
