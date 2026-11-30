@@ -265,17 +265,30 @@ export class LifecycleService {
         let snap: WorkingTreeSnapshot | null = null;
         let worktreePath: string | null = null;
         let branch: string | null = null;
+        const operationId = `handoff:${id}`;
         if (!READONLY_ROLES.has(old.role)) {
           try { snap = await git.snapshotWorkingTree(old.worktreePath!); } catch (e) {
             fail(`Handoff refused: cannot capture the worktree of ${wid} (${old.worktreePath}): ${firstLine(e)}. Nothing was changed.`);
           }
+          let operationCreated = false;
           try {
+            store.assertOwner();
+            const planned = await git.worktreePlan(lead.cwd, runId, id);
+            store.addOperation(operationId, 'spawn_worktree', { agentId: id, repo: planned.repo,
+              worktreePath: planned.worktreePath, branch: planned.branch });
             ({ worktreePath, branch } = await git.createWorktree(lead.cwd, runId, id, snap!.head));
+            operationCreated = true;
           } catch (e) {
+            if (!operationCreated) store.completeOperation(operationId);
             fail(`Could not create a worktree for the new ${old.role}: ${firstLine(e)}. Nothing was changed.`);
+          }
+          try { store.setOperationState(operationId, 'created'); } catch (error) {
+            try { await git.discardWorktree(lead.cwd, worktreePath!, branch!); store.completeOperation(operationId); } catch { /* keep pending */ }
+            fail(`Handoff aborted: could not persist the new worktree (${firstLine(error)}). Nothing was changed.`);
           }
           try { await git.restoreWorkingTree(worktreePath!, snap!); } catch (e) {
             await git.discardWorktree(lead.cwd, worktreePath!, branch!);
+            store.completeOperation(operationId);
             fail(`Handoff aborted: carrying over the uncommitted changes of ${wid} failed (${firstLine(e)}). `
               + `Nothing was changed; ${wid} and its worktree ${old.worktreePath} are untouched.`);
           }
@@ -284,12 +297,12 @@ export class LifecycleService {
         // the snapshot. Bounded by the session-status timeout, so the repository lock is not held for long.
         const late = await idleOrWhy(old);
         if (late) {
-          if (worktreePath) await git.discardWorktree(lead.cwd, worktreePath, branch!);
+          if (worktreePath) { await git.discardWorktree(lead.cwd, worktreePath, branch!); store.completeOperation(operationId); }
           fail(`Handoff aborted, nothing was changed: ${late}`);
         }
         const cwd = worktreePath ?? lead.cwd;
         try {
-          return store.transaction(() => {
+          const result = store.transaction(() => {
             const cur = check(true);
             const undelivered = store.undelivered(cur.id);
             const pending = store.pendingGate(runId, 'merge', cur.id);
@@ -320,8 +333,13 @@ export class LifecycleService {
             store.addMessage(runId, lead.id, id, 'message', task);
             return { id, cwd, branch, snap, gate, carriedMessages: undelivered.length };
           });
+          if (worktreePath) store.completeOperation(operationId);
+          return result;
         } catch (e) {
-          if (worktreePath) await git.discardWorktree(lead.cwd, worktreePath, branch!);
+          if (worktreePath) {
+            await git.discardWorktree(lead.cwd, worktreePath, branch!);
+            store.completeOperation(operationId);
+          }
           throw e;
         }
       });
@@ -349,6 +367,7 @@ export class LifecycleService {
     if (this.workerInFlight(w.id)) return ` Its worktree ${w.worktreePath} was kept: ${w.id} is still running.`;
     try {
       if (!w.branch) throw new Error(`${w.worktreePath} has no recorded branch; it was left in place`);
+      this.context.deps.store.assertOwner();
       await this.context.deps.git.removeOwnedWorktree(lead.cwd, w.worktreePath!, w.branch);
       this.context.deps.store.updateAgent(w.id, { worktreePath: null });
       return ` Deleted its worktree; branch ${w.branch} is kept.`;
@@ -474,6 +493,7 @@ export class LifecycleService {
         if (this.workerInFlight(cur.id)) return 'still running';
         try {
           if (!cur.branch) throw new Error(`${cur.worktreePath} has no recorded branch; it was left in place`);
+          store.assertOwner();
           await git.removeOwnedWorktree(lead.cwd, cur.worktreePath, cur.branch);
           store.updateAgent(cur.id, { worktreePath: null });
           return null;

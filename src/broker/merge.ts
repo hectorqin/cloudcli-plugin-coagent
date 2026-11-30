@@ -53,7 +53,7 @@ export class MergeService {
         const body = `${summary}\n\n${verdict}\n\nReviewed commit: ${snapshot.workerHead}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`;
         try {
           const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead,
-            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id });
+            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id, assertOwner: () => store.assertOwner() });
           store.savePullRequest(pr);
           return { ok: true, kind: 'pull_request', pr };
         } catch (e) { return { ok: false, reason: (e as Error).message, conflicts: [] }; }
@@ -121,6 +121,7 @@ export class MergeService {
           const input = { gate, worker: w, lead: leadAgent, leadHead, comment };
           const invalid = await strategy.validate(input);
           if (invalid) { expire(invalid); return; }
+          store.assertOwner();
           const res = await strategy.execute(input);
           const status = res.ok ? 'approved' : 'failed';
           if (!store.decideGate(gate.id, status, comment)) this.context.log('merge gate decided while merging', { runId: run.id, gate: gate.id });

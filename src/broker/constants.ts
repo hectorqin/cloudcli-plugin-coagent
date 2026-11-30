@@ -11,6 +11,8 @@ export const LEASE_MS = 15_000;
  * expired lease means the process that dispatched it is gone.
  */
 export const DISPATCH_LEASE_MS = 120_000;
+/** Process ownership of the SQLite state. Heartbeat runs with the normal 3s broker tick. */
+export const DB_LEASE_MS = 15_000;
 /** How often a worker whose turn outlived a broker restart is re-checked with CloudCLI. */
 export const DETACHED_CHECK_MS = 30_000;
 /** A run marked ending for this long with no endRun in progress here gets its stop finished by tick(). */

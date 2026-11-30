@@ -19,7 +19,8 @@ import { brokerLog, writeLog } from './log.js';
 import { DATA_DIR, DB_FILE, RUNTIME_FILE } from './paths.js';
 import { filePrompts } from './prompts.js';
 import { ensureRegistered, unregister } from './registration.js';
-import { Store } from './store.js';
+import { acquireLeaseBeforeMigration, Store } from './store.js';
+import { DB_LEASE_MS } from './constants.js';
 
 const MAX_BODY = 1024 * 1024;
 const NONCE_TTL = 5 * 60_000;
@@ -239,7 +240,109 @@ function reportStartupFailure(error: unknown, server?: http.Server) {
   console.log(startupFailureJson(error));
   writeLog('error', 'CoAgent broker refused to start', { error });
   server?.close();
-  process.exitCode = 1;
+  process.exitCode = error instanceof LeaseHeldError ? 0 : 1;
+}
+
+class LeaseHeldError extends Error { }
+const pidAlive = (pid: number) => {
+  try { process.kill(pid, 0); return true; } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH'; }
+};
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const parentPid = (pid: number): number | null => {
+  try {
+    const match = /^PPid:\s+(\d+)$/m.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
+    return match ? Number(match[1]) : null;
+  } catch { return null; }
+};
+const processStartTicks = (pid: number): string | null => {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const fields = stat.slice(stat.lastIndexOf(')') + 2).trim().split(/\s+/); // starts at proc field 3
+    return fields[19] ?? null; // field 22: process start time since boot
+  } catch { return null; }
+};
+
+interface ProcessLock { release(): void; }
+interface LockRecord { pid?: number; parentPid?: number; startTicks?: string | null; instance?: string; }
+function quarantineStaleLock(file: string, observed: string, instance: string): boolean {
+  const stale = `${file}.stale.${instance}.${crypto.randomBytes(6).toString('hex')}`;
+  try { fs.renameSync(file, stale); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+  try {
+    if (fs.readFileSync(stale, 'utf8') !== observed) {
+      try { fs.renameSync(stale, file); } catch { /* another starter created the authoritative lock */ }
+      return false;
+    }
+    fs.rmSync(stale);
+    return true;
+  } catch (error) {
+    try { fs.rmSync(stale, { force: true }); } catch { /* preserve original error */ }
+    throw error;
+  }
+}
+/** Serializes startup before Store can migrate/open WAL, and also identifies an owner orphaned by its host. */
+export async function acquireProcessLock(file: string, instance: string): Promise<ProcessLock> {
+  const mine = JSON.stringify({ pid: process.pid, parentPid: process.ppid, startTicks: processStartTicks(process.pid), instance });
+  const deadline = Date.now() + 4_000;
+  while (true) {
+    try {
+      const fd = fs.openSync(file, 'wx', 0o600);
+      fs.writeFileSync(fd, mine); fs.closeSync(fd);
+      let held = true;
+      return { release: () => {
+        if (!held) return;
+        held = false;
+        try { if (fs.readFileSync(file, 'utf8') === mine) fs.rmSync(file); } catch { /* stale/already removed */ }
+      } };
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      let holder: LockRecord | null = null;
+      let observed = '';
+      try { observed = fs.readFileSync(file, 'utf8'); holder = JSON.parse(observed) as LockRecord; } catch {
+        if (Date.now() >= deadline) throw new LeaseHeldError('database startup lock is busy');
+        await sleep(50); continue;
+      }
+      const pid = Number(holder?.pid);
+      const sameProcess = holder?.startTicks == null || holder.startTicks === processStartTicks(pid);
+      if (!Number.isSafeInteger(pid) || !pidAlive(pid) || !sameProcess) {
+        quarantineStaleLock(file, observed, instance);
+        continue;
+      }
+      const currentParent = parentPid(pid);
+      if (currentParent !== null && currentParent !== Number(holder?.parentPid)) {
+        writeLog('warn', 'retiring broker orphaned by its CloudCLI host', { pid, previousParent: holder?.parentPid, currentParent });
+        try { process.kill(pid, 'SIGTERM'); } catch { /* exited meanwhile */ }
+        if (Date.now() < deadline) { await sleep(50); continue; }
+      }
+      throw new LeaseHeldError(`database lease held by live broker pid ${pid} (${holder?.instance ?? 'starting'}); this respawn is excluded`);
+    }
+  }
+}
+
+interface RuntimeInfo { pid?: number; parentPid?: number; instance?: string; startTicks?: string | null; lockVersion?: number; }
+function processRunsScript(pid: number, script: string) {
+  try {
+    const args = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').split('\0').filter(Boolean);
+    return args.some((arg) => path.isAbsolute(arg) && path.resolve(arg) === path.resolve(script));
+  } catch { return false; }
+}
+function removeOwnedRuntime(instance: string) {
+  try {
+    const runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as RuntimeInfo;
+    if (runtime.pid === process.pid && runtime.instance === instance) fs.rmSync(RUNTIME_FILE);
+  } catch { /* missing, corrupt, or already replaced */ }
+}
+async function excludeLiveLegacyRuntime(script: string) {
+  let runtime: RuntimeInfo | null = null;
+  try { runtime = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as RuntimeInfo; } catch { return; }
+  if (runtime.lockVersion === 1) return; // lock-era owners are serialized by coagent.db.lock
+  const pid = Number(runtime?.pid);
+  if (!Number.isSafeInteger(pid) || pid === process.pid || !pidAlive(pid)) return;
+  const currentStart = processStartTicks(pid);
+  if (runtime.startTicks != null ? runtime.startTicks !== currentStart : !processRunsScript(pid, script)) return;
+  throw new LeaseHeldError(`runtime belongs to live legacy broker pid ${pid}; this respawn is excluded before migration`);
 }
 
 export async function start() {
@@ -247,7 +350,45 @@ export async function start() {
   const here = path.dirname(fileURLToPath(import.meta.url));
   const pluginRoot = path.resolve(here, '..');
   const shimPath = path.join(pluginRoot, 'dist', 'mcp-shim.js');
+  const instance = crypto.randomUUID();
+  const processLock = await acquireProcessLock(`${DB_FILE}.lock`, instance);
+  process.once('exit', processLock.release);
+  await excludeLiveLegacyRuntime(fileURLToPath(import.meta.url)).catch((error) => { processLock.release(); throw error; });
+  const startupLease = acquireLeaseBeforeMigration(DB_FILE, instance, process.pid, DB_LEASE_MS, pidAlive);
+  if (!startupLease.acquired) {
+    processLock.release();
+    throw new LeaseHeldError(`database lease held by live broker pid ${startupLease.pid} (${startupLease.owner}); this respawn is excluded`);
+  }
   const store = new Store(DB_FILE);
+  const lease = store.acquireLease(instance, process.pid, DB_LEASE_MS, pidAlive);
+  if (!lease.acquired) {
+    store.close();
+    processLock.release();
+    throw new LeaseHeldError(`database lease held by live broker pid ${lease.pid} (${lease.owner}); this respawn is excluded`);
+  }
+  // Recovery can query several CloudCLI sessions and outlast one lease period, so heartbeat before serving too.
+  const leaseHeartbeat = setInterval(() => {
+    try {
+      if (store.renewLease(DB_LEASE_MS)) return;
+      writeLog('error', 'database lease lost; broker is stopping', { instance });
+      removeOwnedRuntime(instance);
+      process.exit(0);
+    } catch (error) {
+      // A brief SQLite writer overlap is not evidence that ownership changed; the next heartbeat retries.
+      writeLog('warn', 'database lease heartbeat delayed', { instance, error });
+    }
+  }, 3000);
+  leaseHeartbeat.unref();
+  const originalParent = process.ppid;
+  const parentWatch = setInterval(() => {
+    if (process.ppid === originalParent) return;
+    writeLog('warn', 'CloudCLI host parent disappeared; broker is stopping', { instance, originalParent, currentParent: process.ppid });
+    try { store.releaseLease(); } catch { /* lease already lost */ }
+    removeOwnedRuntime(instance);
+    processLock.release();
+    process.exit(0);
+  }, 500);
+  parentWatch.unref();
   const cloudcli = new HttpCloudCli();
   let registration: Record<string, string> = {};
   const broker = new Broker({ store, cloudcli, git: Git, prompts: filePrompts(path.join(pluginRoot, 'prompts')), log: brokerLog, setupInfo: () => registration });
@@ -258,7 +399,6 @@ export async function start() {
     }
   }, (e) => writeLog('error', 'startup recovery failed', { error: e }));
   const token = crypto.randomBytes(24).toString('hex');
-  const instance = crypto.randomUUID();
   const server = http.createServer(createHandler({
     broker, store, cloudcli, token, dbFile: DB_FILE, registration: () => registration,
     register: async (action) => (registration = action === 'unregister' ? await unregister() : await ensureRegistered(shimPath)),
@@ -268,7 +408,8 @@ export async function start() {
     try {
       const addr = server.address();
       if (!addr || typeof addr === 'string') throw new Error('no port');
-      fs.writeFileSync(RUNTIME_FILE, JSON.stringify({ port: addr.port, token, pid: process.pid, instance, protocol: PROTOCOL_VERSION }), { mode: 0o600 });
+      fs.writeFileSync(RUNTIME_FILE, JSON.stringify({ port: addr.port, token, pid: process.pid, instance,
+        parentPid: originalParent, startTicks: processStartTicks(process.pid), lockVersion: 1, protocol: PROTOCOL_VERSION }), { mode: 0o600 });
       fs.chmodSync(RUNTIME_FILE, 0o600);
       console.log(JSON.stringify({ ready: true, port: addr.port }));
       writeLog('info', 'broker listening', { port: addr.port, instance });
@@ -283,10 +424,11 @@ export async function start() {
     } catch (e) { reportStartupFailure(e, server); }
   });
   const shutdown = () => {
-    try {
-      const rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8')) as { pid?: number; instance?: string };
-      if (rt.pid === process.pid && rt.instance === instance) fs.rmSync(RUNTIME_FILE);
-    } catch { /* already gone */ }
+    clearInterval(leaseHeartbeat);
+    clearInterval(parentWatch);
+    try { store.releaseLease(); } catch { /* best-effort shutdown */ }
+    processLock.release();
+    removeOwnedRuntime(instance);
     process.exit(0);
   };
   process.on('SIGTERM', shutdown); process.on('SIGINT', shutdown);

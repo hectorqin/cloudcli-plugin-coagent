@@ -30,7 +30,8 @@ export class PullRequestService {
   private async git(cwd: string, ...args: string[]) { return (await this.runner.run('git', args, cwd)).stdout.trim(); }
   private async gh(cwd: string, ...args: string[]) { return (await this.runner.run('gh', args, cwd)).stdout.trim(); }
 
-  async publish(input: { cwd: string; branch: string; headSha: string; mergeBase: string; title: string; body: string; workerId: string }): Promise<PullRequestDTO> {
+  async publish(input: { cwd: string; branch: string; headSha: string; mergeBase: string; title: string; body: string;
+    workerId: string; assertOwner?: () => void }): Promise<PullRequestDTO> {
     const remotes = (await this.git(input.cwd, 'remote')).split('\n').map((x) => x.trim()).filter(Boolean);
     if (!remotes.length) throw new Error('cannot publish PR: the lead repository has no git remote');
     const remote = remotes.includes('origin') ? 'origin' : remotes[0];
@@ -47,6 +48,7 @@ export class PullRequestService {
     } catch {
       throw new Error(`cannot publish PR: the remote ${remote}/${base} does not contain the reviewed base ${input.mergeBase}; push the lead branch first`);
     }
+    input.assertOwner?.();
     try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
     catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
 
@@ -54,6 +56,7 @@ export class PullRequestService {
     if (!view) {
       let url: string;
       try {
+        input.assertOwner?.();
         url = await this.gh(input.cwd, 'pr', 'create', '--base', base, '--head', input.branch, '--title', input.title, '--body', input.body);
         view = { number: 0, url: url.trim() };
       } catch (e) {

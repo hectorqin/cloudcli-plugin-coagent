@@ -1138,13 +1138,80 @@ describe('crash recovery', () => {
     return broker;
   }
 
+  it('cleans up a newly created worktree when persisting its created operation state fails', async () => {
+    await startApprovedRun();
+    const before = sh(repo, 'worktree', 'list', '--porcelain');
+    store.setOperationState = () => { throw new Error('injected operation state failure'); };
+    const result = await call('spawn_agent', { role: 'coder', task: 'must not leak' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/Could not persist the new coder worktree/);
+    expect(sh(repo, 'worktree', 'list', '--porcelain')).toBe(before);
+    expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toEqual([]);
+    expect(store.pendingOperations()).toEqual([]);
+  });
+
+  it('compensates a persisted writable spawn that died after worktree creation but before its agent row', async () => {
+    const run = await startApprovedRun();
+    const id = 'coder-orphan';
+    const plan = await Git.worktreePlan(repo, run.id, id);
+    store.addOperation(`spawn:${id}`, 'spawn_worktree', { agentId: id, repo: plan.repo,
+      worktreePath: plan.worktreePath, branch: plan.branch });
+    await Git.createWorktree(repo, run.id, id);
+    store.setOperationState(`spawn:${id}`, 'created');
+    expect(fs.existsSync(plan.worktreePath)).toBe(true);
+    await restart().recover();
+    expect(fs.existsSync(plan.worktreePath)).toBe(false);
+    expect(sh(repo, 'branch', '--list', plan.branch)).toBe('');
+    expect(store.pendingOperations()).toEqual([]);
+  });
+
+  it('contains an acceptance callback ack failure and retries it after the CloudCLI stream', async () => {
+    await startApprovedRun();
+    const complete = store.completeDispatch.bind(store);
+    let injected = true;
+    store.completeDispatch = (ids: number[]) => {
+      if (injected) { injected = false; throw new Error('injected acceptance ack failure'); }
+      complete(ids);
+    };
+    const response = await call('spawn_agent', { role: 'planner', task: 'inspect' });
+    const id = response.text.match(/Spawned (\S+)/)![1];
+    const task = store.messages(store.agent(id)!.runId).find((message) => message.to === id)!;
+    expect(task.state).toBe('delivered');
+    expect(task.attempts).toBe(1);
+    expect(store.turns(id)).toHaveLength(1);
+  });
+
+  it('retains a created spawn when its agent transaction committed, and never deletes a merely planned path', async () => {
+    const run = await startApprovedRun();
+    const retained = 'coder-retained';
+    const retainedPlan = await Git.worktreePlan(repo, run.id, retained);
+    store.addOperation(`spawn:${retained}`, 'spawn_worktree', { agentId: retained, repo: retainedPlan.repo,
+      worktreePath: retainedPlan.worktreePath, branch: retainedPlan.branch });
+    await Git.createWorktree(repo, run.id, retained);
+    store.setOperationState(`spawn:${retained}`, 'created');
+    store.createAgent({ id: retained, runId: run.id, role: 'coder', provider: 'claude', cwd: retainedPlan.worktreePath,
+      branch: retainedPlan.branch, worktreePath: retainedPlan.worktreePath, status: 'starting', task: 'retained' });
+
+    const existing = 'coder-existing';
+    const existingPlan = await Git.worktreePlan(repo, run.id, existing);
+    await Git.createWorktree(repo, run.id, existing);
+    store.addOperation(`spawn:${existing}`, 'spawn_worktree', { agentId: existing, repo: existingPlan.repo,
+      worktreePath: existingPlan.worktreePath, branch: existingPlan.branch }); // createWorktree would have rejected it
+
+    await restart().recover();
+    expect(fs.existsSync(retainedPlan.worktreePath)).toBe(true);
+    expect(store.agent(retained)).not.toBeNull();
+    expect(fs.existsSync(existingPlan.worktreePath)).toBe(true);
+    expect(sh(repo, 'branch', '--list', existingPlan.branch)).toContain(existingPlan.branch);
+    expect(store.pendingOperations()).toEqual([expect.objectContaining({ id: `spawn:${existing}`, state: 'pending' })]);
+  });
+
   it('a message stuck in dispatching is re-queued after its lease and delivered exactly once', async () => {
     await call('submit_plan', { plan: 'p' });
     const run = store.runs()[0];
-    cc.next.push('hold'); // the lead's turn carrying the approval never finishes: the broker dies mid-turn
-    await broker.decideGate(store.gates(run.id)[0].id, true, null);
-    await new Promise((r) => setTimeout(r, 0));
-    const [m] = store.messages(run.id).filter((x) => x.to === run.leadAgentId);
+    const id = store.addMessage(run.id, null, run.leadAgentId, 'system', 'APPROVED your plan');
+    store.claimForDispatch([id], clock + 120_000); // crash before CloudCLI accepts the dispatch
+    const m = store.messages(run.id).find((x) => x.id === id)!;
     expect(m).toMatchObject({ state: 'dispatching', attempts: 1, deliveredAt: null });
 
     // Restart before the lease runs out: not touched yet (another process might still own it).
@@ -1167,9 +1234,8 @@ describe('crash recovery', () => {
   it('expired dispatches are re-queued at startup', async () => {
     await call('submit_plan', { plan: 'p' });
     const run = store.runs()[0];
-    cc.next.push('hold');
-    await broker.decideGate(store.gates(run.id)[0].id, false, 'no');
-    await new Promise((r) => setTimeout(r, 0));
+    const id = store.addMessage(run.id, null, run.leadAgentId, 'system', 'REJECTED your plan');
+    store.claimForDispatch([id], clock + 120_000); // crash before acceptance
     const res = await restart(10 * 60_000).recover();
     expect(res.requeued).toHaveLength(1);
     await broker.settle();
@@ -1286,7 +1352,7 @@ describe('review fixes (rework)', () => {
     await startApprovedRun();
     const w = await spawnHeld('coder', 'write x');
     const task = store.messages(w.runId).find((m) => m.to === w.id)!;
-    expect(task.state).toBe('dispatching');
+    expect(task.state).toBe('delivered'); // acceptance callback is the durable ack boundary
     await broker.handleTool({ tool: 'report_result', args: { summary: 'done', agent_id: w.id }, caller: workerCaller(provOf(w.id)) });
     expect(store.messages(w.runId).find((m) => m.id === task.id)!.state).toBe('delivered');
 
@@ -2813,6 +2879,7 @@ describe('handoff_agent (Q42)', () => {
     // The old worktree is untouched, including its index.
     expect(sh(wt, 'status', '--porcelain')).toBe(oldStatus);
     expect(store.agent(old.id)).toMatchObject({ status: 'ended', worktreePath: wt, resumeAt: null });
+    expect(store.pendingOperations()).toEqual([]);
 
     const ev = store.events(run.id);
     expect(ev.find((e) => e.type === 'handoff')).toMatchObject({ agentId: old.id, data: { from: old.id, to: id, provider: 'codex' } });

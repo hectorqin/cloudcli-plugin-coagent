@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { MIGRATIONS, pendingMigrations, SCHEMA_VERSION, schemaVersion, Store, type VersionedMigration } from '../src/broker/store.js';
+import { acquireLeaseBeforeMigration, MIGRATIONS, pendingMigrations, SCHEMA_VERSION, schemaVersion, Store, type VersionedMigration } from '../src/broker/store.js';
 
 const dirs: string[] = [];
 afterEach(() => {
@@ -50,21 +50,95 @@ function historicalShape(file: string, version: number) {
 }
 
 describe('versioned schema migrations', () => {
+  it('elects exactly one database owner before migration and permits stale takeover', () => {
+    const { file } = tempFile();
+    const first = acquireLeaseBeforeMigration(file, 'first', 101, 15_000, () => true, 1_000);
+    expect(first.acquired).toBe(true);
+    expect(acquireLeaseBeforeMigration(file, 'second', 202, 15_000, () => true, 1_001))
+      .toMatchObject({ acquired: false, owner: 'first', pid: 101 });
+    expect(acquireLeaseBeforeMigration(file, 'second', 202, 15_000, () => false, 1_002).acquired).toBe(true);
+  });
+
+  it('does not back up a fresh database containing only the pre-migration lease table', () => {
+    const { dir, file } = tempFile();
+    expect(acquireLeaseBeforeMigration(file, 'first', 101, 15_000, () => true, 1_000).acquired).toBe(true);
+    new Store(file).close();
+    expect(fs.existsSync(path.join(dir, 'backups'))).toBe(false);
+  });
+
+  it('atomically excludes a live owner and fences a stale owner after takeover', () => {
+    const { file } = tempFile();
+    const first = new Store(file);
+    const second = new Store(file);
+    first.createRun('r', 'lead', '/repo');
+    first.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
+    first.createAgent({ id: 'coder', runId: 'r', role: 'coder', provider: 'claude', cwd: '/repo', status: 'reported' });
+    expect(first.acquireLease('one', 101, 15_000, () => true).acquired).toBe(true);
+    expect(second.acquireLease('two', 202, 15_000, () => true)).toMatchObject({ acquired: false, owner: 'one', pid: 101 });
+    expect(second.acquireLease('two', 202, 15_000, () => false).acquired).toBe(true);
+    expect(() => first.setJson('must-not-write', true)).toThrow(/lease lost/);
+    expect(() => first.setJson('still-must-not-write', true)).toThrow(/lease lost/);
+    expect(() => first.savePullRequest({ workerId: 'coder', remote: 'origin', url: 'https://example.test/pr/1', number: 1,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', checks: [], checkedAt: null }))
+      .toThrow(/lease lost/);
+    second.setJson('owner-write', true);
+    second.releaseLease();
+    first.close(); second.close();
+  });
+
   it('has an ordered, gap-free, append-only ledger', () => {
     expect(MIGRATIONS.map((m) => m.version)).toEqual(Array.from({ length: SCHEMA_VERSION }, (_, i) => i + 1));
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);
   });
 
-  it('upgrades v8 to the v9 review schema, preserves data, and repairs its structure', () => {
+  it('upgrades v10 to the v11 lease/operations schema and preserves C10 data', () => {
+    const { dir, file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 10');
+    old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v10-data', 'preserved');
+    old.prepare(`INSERT INTO runs(id,lead_agent_id,project_path,merge_strategy,created_at)
+      VALUES('r-pr','lead-pr','/repo','pull_request','t')`).run();
+    old.prepare(`INSERT INTO agents(id,run_id,role,provider,cwd,status,created_at)
+      VALUES('lead-pr','r-pr','lead','claude','/repo','lead','t'),
+      ('coder-pr','r-pr','coder','claude','/repo','reported','t')`).run();
+    old.prepare(`INSERT INTO gates(run_id,kind,requested_by,subject_agent,payload,status,merge_strategy,created_at)
+      VALUES('r-pr','merge','lead-pr','coder-pr','publish','pending','pull_request','t')`).run();
+    old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
+      VALUES('coder-pr','origin','https://example.test/pr/42',42,'reviewed-sha','main','OPEN','[]')`).run();
+    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations']);
+    old.close();
+
+    new Store(file).close();
+    const db = new DatabaseSync(file, { readOnly: true });
+    expect(userVersion(db)).toBe(11);
+    expect(db.prepare("SELECT v FROM kv WHERE k='v10-data'").get()).toEqual({ v: 'preserved' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pull_requests'").get())
+      .toEqual({ name: 'pull_requests' });
+    expect(db.prepare("SELECT merge_strategy FROM runs WHERE id='r-pr'").get()).toEqual({ merge_strategy: 'pull_request' });
+    expect(db.prepare("SELECT merge_strategy FROM gates WHERE run_id='r-pr'").get()).toEqual({ merge_strategy: 'pull_request' });
+    expect(db.prepare("SELECT remote,url,number,head_sha,base,state FROM pull_requests WHERE worker_id='coder-pr'").get())
+      .toEqual({ remote: 'origin', url: 'https://example.test/pr/42', number: 42, head_sha: 'reviewed-sha', base: 'main', state: 'OPEN' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('broker_lease','operations') ORDER BY name").all())
+      .toEqual([{ name: 'broker_lease' }, { name: 'operations' }]);
+    expect(pendingMigrations(db)).toEqual([]);
+    db.close();
+    expect(fs.readdirSync(path.join(dir, 'backups'))).toHaveLength(1);
+  });
+
+  it('upgrades v8 through the v9 review schema, preserves data, and repairs its structure', () => {
     const { dir, file } = tempFile();
     new Store(file).close();
     const old = new DatabaseSync(file);
     old.exec('DROP TABLE reviews');
     old.exec('ALTER TABLE gates DROP COLUMN review_rounds');
     old.exec('ALTER TABLE gates DROP COLUMN skip_review_reason');
-    old.exec('PRAGMA user_version = 8');
+    old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 8');
     old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v8-data', 'preserved');
-    expect(pendingMigrations(old)).toEqual(['v9: structured worker review rounds', 'v10: pull request merge strategy']);
+    expect(pendingMigrations(old)).toEqual([
+      'v9: structured worker review rounds', 'v10: pull request merge strategy',
+      'v11: broker ownership lease and persisted operations',
+    ]);
     old.close();
 
     new Store(file).close();
@@ -90,14 +164,16 @@ describe('versioned schema migrations', () => {
     old.exec('ALTER TABLE runs DROP COLUMN merge_strategy');
     old.exec('ALTER TABLE gates DROP COLUMN merge_strategy');
     old.exec('PRAGMA user_version = 9');
-    expect(pendingMigrations(old)).toEqual(['v10: pull request merge strategy']);
+    expect(pendingMigrations(old)).toEqual([
+      'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
+    ]);
     old.close();
     const store = new Store(file);
     store.createRun('r-pr', 'lead-pr', '/repo');
     expect(store.run('r-pr')!.mergeStrategy).toBe('local');
     store.close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(10);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect((db.prepare('PRAGMA table_info(pull_requests)').all() as { name: string }[]).map((x) => x.name))
       .toEqual(expect.arrayContaining(['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'checks']));
     db.close();

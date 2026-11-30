@@ -204,6 +204,32 @@ const GATE_REVIEWS_FRAGMENT: SchemaFragment = {
   table: 'gates', columns: { review_rounds: "TEXT NOT NULL DEFAULT '[]'", skip_review_reason: 'TEXT' },
 };
 
+const OWNER_LEASE_FRAGMENT: SchemaFragment = {
+  table: 'broker_lease',
+  create: `CREATE TABLE IF NOT EXISTS broker_lease (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    owner TEXT NOT NULL,
+    pid INTEGER NOT NULL,
+    heartbeat_at INTEGER NOT NULL,
+    expires_at INTEGER NOT NULL
+  )`,
+  columns: { singleton: 'INTEGER', owner: 'TEXT', pid: 'INTEGER', heartbeat_at: 'INTEGER', expires_at: 'INTEGER' },
+};
+
+const OPERATIONS_FRAGMENT: SchemaFragment = {
+  table: 'operations',
+  create: `CREATE TABLE IF NOT EXISTS operations (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    state TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`,
+  columns: { id: 'TEXT', kind: 'TEXT', state: 'TEXT', payload: 'TEXT', created_at: 'TEXT', updated_at: 'TEXT' },
+  indexes: { operations_state: 'CREATE INDEX IF NOT EXISTS operations_state ON operations(state, created_at)' },
+};
+
 const PULL_REQUEST_FRAGMENT: SchemaFragment = {
   table: 'runs',
   columns: { merge_strategy: "TEXT NOT NULL DEFAULT 'local'" },
@@ -289,6 +315,19 @@ const fragmentStep = (version: number, description: string, fragments: readonly 
   up: (db) => { for (const f of fragments) applyFragment(db, f); },
 });
 
+function installLeaseGuards(db: DatabaseSync, owner: string) {
+  const expected = owner.replaceAll("'", "''");
+  const tables = (db.prepare(`SELECT name FROM sqlite_master WHERE type='table'
+    AND name NOT LIKE 'sqlite_%' AND name != 'broker_lease'`).all() as Row[]).map((row) => String(row.name));
+  for (const table of tables) {
+    for (const action of ['INSERT', 'UPDATE', 'DELETE']) {
+      db.exec(`CREATE TEMP TRIGGER IF NOT EXISTS lease_${table}_${action.toLowerCase()} BEFORE ${action} ON main.${table}
+        WHEN NOT EXISTS (SELECT 1 FROM broker_lease WHERE singleton=1 AND owner='${expected}')
+        BEGIN SELECT RAISE(ABORT, 'broker database lease lost'); END`);
+    }
+  }
+}
+
 /**
  * The schema ledger. PRAGMA user_version records the last step applied; Store applies every newer step in order, each
  * in its own transaction together with the user_version bump, and backs the database up first whenever a step is
@@ -306,7 +345,8 @@ const fragmentStep = (version: number, description: string, fragments: readonly 
  * - Also update Store.diagnostics() (its `expected` column map) for new tables/columns; pendingMigrations() and the
  *   repair list follow from `repair` automatically.
  * - Add the shape to test/migrations.test.ts (upgrade from N-1, idempotent, backup only on the version change).
- * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10). Parallel branches must renumber
+ * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10), v11 = lease/operations (B9).
+ *   Parallel branches must renumber
  *   their appended step when rebasing if another migration lands first.
  */
 export const MIGRATIONS: readonly VersionedMigration[] = [
@@ -321,9 +361,40 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(8, 'structured agent result details', [RESULT_DETAILS_FRAGMENT], 'agents'),
   fragmentStep(9, 'structured worker review rounds', [REVIEWS_FRAGMENT, GATE_REVIEWS_FRAGMENT], 'reviews'),
   fragmentStep(10, 'pull request merge strategy', [PULL_REQUEST_FRAGMENT, GATE_STRATEGY_FRAGMENT], 'pull_requests'),
+  { version: 11, description: 'broker ownership lease and persisted operations', table: 'broker_lease',
+    repair: [OWNER_LEASE_FRAGMENT, OPERATIONS_FRAGMENT], up: (db) => {
+      applyFragment(db, OWNER_LEASE_FRAGMENT); applyFragment(db, OPERATIONS_FRAGMENT);
+    } },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
+
+/**
+ * The authoritative startup election, deliberately run before Store can back up or migrate. Creating the v11 lease
+ * table early is idempotent; BEGIN IMMEDIATE makes stale takeover and owner exclusion atomic across all starters.
+ */
+export function acquireLeaseBeforeMigration(file: string, owner: string, pid: number, ttlMs: number,
+  pidAlive: (pid: number) => boolean, now = Date.now()): { acquired: boolean; owner: string; pid: number; expiresAt: number } {
+  const db = new DatabaseSync(file, { timeout: 5_000 });
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    db.exec(OWNER_LEASE_FRAGMENT.create!);
+    const row = db.prepare('SELECT owner, pid, expires_at FROM broker_lease WHERE singleton=1').get() as Row | undefined;
+    if (row && String(row.owner) !== owner && Number(row.expires_at) > now && pidAlive(Number(row.pid))) {
+      db.exec('ROLLBACK');
+      return { acquired: false, owner: String(row.owner), pid: Number(row.pid), expiresAt: Number(row.expires_at) };
+    }
+    const expiresAt = now + ttlMs;
+    db.prepare(`INSERT INTO broker_lease(singleton,owner,pid,heartbeat_at,expires_at) VALUES(1,?,?,?,?)
+      ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,
+      heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at`).run(owner, pid, now, expiresAt);
+    db.exec('COMMIT');
+    return { acquired: true, owner, pid, expiresAt };
+  } catch (error) {
+    try { db.exec('ROLLBACK'); } catch { /* transaction never began */ }
+    throw error;
+  } finally { db.close(); }
+}
 
 const hasColumn = (db: DatabaseSync, table: string, column: string) =>
   (db.prepare(`PRAGMA table_info(${table})`).all() as Row[]).some((r) => String(r.name) === column);
@@ -405,12 +476,14 @@ export class Store {
   readonly activity = new Map<string, { ts: string; text: string; key?: string }[]>();
 
   private readonly migrations: readonly VersionedMigration[];
+  /** undefined = this Store never joined lease coordination; string = owner; null = lost/released (fail closed). */
+  private leaseOwner: string | null | undefined = undefined;
 
   /** `opts.migrations` replaces the ledger (tests only). */
   constructor(file: string, private now: () => Date = () => new Date(),
     opts: { maxBackupBytes?: number; migrations?: readonly VersionedMigration[] } = {}) {
     this.migrations = opts.migrations ?? MIGRATIONS;
-    this.db = new DatabaseSync(file);
+    this.db = new DatabaseSync(file, { timeout: 5_000 });
     try {
       assertSupported(this.db, this.latestVersion);
       if (this.needsMigration()) this.backupOrSkip(file, opts.maxBackupBytes ?? MAX_BACKUP_BYTES);
@@ -424,7 +497,8 @@ export class Store {
 
   /** Whether opening this existing coagent database will apply any schema change (same list migrate() applies). */
   private needsMigration() {
-    const userTables = this.db.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'").get() as Row;
+    const userTables = this.db.prepare(`SELECT count(*) AS n FROM sqlite_master
+      WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND name != 'broker_lease'`).get() as Row;
     if (Number(userTables.n) === 0) return false; // A new/empty database has no user state to preserve.
     return schemaVersion(this.db) < this.latestVersion;
   }
@@ -506,6 +580,8 @@ export class Store {
       turns: ['id', ...Object.keys(TURN_COLUMNS)],
       reviews: ['id', 'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict',
         'findings', 'worker_head', 'created_at', 'decided_at'],
+      broker_lease: ['singleton', 'owner', 'pid', 'heartbeat_at', 'expires_at'],
+      operations: ['id', 'kind', 'state', 'payload', 'created_at', 'updated_at'],
       pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at'],
       kv: ['k', 'v'],
     };
@@ -533,19 +609,79 @@ export class Store {
       stuckBusy: [...this.busySince.entries()].filter(([, since]) => now - since > 30 * 60_000)
         .map(([agentId, since]) => ({ agentId, since: new Date(since).toISOString() })),
       undelivered: { total: Number(undelivered.count), byAgent: undeliveredByAgent },
-      endingRuns: this.endingRuns(),
+      endingRuns: this.endingRuns(), lease: this.leaseStatus(), operations: this.pendingOperations(),
     };
   }
   private ts() { return this.now().toISOString(); }
 
   private txDepth = 0;
+  private assertLease() {
+    if (this.leaseOwner === undefined) return;
+    if (this.leaseOwner === null) throw new Error('broker database lease lost; refusing to mutate shared state');
+    const row = this.db.prepare('SELECT owner FROM broker_lease WHERE singleton = 1').get() as Row | undefined;
+    if (row?.owner !== this.leaseOwner) throw new Error('broker database lease lost; refusing to mutate shared state');
+  }
+  /** Fencing check before a non-SQL side effect (git/CloudCLI). No-op for unleased unit-test stores. */
+  assertOwner() { this.assertLease(); }
   /** Runs `fn` atomically. Nested calls join the outer transaction. */
   transaction<T>(fn: () => T): T {
     if (this.txDepth) { this.txDepth++; try { return fn(); } finally { this.txDepth--; } }
-    this.db.exec('BEGIN');
+    this.db.exec('BEGIN IMMEDIATE');
     this.txDepth = 1;
-    try { const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; } finally { this.txDepth = 0; }
+    try { this.assertLease(); const r = fn(); this.db.exec('COMMIT'); return r; } catch (e) { this.db.exec('ROLLBACK'); throw e; } finally { this.txDepth = 0; }
   }
+
+  /** Atomically takes an absent/stale lease. A live pid plus an unexpired heartbeat excludes this process. */
+  acquireLease(owner: string, pid: number, ttlMs: number, pidAlive: (pid: number) => boolean): { acquired: boolean; owner: string; pid: number; expiresAt: number } {
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      const now = this.now().getTime();
+      const row = this.db.prepare('SELECT owner, pid, expires_at FROM broker_lease WHERE singleton = 1').get() as Row | undefined;
+      const live = row && Number(row.expires_at) > now && pidAlive(Number(row.pid));
+      if (live && String(row.owner) !== owner) {
+        this.db.exec('ROLLBACK');
+        return { acquired: false, owner: String(row.owner), pid: Number(row.pid), expiresAt: Number(row.expires_at) };
+      }
+      const expiresAt = now + ttlMs;
+      this.db.prepare(`INSERT INTO broker_lease(singleton, owner, pid, heartbeat_at, expires_at) VALUES(1,?,?,?,?)
+        ON CONFLICT(singleton) DO UPDATE SET owner=excluded.owner,pid=excluded.pid,
+        heartbeat_at=excluded.heartbeat_at,expires_at=excluded.expires_at`).run(owner, pid, now, expiresAt);
+      this.db.exec('COMMIT');
+      this.leaseOwner = owner;
+      installLeaseGuards(this.db, owner);
+      return { acquired: true, owner, pid, expiresAt };
+    } catch (error) { this.db.exec('ROLLBACK'); throw error; }
+  }
+  renewLease(ttlMs: number): boolean {
+    if (typeof this.leaseOwner !== 'string') return false;
+    const now = this.now().getTime();
+    const changed = Number(this.db.prepare(`UPDATE broker_lease SET heartbeat_at=?, expires_at=?
+      WHERE singleton=1 AND owner=?`).run(now, now + ttlMs, this.leaseOwner).changes) > 0;
+    if (!changed) this.leaseOwner = null;
+    return changed;
+  }
+  releaseLease() {
+    if (typeof this.leaseOwner !== 'string') return;
+    this.db.prepare('DELETE FROM broker_lease WHERE singleton=1 AND owner=?').run(this.leaseOwner);
+    this.leaseOwner = null;
+  }
+  leaseStatus() {
+    const row = this.db.prepare('SELECT owner,pid,heartbeat_at,expires_at FROM broker_lease WHERE singleton=1').get() as Row | undefined;
+    return row ? { owner: String(row.owner), pid: Number(row.pid), heartbeatAt: Number(row.heartbeat_at), expiresAt: Number(row.expires_at), owned: row.owner === this.leaseOwner } : null;
+  }
+  addOperation(id: string, kind: string, payload: Record<string, unknown>) {
+    this.transaction(() => this.db.prepare(`INSERT INTO operations(id,kind,state,payload,created_at,updated_at)
+      VALUES(?,?,'pending',?,?,?)`).run(id, kind, JSON.stringify(payload), this.ts(), this.ts()));
+  }
+  pendingOperations(): { id: string; kind: string; state: string; payload: Record<string, unknown> }[] {
+    return (this.db.prepare("SELECT id,kind,state,payload FROM operations WHERE state IN ('pending','created') ORDER BY created_at").all() as Row[])
+      .map((r) => ({ id: String(r.id), kind: String(r.kind), state: String(r.state),
+        payload: JSON.parse(String(r.payload)) as Record<string, unknown> }));
+  }
+  setOperationState(id: string, state: 'created') { this.transaction(() => {
+    this.db.prepare('UPDATE operations SET state=?, updated_at=? WHERE id=?').run(state, this.ts(), id);
+  }); }
+  completeOperation(id: string) { this.transaction(() => { this.db.prepare('DELETE FROM operations WHERE id=?').run(id); }); }
 
   // ── runs ──────────────────────────────────────────────────────────
   createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local') {
@@ -810,13 +946,13 @@ export class Store {
     return r ? toPullRequest(r) : null;
   }
   savePullRequest(pr: PullRequestDTO) {
-    this.db.prepare(`INSERT INTO pull_requests
+    this.transaction(() => { this.db.prepare(`INSERT INTO pull_requests
       (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
       number=excluded.number, head_sha=excluded.head_sha, base=excluded.base, state=excluded.state,
       mergeable=excluded.mergeable, merge_state_status=excluded.merge_state_status, checks=excluded.checks,
       checked_at=excluded.checked_at`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
-      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt);
+      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt); });
   }
   gate(id: number): GateDTO | null {
     const r = this.db.prepare('SELECT * FROM gates WHERE id = ?').get(id) as Row | undefined;

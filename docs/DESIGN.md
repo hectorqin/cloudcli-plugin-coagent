@@ -54,11 +54,27 @@ CloudCLI Claude/Codex 会话并停止。每个安装目录带 `.coagent-owned` �
 ### 4.2 `plugin/` 后端 = broker
 
 - 状态：插件自有 SQLite（`~/.cloudcli-coagent/coagent.db`）为唯一事实源。原定的 `.coagent/` markdown 导出**未实现**。
+- **DB 单所有者租约**：`coagent.db.lock` 提供 host-parent/orphan 身份提示；真正的启动选举在任何备份/迁移
+  之前，以独立 SQLite 连接 `BEGIN IMMEDIATE` 创建/获取 `broker_lease` 单行（instance、pid、heartbeat、expiry），
+  因而即使多个 starter 同时处理 stale lock 也只有 DB 选举胜者能迁移。pid 仍存活且心跳未过期时，新进程打印明确的 excluded 状态并退出（CloudCLI
+  的 tab RPC 会在真正需要时再次拉起，不需要常驻等待进程）。pid 已死或心跳过期可立即接管；3 秒心跳续租，
+  所有持久化业务写入由 SQLite trigger 按 instance fencing，旧进程恢复执行也不能继续写。SIGTERM/SIGINT
+  主动释放，因此开发安装重启可立即交接；kill -9 由 dead-pid/expiry 接管。broker 同时监视启动它的 CloudCLI
+  parent pid；host 崩溃导致 reparent 时，孤儿 broker 释放所有权并退出，新 host 也可识别并终止该孤儿后接管。
 - 派活 / 投递：`POST /api/agent`，鉴权用 API key（存插件 secret）。注意该接口对 worker 强制跳过审批。
 - worktree：写代码角色由 broker 执行 `git worktree add`，路径沿用 CloudCLI 约定 `<repo>-worktrees/coagent-<run_id>-<agent_id>`，分支 `coagent/<run_id>/<agent_id>`（id 为 `<role>-<6 hex>`，跨 run 不碰撞），作为 `projectPath` 传入（自动注册为项目）。只读角色共享 lead 目录。spawn 先建 worktree，再在一个事务里写 agent+spawned 事件+任务消息，失败则回滚并删除 worktree/分支；首轮与普通消息走同一投递路径。
 - 投递状态机：`messages.delivery_state` = `queued → dispatching（attempts+1, lease_until）→ delivered`；`cancelled` 表示收件人已 ended/merged。只有 409 或 CloudCLI 接受 turn 之前的错误才回 `queued`；一旦接受（收到 session-id / turn_start），出错也关闭该投递、worker 置 `error` 并通知 lead，是否重试由 lead 决定。`report_result` 在同一事务里确认该 worker 当前的 dispatch。`delivered_at` 仍表示投递时间。进程内的 turn 每次 tick 续租；租约过期的孤儿投递：worker 的一律关闭（不重发），lead 的回队。
+- **持久化操作**：可写 worker 创建 worktree 前先写 `operations` spawn intent（确定的 repo/path/branch），成功
+  创建后标为 `created`，agent、spawned event 和首条 queued message 再在同一事务落库。启动恢复只对 `created`
+  且没有 agent row 的 intent 删除孤儿 worktree/branch（仅 `pending` 的 path/branch 可能是 spawn 从未创建的既有
+  数据，绝不删除）；已有 agent row 则清除 intent并继续 queued 投递，避免永久 `starting`。若进程恰好死在
+  `git worktree add` 成功与 `created` 落库之间，无法证明目录归属，恢复会保留 intent 和目录并在 diagnostics
+  暴露，交给人工清理而不冒险删数据。消息在 CloudCLI 发出
+  session/turn acceptance 回调时同步 ack，而不是等 stream 结束，所以 acceptance 后、bookkeeping 前被 kill 也不会重投。
 - 启动恢复（`Broker.recover()`，server 启动时 await，请求和 tick 都等它完成）：对仍标 `starting/running` 的 worker 调 CloudCLI `GET /api/agent/sessions/:id`（fork 新增，`capabilities.sessionStatus`）：`processing=false` → `interrupted`；`true` → 保持 `running` 但不归本进程所有（detached），每 30s 复查，结束且未汇报则置 `idle` 并通知 lead，期间其 `report_result` 照常生效、不推新 turn；未知（宿主无该接口或出错）→ `interrupted`，且 `end_agent remove_worktree` 被拒（该操作只在会话确认空闲时允许）。lead 收到 system 消息（`send_message` 续跑或 `end_agent`），任务从不自动重发；记 `recovered` 事件。
-- **已知限制：lead 的 turn 可能部分重复。** lead 没有 interrupted 状态：broker 在 lead turn 中途崩溃时，该 turn 携带的消息在租约过期后回队并重发一次，若该 turn 已部分执行（例如已 spawn 或发消息），lead 会再看到同一批消息。没有 turns 表/provider run id，无法判断它执行到哪里。
+- **已知限制：acceptance 是不可逆的投递边界。** CloudCLI 发出 session-id / turn-start 后消息立即记为 delivered，
+  broker 在 response stream 结束前崩溃也不会重发，因此消除了 lead 已处理结果后的重复投递。代价是 CloudCLI
+  自身若在接受后、实际让 provider 看见消息前崩溃，该消息也不会自动重投；lead/worker 的恢复提示要求人工判断续跑。
 - 容量：占名额的是正在工作的 worker（starting/running/busy/detached）、`interrupted` 与 `paused`（§15）的、有 queued/dispatching 消息的，以及有未合并 worktree 的写角色。给不占名额的 worker 发返工时若已满，消息保持 queued、告知发送方，有空位后才投递。`end_agent`（lead 工具，或 tab 抽屉「End agent」）在任何 await 之前用一个事务置 `ended` 并取消其 queued 消息（停止屏障），之后才清理；清理失败只报告，不会恢复投递。ended/merged 的 agent 除 `list_agents` 外的工具调用一律被拒。`remove_worktree: true` 才删 worktree。
 - 消息：收件箱模型。agent 可主动 `read_inbox`；agent 一轮结束（空闲）时 broker 将未读消息作为下一轮输入自动投递；409（运行中）则排队重试。
 - 关卡：
@@ -191,7 +207,7 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 - **已知限制（上下文可能偏高）**：SDK 不带逐条 assistant usage 时，CloudCLI 退回 `extractCumulativeTokenBudget`（整轮账单，含所有请求与子 agent），线上无法区分，此时 “ctx” 可能是实际占用的数倍。coagent 无法可靠修正，UI 在提示中标注为近似值。
 - **用户中止**：已被接受的 turn 被用户在 CloudCLI 中止时（`complete.aborted` / `status.aborted`），send 返回 `aborted`，turn 记 `aborted`，投递关闭不重试，worker 置 idle 并以 system 消息告知 lead（不按失败处理）。
 - **查询开销**：`/state` 的 run 列表与当前 run 的 agent 用量都用分组查询批量计算，查询数不随历史增长。迁移项以 `MIGRATIONS`（含 `TURNS_MIGRATION`）导出，`pendingMigrations(db)` 只读判断是否需要迁移。
-- **Schema 版本（v0.5）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
+- **Schema 版本（v0.5）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata；v11 保存 broker lease 与 persisted operations。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
 - 只覆盖 broker 跑的 turn；用户在 UI 里直接与 lead 的对话不经过 broker，不计入。
 
 ## 14. 合并后的清理（2026-11-26，Q38–Q40）

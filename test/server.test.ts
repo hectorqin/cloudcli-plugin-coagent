@@ -7,7 +7,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { ToolError, type Broker } from '../src/broker/broker.js';
 import { HttpCloudCli } from '../src/broker/cloudcli.js';
 import { redact, writeLog } from '../src/broker/log.js';
-import { createHandler, secureDataPaths, startupFailureJson } from '../src/broker/server.js';
+import { acquireProcessLock, createHandler, secureDataPaths, startupFailureJson } from '../src/broker/server.js';
 import { Store } from '../src/broker/store.js';
 
 class StubCloudCli extends HttpCloudCli {
@@ -95,6 +95,20 @@ describe('broker HTTP hardening and diagnostics', () => {
   it('rejects oversized request bodies', async () => {
     const result = await request('POST', '/setup', { body: `{"apiKey":"${'x'.repeat(1024 * 1024)}"}` });
     expect(result.status).toBe(413);
+  });
+
+  it('atomically elects one winner when two starters race to replace a stale process lock', async () => {
+    const lock = path.join(tmp, 'coagent.db.lock');
+    fs.writeFileSync(lock, JSON.stringify({ pid: 999_999_999, parentPid: 1, startTicks: 'stale', instance: 'stale' }));
+    const results = await Promise.allSettled([
+      acquireProcessLock(lock, 'starter-a'), acquireProcessLock(lock, 'starter-b'),
+    ]);
+    const winners = results.filter((result): result is PromiseFulfilledResult<{ release(): void }> => result.status === 'fulfilled');
+    expect(winners).toHaveLength(1);
+    expect(results.filter((result) => result.status === 'rejected')).toHaveLength(1);
+    expect(fs.existsSync(lock)).toBe(true);
+    winners[0].value.release();
+    expect(fs.existsSync(lock)).toBe(false);
   });
 
   it('rejects a non-loopback Host and browser Origin on MCP', async () => {
