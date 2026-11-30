@@ -114,7 +114,7 @@ describe('broker HTTP hardening and diagnostics', () => {
   it('rejects a non-loopback Host and browser Origin on MCP', async () => {
     expect((await request('GET', '/state', { headers: { host: 'evil.example' } })).status).toBe(400);
     const result = await request('POST', '/mcp/tool', {
-      headers: { origin: 'https://evil.example', 'x-coagent-token': 'mcp-token', 'x-coagent-protocol': '2' }, body: '{}',
+      headers: { origin: 'https://evil.example', 'x-coagent-token': 'mcp-token', 'x-coagent-protocol': '1' }, body: '{}',
     });
     expect(result.status).toBe(403);
     expect((await request('GET', '/state', { headers: { origin: 'null' } })).status).toBe(403);
@@ -138,7 +138,7 @@ describe('broker HTTP hardening and diagnostics', () => {
       headers: { 'x-coagent-token': 'mcp-token', 'x-coagent-protocol': '0' }, body: '{}',
     });
     expect(result.status).toBe(426);
-    expect(result.body.error).toMatch(/protocol mismatch.*requires 2/i);
+    expect(result.body.error).toMatch(/protocol mismatch.*requires 1/i);
     expect(result.body.text).toMatch(/restart this session/i);
   });
 
@@ -252,7 +252,7 @@ describe('broker HTTP hardening and diagnostics', () => {
     const result = await request('GET', '/diagnostics', { headers: { 'x-plugin-secret-apikey': 'tab-key' } });
     expect(result.status).toBe(200);
     expect(result.body).toMatchObject({
-      version: expect.any(String), protocol: 2, node: expect.stringMatching(/^v/),
+      version: expect.any(String), protocol: 1, node: expect.stringMatching(/^v/),
       db: { path: path.join(tmp, 'coagent.db'), schema: { ok: true }, counts: { runs: {}, agents: {} }, undelivered: { total: 0 } },
       registration: { claude: 'registered', codex: 'registered' }, cloudcli: { ok: true, status: 200 },
     });

@@ -44,7 +44,7 @@ interface CallOptions {
 }
 
 export function protocolMismatch(protocol: number | undefined): string | null {
-  const actual = protocol ?? 1; // runtimes from before explicit versioning speak protocol 1
+  const actual = protocol ?? PROTOCOL_VERSION; // pre-versioning runtimes speak protocol 1
   return actual === PROTOCOL_VERSION ? null
     : `CoAgent protocol mismatch: shim uses ${PROTOCOL_VERSION}, broker runtime uses ${actual}. Restart this session to update the coagent tools.`;
 }
