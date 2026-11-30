@@ -2430,6 +2430,44 @@ describe('first-class review protocol', () => {
     expect(store.pullRequest(w.id)).toMatchObject({ number: 13, state: 'OPEN' });
   });
 
+  it('records a drifted merged PR then allows local and PR gates for later reviewed work', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const recordedHead = sh(repo, 'rev-parse', 'HEAD');
+    const workerHead = sh(w.worktreePath!, 'rev-parse', 'HEAD');
+    expect(workerHead).not.toBe(recordedHead);
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: recordedHead, base: 'main', state: 'OPEN', mergeable: null,
+      mergeStateStatus: null, checks: [], checkedAt: new Date(clock).toISOString() });
+    const published: { existing?: unknown }[] = [];
+    const fake = {
+      status: async (_cwd: string, pr: any) => ({ ...pr, state: 'MERGED', observedHeadSha: 'external-head' }),
+      publish: async (input: { workerId: string; headSha: string; existing?: unknown }) => {
+        published.push(input);
+        return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/13', number: 13,
+          headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+          checks: [], checkedAt: new Date(clock).toISOString() };
+      },
+    } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+
+    expect((await call('pr_status', { worker: w.id })).ok).toBe(true);
+    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: recordedHead });
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    const local = await call('request_merge', { worker: w.id, merge_strategy: 'local' });
+    expect(local.ok, local.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, false, null);
+    await broker.settle();
+
+    const pull = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(pull.ok, pull.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    expect(published).toHaveLength(1);
+    expect(published[0].existing).toBeNull();
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 13, headSha: workerHead, state: 'OPEN' });
+  });
+
   it('selects the other provider, falls back explicitly when unavailable, and auto-ends reviewers', async () => {
     const w = await reportedCoder();
     const first = await requestAndReviewer(w);

@@ -59,7 +59,7 @@ export class PullRequestService {
       else if (state !== 'OPEN') throw new Error(`cannot update PR #${existing.number}: remote state is ${state ?? 'unknown'}; call pr_status first`);
       else if (recorded.headRefOid === input.headSha) alreadyPushed = true;
       else if (recorded.headRefOid && recorded.headRefOid !== existing.headSha) {
-        throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha} and reviewed head ${input.headSha}; the PR branch was changed outside coagent, so close the PR or reset its branch to a known head, then retry`);
+        throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha} and reviewed head ${input.headSha}; the PR branch was changed outside coagent, so reset it to the recorded or reviewed head, or delete the remote branch, then retry`);
       }
     }
     try {
@@ -78,7 +78,7 @@ export class PullRequestService {
     if (!alreadyPushed) {
       input.assertOwner?.();
       try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
-      catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
+      catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)}); if the remote branch still holds an earlier PR head, delete it or publish from a fresh branch`); }
     }
 
     if (existing) {
@@ -108,10 +108,13 @@ export class PullRequestService {
   async status(cwd: string, pr: PullRequestDTO): Promise<PullRequestDTO> {
     try {
       const view = await this.view(cwd, pr.url);
-      if (view.headRefOid && view.headRefOid !== pr.headSha) {
+      const state = view.state?.toUpperCase();
+      const terminal = state === 'MERGED' || state === 'CLOSED';
+      if (view.headRefOid && view.headRefOid !== pr.headSha && !terminal) {
         throw new Error(`PR head ${view.headRefOid} differs from reviewed commit ${pr.headSha}`);
       }
-      return { ...this.dto(pr.workerId, pr.remote, pr.headSha, pr.base, view), headSha: pr.headSha };
+      return { ...this.dto(pr.workerId, pr.remote, pr.headSha, pr.base, view), headSha: pr.headSha,
+        observedHeadSha: view.headRefOid ?? null };
     }
     catch (e) { throw new Error(`cannot refresh PR status: ${firstLine(e)}`); }
   }

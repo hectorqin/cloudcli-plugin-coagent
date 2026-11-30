@@ -196,7 +196,8 @@ export class MergeService {
     const existing = store.pullRequest(workerId) ?? fail(`${workerId} has no published pull request.`);
     const pr = await pullRequests!.status(lead.cwd, existing);
     store.savePullRequest(pr);
-    if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged') await this.withLeadRepo(lead, async () => {
+    if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged'
+      && (pr.observedHeadSha ?? pr.headSha) === pr.headSha) await this.withLeadRepo(lead, async () => {
       let current = store.agent(workerId);
       const recorded = store.pullRequest(workerId);
       if (!current || GONE.has(current.status) || !recorded || recorded.headSha !== pr.headSha) return;
