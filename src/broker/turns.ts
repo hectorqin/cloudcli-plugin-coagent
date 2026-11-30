@@ -59,7 +59,7 @@ export class TurnService {
       }
       store.completeOperation(operation.id);
     }
-    // No turn row survives a restart: whatever happens in CloudCLI now, this process never sees its end or usage.
+    // Close every turn row left open by the previous process; detached CloudCLI work is tracked separately below.
     store.interruptOpenTurns(this.context.runtime.openTurns);
     // An endRun that the previous process did not finish: complete the stop (cleanup stays retryable from the tab).
     for (const run of store.markedRuns()) this.context.finishStop(run.id, { recovered: true });
@@ -210,9 +210,15 @@ export class TurnService {
             // settles; until then recovery treats this as possibly accepted rather than blindly replaying it.
             this.context.log('acceptance acknowledgement delayed', { agentId: agent.id, messages: msgIds, error });
           }
-          openTurn();
-          store.addEvent(agent.runId, agent.id, 'turn_start', { turn: turnId });
-          if (!agent.appSessionId) store.updateAgent(agent.id, { appSessionId: appId });
+          try {
+            openTurn();
+            store.addEvent(agent.runId, agent.id, 'turn_start', { turn: turnId });
+            if (!agent.appSessionId) store.updateAgent(agent.id, { appSessionId: appId });
+          } catch (error) {
+            // Do not throw through the SSE parser. Post-stream bookkeeping retries openTurn; a real lease loss also
+            // makes the heartbeat terminate this process, while transient SQLite contention remains recoverable.
+            this.context.log('acceptance bookkeeping delayed', { agentId: agent.id, error });
+          }
         },
         (event) => {
           // The last usage event of the turn wins (Claude: latest context snapshot; Codex: the turn's one bill).

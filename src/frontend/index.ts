@@ -32,6 +32,7 @@ const LANE_COLORS = ['#8b949e', '#4493f8', '#a371f7', '#3fb950', '#d29922', '#db
 let teardown: (() => void) | null = null;
 
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const httpsUrl = (s: unknown) => typeof s === 'string' && s.startsWith('https://') ? s : null;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s);
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -348,7 +349,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)}
         <span class="badge b-${esc(r.planStatus)}">plan ${esc(r.planStatus)}</span>${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
-        <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · ${esc(new Date(r.createdAt).toLocaleString())}</div>
+        <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
         ${r.usage ? `<div class="sub">${esc(runUsageText(r.usage))}</div>` : ''}</div>
       <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`).join('')}` : ''}</div>`;
   }
@@ -402,7 +403,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${ended ? `<span class="badge">ended</span>${endedActions}`
           : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
             : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
-      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b> · ${esc(d.run.projectPath)}${runUsageHtml(d.run.usage)}</div>
+      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b> · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b>${runUsageHtml(d.run.usage)}</div>
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
         ? `plan #${g.id} from ${esc(g.requestedBy)}` : `merge ${esc(g.subjectAgent)} (#${g.id})`}</b></span>
@@ -549,10 +550,11 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   }
 
   function gateDetail(g: GateDTO, ended: boolean, close: string): string {
-    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
+    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : g.mergeStrategy === 'pull_request'
+      ? `Publish PR for ${esc(g.subjectAgent)} (#${g.id})` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
     const actions = g.status === 'pending' && !ended
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
-        <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">Approve</button>
+        <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">${g.mergeStrategy === 'pull_request' ? 'Publish PR' : 'Approve'}</button>
         <button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
       : `<div class="sub">Decision: <span class="badge b-${esc(g.status)}">${esc(g.status)}</span>${g.comment ? ` — ${esc(g.comment)}` : ''}</div>`;
     const rounds = g.snapshot?.reviews?.length ? `<h3>Review rounds</h3>${g.snapshot.reviews.map((r) => `<div class="file"><span>round ${r.round}</span><span class="badge b-${r.status === 'passed' ? 'approved' : r.status === 'blocked' || r.status === 'failed' ? 'rejected' : r.status}">${esc(r.verdict ?? r.status)}</span><span class="path">${esc(r.provider)}${r.reviewerAgent ? ` · ${esc(r.reviewerAgent)}` : ''}</span></div>${r.findings.map((f) => `<div class="sub">[${esc(f.severity)}] ${esc(f.file)}${f.line ? `:${f.line}` : ''}: ${esc(f.problem)} — ${esc(f.fix)}</div>`).join('')}`).join('')}${g.snapshot.skipReviewReason ? `<div class="sub">Review skipped: ${esc(g.snapshot.skipReviewReason)}</div>` : ''}` : '';
@@ -574,6 +576,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
           <button data-act="newtab" data-id="${esc(a.appSessionId)}">Open ↗</button>` : ''}${close}</div>
       <div class="sub">${esc(a.cwd)}${a.branch ? ` · ${esc(a.branch)}` : ''}</div>
       ${drawerUsageHtml(a.usage)}
+      ${a.pullRequest ? `<div class="card sub"><b>PR #${a.pullRequest.number}</b> · ${esc(a.pullRequest.state ?? 'unknown')} · mergeable ${esc(a.pullRequest.mergeable ?? 'unknown')} · merge state ${esc(a.pullRequest.mergeStateStatus ?? 'unknown')}<br>
+        ${httpsUrl(a.pullRequest.url) ? `<a href="${esc(a.pullRequest.url)}">${esc(a.pullRequest.url)}</a>` : esc(a.pullRequest.url)}<br>head ${esc(a.pullRequest.headSha)} → ${esc(a.pullRequest.base)} · remote ${esc(a.pullRequest.remote)}
+        <details><summary>CI checks (${a.pullRequest.checks.length})</summary><pre>${esc(JSON.stringify(a.pullRequest.checks, null, 2))}</pre></details>
+        ${!ended ? `<button data-act="pr-status" data-id="${esc(a.id)}">Refresh PR status</button>` : ''}</div>` : ''}
       ${a.lastError ? `<div class="err sub">${esc(a.lastError)}</div>` : ''}
       ${a.task ? `<h3>Task</h3><pre>${esc(a.task)}</pre>` : ''}
       ${a.result ? `<h3>Result summary</h3><pre>${esc(a.result)}</pre>
@@ -804,6 +810,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
           const r = (await api.rpc('POST', `agents/${encodeURIComponent(id)}/${ds.act}`, {})) as { text?: string };
           cleanupResults.set(key, r?.text ?? 'Done');
         }).finally(() => { cleanupPending.delete(key); render(); });
+        break;
+      }
+      case 'pr-status': {
+        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/pr-status`, {}));
         break;
       }
       case 'end-agent': {

@@ -14,6 +14,7 @@ import { MergeService } from './merge.js';
 import { LifecycleService } from './lifecycle.js';
 import { TurnService } from './turns.js';
 import { ToolRouter } from './tool-router.js';
+import { PullRequestService } from './pull-request.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
@@ -31,6 +32,7 @@ export interface BrokerDeps {
   setupInfo?: () => Record<string, string>;
   now?: () => number;
   log?: (...args: unknown[]) => void;
+  pullRequests?: PullRequestService;
 }
 
 
@@ -47,6 +49,7 @@ export class Broker {
   private log: (...args: unknown[]) => void;
 
   constructor(private d: BrokerDeps) {
+    d.pullRequests ??= new PullRequestService();
     this.now = d.now ?? Date.now;
     this.log = d.log ?? (() => undefined);
     this.stateService = new StateService(d);
@@ -103,6 +106,7 @@ export class Broker {
       uniqueId: (prefix, taken) => this.uniqueId(prefix, taken),
       waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
       withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), workerInFlight: (id) => this.workerInFlight(id),
+      prStatus: (id) => this.mergeService.prStatus(id),
     });
   }
 
@@ -128,6 +132,7 @@ export class Broker {
   private autoEndReportedReadOnly(...args: Parameters<ReviewService['autoEndReportedReadOnly']>): ReturnType<ReviewService['autoEndReportedReadOnly']> { return this.reviewService.autoEndReportedReadOnly(...args); }
   decideGate(...args: Parameters<MergeService['decideGate']>): ReturnType<MergeService['decideGate']> { return this.mergeService.decideGate(...args); }
   gateDiff(...args: Parameters<MergeService['gateDiff']>): ReturnType<MergeService['gateDiff']> { return this.mergeService.gateDiff(...args); }
+  prStatus(...args: Parameters<MergeService['prStatus']>): ReturnType<MergeService['prStatus']> { return this.mergeService.prStatus(...args); }
   private withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T> { return this.mergeService.withLeadRepo(lead, fn); }
   deleteMergedBranches(...args: Parameters<MergeService['deleteMergedBranches']>): ReturnType<MergeService['deleteMergedBranches']> { return this.mergeService.deleteMergedBranches(...args); }
   userMessage(...args: Parameters<LifecycleService['userMessage']>): ReturnType<LifecycleService['userMessage']> { return this.lifecycleService.userMessage(...args); }

@@ -191,6 +191,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
       const note = d.broker.userMessage(match[1], String(body.body ?? ''));
       return { ok: true, ...(note ? { note } : {}) };
     }
+    if ((match = p.match(/^\/agents\/([\w-]+)\/pr-status$/)) && method === 'POST') return d.broker.prStatus(match[1]);
     // Continue a paused, failed or interrupted worker in its own session (a paused one: "Resume now").
     if ((match = p.match(/^\/agents\/([\w-]+)\/resume$/)) && method === 'POST') {
       return { ok: true, text: d.broker.resumeWorker(match[1], 'user') };

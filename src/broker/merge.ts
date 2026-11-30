@@ -1,5 +1,5 @@
 /** Merge gates, immutable snapshots, repository locking, merge decisions, and branch cleanup. */
-import type { AgentDTO, GateDTO } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, MergeStrategyName, PullRequestDTO } from '../shared/protocol.js';
 import { fail, withRepoMutex } from './helpers.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE } from './constants.js';
@@ -10,8 +10,56 @@ export interface MergeContext extends BaseFeatureContext {
   workerInFlight(agentId: string): boolean;
 }
 
+type StrategyInput = { gate: GateDTO; worker: AgentDTO; lead: AgentDTO; leadHead: string; comment: string | null };
+type StrategyResult =
+  | { ok: true; kind: 'local'; commit: string; actualBase: string; baseMoved: boolean }
+  | { ok: true; kind: 'pull_request'; pr: PullRequestDTO }
+  | { ok: false; reason: string; conflicts: string[] };
+
+/** The approval side effect is intentionally one seam: MergeService validates the immutable snapshot, then delegates. */
+export interface MergeStrategy {
+  readonly name: MergeStrategyName;
+  validate(input: StrategyInput): Promise<string | null>;
+  execute(input: StrategyInput): Promise<StrategyResult>;
+}
+
 export class MergeService {
   constructor(private context: MergeContext) { }
+
+  private strategy(name: MergeStrategyName): MergeStrategy {
+    const { git, pullRequests, store } = this.context.deps;
+    if (name === 'local') return {
+      name,
+      validate: async ({ gate, lead, leadHead }) => await git.isAncestor(lead.cwd, gate.snapshot!.leadHead, leadHead)
+        ? null : 'the lead branch diverged from the reviewed head',
+      execute: async ({ gate, worker, lead, leadHead }) => {
+        const snapshot = gate.snapshot!;
+        try {
+          const result = await git.merge(lead.cwd, snapshot.workerHead, `coagent: merge ${worker.branch} (${worker.role} ${worker.id})`, leadHead);
+          return result.ok ? { ...result, kind: 'local' as const } : result;
+        }
+        catch (e) { return { ok: false, reason: (e as Error).message.split('\n')[0] || 'git merge failed', conflicts: [] }; }
+      },
+    };
+    return {
+      name,
+      validate: async () => null,
+      execute: async ({ gate, worker, lead }) => {
+        const snapshot = gate.snapshot!;
+        const review = gate.snapshot?.reviews?.at(-1);
+        const summary = worker.result?.trim() || `Changes from ${worker.id}`;
+        const title = summary.split('\n')[0].slice(0, 120);
+        const verdict = review ? `Review round ${review.round}: ${review.verdict ?? review.status}` : 'Review: skipped by the lead';
+        const body = `${summary}\n\n${verdict}\n\nReviewed commit: ${snapshot.workerHead}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`;
+        try {
+          const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead,
+            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id });
+          store.savePullRequest(pr);
+          return { ok: true, kind: 'pull_request', pr };
+        } catch (e) { return { ok: false, reason: (e as Error).message, conflicts: [] }; }
+      },
+    };
+  }
 
   async decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO> {
     const { store, git } = this.context.deps;
@@ -32,12 +80,14 @@ export class MergeService {
         : `The user REJECTED your plan (gate #${gate.id}).${fb}\n\nRevise it and call submit_plan again.`, gate.id);
     } else {
       const workerId = gate.subjectAgent!;
+      const leadAgent = store.agent(lead)!;
       if (!approve) {
-        if (!store.decideGate(gate.id, 'rejected', comment)) already();
-        store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: workerId, status: 'rejected', comment });
-        store.addMessage(run.id, null, lead, 'gate', `The user REJECTED merging ${workerId} (gate #${gate.id}).${fb}`, gate.id);
+        await this.withLeadRepo(leadAgent, async () => {
+          if (!store.decideGate(gate.id, 'rejected', comment)) already();
+          store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: workerId, status: 'rejected', comment });
+          store.addMessage(run.id, null, lead, 'gate', `The user REJECTED merging ${workerId} (gate #${gate.id}).${fb}`, gate.id);
+        });
       } else {
-        const leadAgent = store.agent(lead)!;
         const expire = (reason: string) => {
           if (!store.decideGate(gate.id, 'expired', comment)) return; // decided meanwhile: that decision stands
           store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: workerId, status: 'expired', reason, comment });
@@ -66,27 +116,24 @@ export class MergeService {
           try { workerHead = await git.resolve(leadAgent.cwd, w.branch); } catch { expire('the worker branch or worktree is missing'); return; }
           const leadHead = await git.head(leadAgent.cwd);
           if (workerHead !== snapshot.workerHead) { expire('the worker branch moved after review'); return; }
-          if (!(await git.isAncestor(leadAgent.cwd, snapshot.leadHead, leadHead))) {
-            expire('the lead branch diverged from the reviewed head'); return;
-          }
-          // The gate stays pending while git merges (every competing decision waits for this lock). It is approved
-          // only if the merge landed; a merge that fails or throws leaves it 'failed', and the lead is told either way.
-          let res: Awaited<ReturnType<typeof git.merge>>;
-          try {
-            store.assertOwner();
-            res = await git.merge(leadAgent.cwd, snapshot.workerHead, `coagent: merge ${w.branch} (${w.role} ${w.id})`, leadHead);
-          } catch (e) {
-            res = { ok: false, reason: (e as Error).message.split('\n')[0] || 'git merge failed', conflicts: [] };
-          }
+          const strategyName = gate.mergeStrategy ?? run.mergeStrategy ?? 'local';
+          const strategy = this.strategy(strategyName);
+          const input = { gate, worker: w, lead: leadAgent, leadHead, comment };
+          const invalid = await strategy.validate(input);
+          if (invalid) { expire(invalid); return; }
+          store.assertOwner();
+          const res = await strategy.execute(input);
           const status = res.ok ? 'approved' : 'failed';
           if (!store.decideGate(gate.id, status, comment)) this.context.log('merge gate decided while merging', { runId: run.id, gate: gate.id });
           store.addEvent(run.id, null, 'gate_decided', res.ok
             ? { gate: gate.id, kind: 'merge', subject: w.id, status, comment }
             : { gate: gate.id, kind: 'merge', subject: w.id, status, reason: res.reason, comment });
           store.addEvent(run.id, w.id, 'merge', res.ok
-            ? { ok: true, commit: res.commit, branch: w.branch, snapshot: snapshot.workerHead, baseMoved: res.baseMoved, actualBase: res.actualBase }
+            ? res.kind === 'local'
+              ? { ok: true, strategy: strategyName, commit: res.commit, branch: w.branch, snapshot: snapshot.workerHead, baseMoved: res.baseMoved, actualBase: res.actualBase }
+              : { ok: true, strategy: strategyName, pr: res.pr.url, number: res.pr.number, branch: w.branch, snapshot: snapshot.workerHead }
             : { ok: false, reason: res.reason, conflicts: res.conflicts, branch: w.branch, snapshot: snapshot.workerHead });
-          if (res.ok) {
+          if (res.ok && res.kind === 'local') {
             let removed = true;
             store.transaction(() => {
               store.updateAgent(w.id, { status: 'merged' });
@@ -103,11 +150,15 @@ export class MergeService {
             store.addMessage(run.id, null, lead, 'gate',
               `The user approved the merge of ${w.id}; merged reviewed commit ${snapshot.workerHead.slice(0, 10)} as ${res.commit.slice(0, 10)}. `
               + `${removed ? 'Its worktree was removed' : 'Its worktree was kept because cleanup failed'}; the branch is kept.${raceWarning}${fb}`, gate.id);
+          } else if (res.ok) {
+            store.addMessage(run.id, null, lead, 'gate',
+              `The user approved publishing ${w.id}; PR #${res.pr.number} is open at ${res.pr.url}. `
+              + `Reviewed commit ${res.pr.headSha.slice(0, 10)} targets ${res.pr.base}. It will not be merged automatically; call pr_status to refresh checks and merged state.${fb}`, gate.id);
           } else {
             store.addMessage(run.id, null, lead, 'gate',
-              `The user approved merging ${w.id}, but the merge FAILED: ${res.reason}.`
+              `The user approved ${strategyName === 'pull_request' ? 'publishing a PR for' : 'the merge of'} ${w.id}, but the ${strategyName === 'pull_request' ? 'PR publication' : 'merge'} FAILED: ${res.reason}.`
               + (res.conflicts.length ? `\nConflicting files:\n${res.conflicts.map((f) => `- ${f}`).join('\n')}` : '')
-              + `\nThe merge was aborted; nothing changed. Resolve it (e.g. send ${w.id} rework to rebase onto your branch, `
+              + `\n${strategyName === 'pull_request' ? 'No PR database state was recorded' : 'The merge was aborted; nothing changed'}. Resolve it (e.g. send ${w.id} rework to rebase onto your branch, `
               + `or merge ${w.branch} yourself), then request_merge again.${fb}`, gate.id);
           }
         });
@@ -121,6 +172,38 @@ export class MergeService {
     const gate = this.context.deps.store.gate(gateId) ?? fail(`No gate #${gateId}`);
     const patch = this.context.deps.store.gatePatch(gateId) ?? fail(`Gate #${gateId} has no code snapshot.`);
     return { gate: gate.id, diff: patch.diff, truncated: patch.diffTruncated };
+  }
+
+  async prStatus(workerId: string): Promise<PullRequestDTO> {
+    const { store, git, pullRequests } = this.context.deps;
+    const worker = store.agent(workerId) ?? fail(`No worker ${workerId}`);
+    const run = store.run(worker.runId)!;
+    const lead = store.agent(run.leadAgentId)!;
+    const existing = store.pullRequest(workerId) ?? fail(`${workerId} has no published pull request.`);
+    const pr = await pullRequests!.status(lead.cwd, existing);
+    store.savePullRequest(pr);
+    if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged') await this.withLeadRepo(lead, async () => {
+      let current = store.agent(workerId);
+      const recorded = store.pullRequest(workerId);
+      if (!current || GONE.has(current.status) || !recorded || recorded.headSha !== pr.headSha) return;
+      if (this.context.workerInFlight(current.id) || store.pendingCount(current.id) > 0 || store.pendingGate(run.id, 'merge', current.id)) return;
+      if (!current.branch || await git.resolve(lead.cwd, current.branch).catch(() => null) !== pr.headSha) return;
+      // git.resolve yielded: a queued rework could have started meanwhile. Re-read immediately before the synchronous
+      // terminal transition; once status is merged, delivery refuses new work and queued messages are cancelled.
+      current = store.agent(workerId);
+      if (!current || GONE.has(current.status) || this.context.workerInFlight(current.id) || store.pendingCount(current.id) > 0
+        || store.pendingGate(run.id, 'merge', current.id) || current.branch !== worker.branch) return;
+      store.transaction(() => { store.updateAgent(current.id, { status: 'merged' }); store.cancelQueued(current.id); });
+      let removed = false;
+      if (current.worktreePath) {
+        removed = await git.removeWorktree(current.worktreePath).then(() => true).catch((e) => {
+          this.context.log('worktree remove failed after remote merge', { runId: run.id, agentId: current.id, error: e }); return false;
+        });
+        if (removed) store.updateAgent(current.id, { worktreePath: null });
+      }
+      store.addEvent(run.id, current.id, 'merge', { ok: true, strategy: 'pull_request', remoteMerged: true, pr: pr.url, number: pr.number });
+    });
+    return pr;
   }
 
   /** Runs `fn` under the process-wide lock of the lead's repository (no lock if that repository is gone). */

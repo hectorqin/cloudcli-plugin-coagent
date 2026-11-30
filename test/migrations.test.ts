@@ -59,6 +59,13 @@ describe('versioned schema migrations', () => {
     expect(acquireLeaseBeforeMigration(file, 'second', 202, 15_000, () => false, 1_002).acquired).toBe(true);
   });
 
+  it('does not back up a fresh database containing only the pre-migration lease table', () => {
+    const { dir, file } = tempFile();
+    expect(acquireLeaseBeforeMigration(file, 'first', 101, 15_000, () => true, 1_000).acquired).toBe(true);
+    new Store(file).close();
+    expect(fs.existsSync(path.join(dir, 'backups'))).toBe(false);
+  });
+
   it('atomically excludes a live owner and fences a stale owner after takeover', () => {
     const { file } = tempFile();
     const first = new Store(file);
@@ -67,6 +74,7 @@ describe('versioned schema migrations', () => {
     expect(second.acquireLease('two', 202, 15_000, () => true)).toMatchObject({ acquired: false, owner: 'one', pid: 101 });
     expect(second.acquireLease('two', 202, 15_000, () => false).acquired).toBe(true);
     expect(() => first.setJson('must-not-write', true)).toThrow(/lease lost/);
+    expect(() => first.setJson('still-must-not-write', true)).toThrow(/lease lost/);
     second.setJson('owner-write', true);
     second.releaseLease();
     first.close(); second.close();
@@ -77,19 +85,21 @@ describe('versioned schema migrations', () => {
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);
   });
 
-  it('upgrades v9 to the v10 lease/operations schema and preserves data', () => {
+  it('upgrades v10 to the v11 lease/operations schema and preserves C10 data', () => {
     const { dir, file } = tempFile();
     new Store(file).close();
     const old = new DatabaseSync(file);
-    old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 9');
-    old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v9-data', 'preserved');
-    expect(pendingMigrations(old)).toEqual(['v10: broker ownership lease and persisted operations']);
+    old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 10');
+    old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v10-data', 'preserved');
+    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations']);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(10);
-    expect(db.prepare("SELECT v FROM kv WHERE k='v9-data'").get()).toEqual({ v: 'preserved' });
+    expect(userVersion(db)).toBe(11);
+    expect(db.prepare("SELECT v FROM kv WHERE k='v10-data'").get()).toEqual({ v: 'preserved' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pull_requests'").get())
+      .toEqual({ name: 'pull_requests' });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name IN ('broker_lease','operations') ORDER BY name").all())
       .toEqual([{ name: 'broker_lease' }, { name: 'operations' }]);
     expect(pendingMigrations(db)).toEqual([]);
@@ -107,13 +117,14 @@ describe('versioned schema migrations', () => {
     old.exec('DROP TABLE operations; DROP TABLE broker_lease; PRAGMA user_version = 8');
     old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v8-data', 'preserved');
     expect(pendingMigrations(old)).toEqual([
-      'v9: structured worker review rounds', 'v10: broker ownership lease and persisted operations',
+      'v9: structured worker review rounds', 'v10: pull request merge strategy',
+      'v11: broker ownership lease and persisted operations',
     ]);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(10);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare("SELECT v FROM kv WHERE k='v8-data'").get()).toEqual({ v: 'preserved' });
     expect((db.prepare('PRAGMA table_info(reviews)').all() as { name: string }[]).map((x) => x.name)).toEqual(expect.arrayContaining([
       'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict', 'findings', 'worker_head',
@@ -124,6 +135,29 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(db)).toEqual([]);
     db.close();
     expect(fs.readdirSync(path.join(dir, 'backups'))).toHaveLength(1);
+  });
+
+  it('upgrades v9 with run/gate strategies and pull request metadata', () => {
+    const { file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE pull_requests');
+    old.exec('ALTER TABLE runs DROP COLUMN merge_strategy');
+    old.exec('ALTER TABLE gates DROP COLUMN merge_strategy');
+    old.exec('PRAGMA user_version = 9');
+    expect(pendingMigrations(old)).toEqual([
+      'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
+    ]);
+    old.close();
+    const store = new Store(file);
+    store.createRun('r-pr', 'lead-pr', '/repo');
+    expect(store.run('r-pr')!.mergeStrategy).toBe('local');
+    store.close();
+    const db = new DatabaseSync(file, { readOnly: true });
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
+    expect((db.prepare('PRAGMA table_info(pull_requests)').all() as { name: string }[]).map((x) => x.name))
+      .toEqual(expect.arrayContaining(['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'checks']));
+    db.close();
   });
 
   it.each([1, 2, 3, 4, 5, 6])('upgrades the historical v%i shape, preserves data, and is idempotent', (version) => {
@@ -163,7 +197,7 @@ describe('versioned schema migrations', () => {
 
     new Store(file).close();
     const upgraded = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(upgraded)).toBe(10);
+    expect(userVersion(upgraded)).toBe(SCHEMA_VERSION);
     expect((upgraded.prepare('PRAGMA table_info(agents)').all() as { name: string }[]).map((x) => x.name))
       .toEqual(expect.arrayContaining(['result_details', 'result_files', 'result_verification', 'result_open_issues']));
     expect(upgraded.prepare("SELECT result FROM agents WHERE id = 'lead'").get()).toEqual({ result: 'existing summary' });

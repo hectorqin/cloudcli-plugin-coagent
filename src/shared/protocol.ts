@@ -13,6 +13,7 @@ export type ToolName =
   | 'request_review'
   | 'report_review'
   | 'request_merge'
+  | 'pr_status'
   | 'list_agents'
   | 'wait_for_agents'
   | 'end_agent'
@@ -48,6 +49,7 @@ export interface ToolResponse {
 }
 
 export type RunStatus = 'active' | 'ended';
+export type MergeStrategyName = 'local' | 'pull_request';
 export type PlanStatus = 'none' | 'pending' | 'approved' | 'rejected';
 /**
  * `interrupted`: the broker restarted while this worker had a turn open (or the user cancelled its auto-resume); the
@@ -129,6 +131,7 @@ export interface RunDTO {
   /** endRun has started on this active run: nothing new may start in it. */
   ending?: boolean;
   planStatus: PlanStatus;
+  mergeStrategy?: MergeStrategyName;
   createdAt: string;
   /** Totals over every turn the broker ran in this run (lead and workers). */
   usage: RunUsageDTO;
@@ -190,6 +193,21 @@ export interface AgentDTO {
   /** Most recent things the agent did in turns the broker ran (newest last; in memory only). */
   activity: { ts: string; text: string }[];
   usage: AgentUsageDTO;
+  pullRequest?: PullRequestDTO | null;
+}
+
+export interface PullRequestDTO {
+  workerId: string;
+  remote: string;
+  url: string;
+  number: number;
+  headSha: string;
+  base: string;
+  state: string | null;
+  mergeable: string | null;
+  mergeStateStatus: string | null;
+  checks: unknown[];
+  checkedAt: string | null;
 }
 
 export interface MessageDTO {
@@ -217,6 +235,7 @@ export interface GateDTO {
   comment: string | null;
   createdAt: string;
   snapshot: MergeSnapshot | null;
+  mergeStrategy?: MergeStrategyName | null;
 }
 
 export type EventType =

@@ -4,12 +4,14 @@ import type { GitOps } from './git.js';
 import type { Prompts } from './prompts.js';
 import type { RuntimeState } from './runtime.js';
 import type { Store } from './store.js';
+import type { PullRequestService } from './pull-request.js';
 
 export interface FeatureDeps {
   store: Store;
   cloudcli: CloudCli;
   git: GitOps;
   prompts: Prompts;
+  pullRequests?: PullRequestService;
   setupInfo?: () => Record<string, string>;
 }
 

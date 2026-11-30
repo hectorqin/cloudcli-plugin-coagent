@@ -8,6 +8,7 @@ import { Broker, ENDING_RETRY_MS, MAX_WORKERS, isTestPath } from '../src/broker/
 import { HttpCloudCli, type CloudCli, type SendInput, type SendResult, type SessionInfo } from '../src/broker/cloudcli.js';
 import { Git } from '../src/broker/git.js';
 import { filePrompts } from '../src/broker/prompts.js';
+import { PullRequestService } from '../src/broker/pull-request.js';
 import { MIGRATIONS, pendingMigrations, Store } from '../src/broker/store.js';
 import type { AgentDTO, Caller, ToolName } from '../src/shared/protocol.js';
 import { CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget } from './fixtures/usage.js';
@@ -161,6 +162,11 @@ describe('identity and promotion', () => {
     expect(run.planStatus).toBe('pending');
     const lead = store.agent(run.leadAgentId)!;
     expect(lead).toMatchObject({ role: 'lead', appSessionId: 'lead-app', cwd: repo, providerSessionId: 'lead-prov' });
+  });
+
+  it('stores an optional run-level merge strategy on submit_plan', async () => {
+    expect((await call('submit_plan', { plan: 'p', merge_strategy: 'pull_request' })).ok).toBe(true);
+    expect(store.runs()[0].mergeStrategy).toBe('pull_request');
   });
 
   it('refuses to promote a session CloudCLI does not know', async () => {
@@ -471,6 +477,42 @@ describe('timeline events', () => {
 });
 
 describe('merge gate', () => {
+  it('publishes a reviewed snapshot through the PR strategy and marks it merged on status refresh', async () => {
+    let remoteState = 'OPEN';
+    const fake = {
+      publish: async (input: { workerId: string; headSha: string }) => ({ workerId: input.workerId, remote: 'origin',
+        url: 'https://example.test/pull/12', number: 12, headSha: input.headSha, base: 'main', state: 'OPEN',
+        mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', checks: [], checkedAt: new Date(clock).toISOString() }),
+      status: async (_cwd: string, pr: any) => ({ ...pr, state: remoteState, checkedAt: new Date(clock + 1).toISOString() }),
+    } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+    const run = await startApprovedRun();
+    expect(run.mergeStrategy).toBe('local');
+    const w = await spawn('coder');
+    fs.writeFileSync(path.join(w.worktreePath!, 'pr.txt'), 'publish me\n');
+    const opened = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request', skip_review: true, reason: 'fixture' });
+    expect(opened.gate?.title).toMatch(/Publish PR/);
+    const gate = store.gates(w.runId).find((g) => g.kind === 'merge')!;
+    expect(gate.mergeStrategy).toBe('pull_request');
+    await broker.decideGate(gate.id, true, null);
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 12, headSha: gate.snapshot!.workerHead, base: 'main' });
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    expect(fs.existsSync(w.worktreePath!)).toBe(true);
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'local', skip_review: true, reason: 'fixture' })).text)
+      .toMatch(/already has open PR #12/);
+    remoteState = 'MERGED';
+    store.busy.add(w.id); // a rework turn started after publication; remote status must not delete its worktree
+    let status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
+    expect(status.ok, status.text).toBe(true);
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    expect(fs.existsSync(w.worktreePath!)).toBe(true);
+    store.busy.delete(w.id);
+    status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
+    expect(status.ok, status.text).toBe(true);
+    expect(store.agent(w.id)!.status).toBe('merged');
+    expect(fs.existsSync(w.worktreePath!)).toBe(false);
+  });
+
   it('commits leftovers at request time, records the snapshot, and merges its exact SHA', async () => {
     await startApprovedRun();
     const w = await spawn('coder');
@@ -1095,6 +1137,18 @@ describe('crash recovery', () => {
     broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock });
     return broker;
   }
+
+  it('cleans up a newly created worktree when persisting its created operation state fails', async () => {
+    await startApprovedRun();
+    const before = sh(repo, 'worktree', 'list', '--porcelain');
+    store.setOperationState = () => { throw new Error('injected operation state failure'); };
+    const result = await call('spawn_agent', { role: 'coder', task: 'must not leak' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/Could not persist the new coder worktree/);
+    expect(sh(repo, 'worktree', 'list', '--porcelain')).toBe(before);
+    expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toEqual([]);
+    expect(store.pendingOperations()).toEqual([]);
+  });
 
   it('compensates a persisted writable spawn that died after worktree creation but before its agent row', async () => {
     const run = await startApprovedRun();
@@ -2825,6 +2879,7 @@ describe('handoff_agent (Q42)', () => {
     // The old worktree is untouched, including its index.
     expect(sh(wt, 'status', '--porcelain')).toBe(oldStatus);
     expect(store.agent(old.id)).toMatchObject({ status: 'ended', worktreePath: wt, resumeAt: null });
+    expect(store.pendingOperations()).toEqual([]);
 
     const ev = store.events(run.id);
     expect(ev.find((e) => e.type === 'handoff')).toMatchObject({ agentId: old.id, data: { from: old.id, to: id, provider: 'codex' } });
