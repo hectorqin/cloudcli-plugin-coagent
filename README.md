@@ -55,6 +55,9 @@ risk being killed mid-copy, and the error says what to do: copy `~/.cloudcli-coa
 when used. (`COAGENT_SKIP_BACKUP=1` does the same when you start `dist/server.js` yourself; CloudCLI does not pass
 custom environment variables to plugins.)
 
+The MCP shim waits up to 60 seconds for the broker to respawn after a restart. Set `COAGENT_BROKER_RETRY_MS` on the
+shim process to change that limit in milliseconds; this is mainly useful for tests and manually launched shims.
+
 CoAgent writes the following user-level state:
 
 - `~/.claude.json`: `mcpServers.coagent`, managed through `claude mcp add-json -s user` / `claude mcp remove -s user`.

@@ -18,6 +18,30 @@ const POLL_MS = 2500;
 const WAIT_LIMIT_MS = 30 * 60 * 1000;
 const GATE_LIMIT_MS = 100 * 60 * 1000;
 const HEARTBEAT_MS = 60 * 1000;
+const RETRY_INITIAL_MS = 500;
+const RETRY_MAX_MS = 5000;
+const DEFAULT_BROKER_RETRY_LIMIT_MS = 60 * 1000;
+
+const configuredRetryLimit = Number(process.env.COAGENT_BROKER_RETRY_MS);
+export const BROKER_RETRY_LIMIT_MS = Number.isFinite(configuredRetryLimit) && configuredRetryLimit >= 0
+  ? configuredRetryLimit
+  : DEFAULT_BROKER_RETRY_LIMIT_MS;
+
+type Extra = {
+  _meta?: Record<string, unknown>;
+  signal: AbortSignal;
+  sendNotification: (n: { method: 'notifications/progress'; params: Record<string, unknown> }) => Promise<void>;
+};
+
+interface CallOptions {
+  runtimeFile?: string;
+  retryLimitMs?: number;
+  retryInitialMs?: number;
+  retryMaxMs?: number;
+  signal?: AbortSignal;
+  fetchFn?: typeof fetch;
+  onRetry?: (message: string, elapsedMs: number) => void | Promise<void>;
+}
 
 export function protocolMismatch(protocol: number | undefined): string | null {
   const actual = protocol ?? PROTOCOL_VERSION; // pre-versioning runtimes speak protocol 1
@@ -38,25 +62,107 @@ export function callerFrom(env: NodeJS.ProcessEnv, meta: Record<string, unknown>
   return { provider: null, providerSessionId: null, cwd };
 }
 
-async function call(tool: ToolName, args: Record<string, unknown>, caller: Caller): Promise<ToolResponse> {
-  let rt: { port: number; token: string; protocol?: number; instance?: string };
+type RuntimeInfo = { port: number; token: string; protocol?: number; instance?: string };
+
+function readRuntime(file: string): RuntimeInfo | null {
   try {
-    rt = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8'));
-  } catch {
-    return { ok: false, text: 'CoAgent broker is not running. Enable the CoAgent plugin in CloudCLI.' };
-  }
-  const mismatch = protocolMismatch(rt.protocol);
-  if (mismatch) return { ok: false, text: mismatch };
-  try {
-    const res = await fetch(`http://127.0.0.1:${rt.port}/mcp/tool`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', 'x-coagent-token': rt.token, 'x-coagent-protocol': String(PROTOCOL_VERSION) },
-      body: JSON.stringify({ tool, args, caller }),
-    });
-    const body = (await res.json()) as ToolResponse | { error: string };
-    return 'text' in body ? body : { ok: false, text: `broker error: ${body.error}` };
-  } catch (e) {
-    return { ok: false, text: `CoAgent broker unreachable: ${(e as Error).message}` };
+    const value = JSON.parse(fs.readFileSync(file, 'utf8')) as Partial<RuntimeInfo>;
+    return Number.isInteger(value.port) && value.port! > 0 && value.port! <= 65535 && typeof value.token === 'string' && value.token
+      ? value as RuntimeInfo
+      : null;
+  } catch { return null; }
+}
+
+/** Only connection-establishment failures are safe to repeat for non-idempotent tools. */
+export function retryableConnectError(error: unknown): boolean {
+  const cause = error && typeof error === 'object' && 'cause' in error ? (error as { cause?: unknown }).cause : error;
+  const code = cause && typeof cause === 'object' && 'code' in cause ? String((cause as { code?: unknown }).code) : '';
+  return new Set([
+    'ECONNREFUSED', 'ENOTFOUND', 'EAI_AGAIN', 'EHOSTUNREACH', 'ENETUNREACH', 'EADDRNOTAVAIL',
+    'UND_ERR_CONNECT_TIMEOUT',
+  ]).has(code);
+}
+
+const aborted = (signal?: AbortSignal) => signal?.aborted === true;
+const abortText = (): ToolResponse => ({ ok: false, text: 'CoAgent broker call cancelled.' });
+
+async function retryDelay(ms: number, signal?: AbortSignal): Promise<boolean> {
+  if (aborted(signal)) return false;
+  return new Promise((resolve) => {
+    const done = (value: boolean) => { signal?.removeEventListener('abort', onAbort); resolve(value); };
+    const timer = setTimeout(() => done(true), ms);
+    const onAbort = () => { clearTimeout(timer); done(false); };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function waitedMessage(elapsedMs: number, reason: string): ToolResponse {
+  const seconds = Math.max(0, elapsedMs / 1000);
+  const waited = seconds >= 10 ? seconds.toFixed(0) : seconds.toFixed(1).replace(/\.0$/, '');
+  const enableHint = reason === 'runtime file is missing or invalid'
+    ? ' Enable the CoAgent plugin in CloudCLI if it is disabled.'
+    : '';
+  return {
+    ok: false,
+    text: `CoAgent broker unavailable after waiting ${waited} s (${reason}).${enableHint} Open the CoAgent tab to respawn the broker, then try again.`,
+  };
+}
+
+/** Forward one tool call, re-reading runtime.json while a restarting broker is not yet reachable. */
+export async function call(
+  tool: ToolName, args: Record<string, unknown>, caller: Caller, options: CallOptions = {},
+): Promise<ToolResponse> {
+  const runtimeFile = options.runtimeFile ?? RUNTIME_FILE;
+  const retryLimitMs = options.retryLimitMs ?? BROKER_RETRY_LIMIT_MS;
+  const initialMs = options.retryInitialMs ?? RETRY_INITIAL_MS;
+  const maxMs = options.retryMaxMs ?? RETRY_MAX_MS;
+  const fetchFn = options.fetchFn ?? fetch;
+  const started = Date.now();
+  let delayMs = initialMs;
+  let lastReason = 'runtime file is missing or invalid';
+
+  for (;;) {
+    if (aborted(options.signal)) return abortText();
+    const rt = readRuntime(runtimeFile);
+    if (rt) {
+      const mismatch = protocolMismatch(rt.protocol);
+      if (mismatch) return { ok: false, text: mismatch };
+      let res: Response | null = null;
+      try {
+        res = await fetchFn(`http://127.0.0.1:${rt.port}/mcp/tool`, {
+          method: 'POST', signal: options.signal,
+          headers: { 'content-type': 'application/json', 'x-coagent-token': rt.token, 'x-coagent-protocol': String(PROTOCOL_VERSION) },
+          body: JSON.stringify({ tool, args, caller }),
+        });
+      } catch (error) {
+        if (aborted(options.signal) || (error instanceof Error && error.name === 'AbortError')) return abortText();
+        if (!retryableConnectError(error)) {
+          return { ok: false, text: `CoAgent broker connection failed and was not retried because delivery may have begun: ${(error as Error).message}` };
+        }
+        lastReason = `connection failed: ${(error as Error).message}`;
+      }
+      if (res) {
+        if (res.status === 401 || res.status === 403) {
+          // The runtime file can briefly describe the old broker. Authentication fails before tool dispatch.
+          lastReason = `broker rejected stale credentials (${res.status})`;
+        } else {
+          try {
+            const body = (await res.json()) as ToolResponse | { error: string };
+            return 'text' in body ? body : { ok: false, text: `broker error: ${body.error}` };
+          } catch (error) {
+            // A response proves the request reached the broker, so repeating it could duplicate a mutation.
+            return { ok: false, text: `CoAgent broker returned an invalid response: ${(error as Error).message}` };
+          }
+        }
+      }
+    }
+
+    const elapsed = Date.now() - started;
+    if (elapsed >= retryLimitMs) return waitedMessage(elapsed, lastReason);
+    await options.onRetry?.(lastReason, elapsed);
+    const waitMs = Math.min(delayMs, maxMs, retryLimitMs - elapsed);
+    if (!await retryDelay(waitMs, options.signal)) return abortText();
+    delayMs = Math.min(maxMs, Math.max(initialMs, delayMs * 2));
   }
 }
 
@@ -66,35 +172,52 @@ const sleep = (ms: number, signal: AbortSignal) => new Promise<void>((resolve) =
   signal.addEventListener('abort', () => { clearTimeout(t); resolve(); }, { once: true });
 });
 
-type Extra = {
-  _meta?: Record<string, unknown>;
-  signal: AbortSignal;
-  sendNotification: (n: { method: 'notifications/progress'; params: Record<string, unknown> }) => Promise<void>;
-};
+interface ProgressState { token: unknown; value: number }
+
+function createProgressState(extra: Extra): ProgressState {
+  return { token: extra._meta?.progressToken, value: 0 };
+}
+
+async function sendProgress(extra: Extra, state: ProgressState, message: string) {
+  if (state.token === undefined) return;
+  await extra.sendNotification({
+    method: 'notifications/progress',
+    params: { progressToken: state.token, progress: ++state.value, message },
+  }).catch(() => undefined);
+}
+
+function callOptions(
+  extra: Extra, progress: ProgressState, signal: AbortSignal = extra.signal, overrides: CallOptions = {},
+): CallOptions {
+  return {
+    ...overrides,
+    signal,
+    onRetry: progress.token === undefined ? undefined : (reason, elapsedMs) => sendProgress(extra, progress,
+      `Waiting for the CoAgent broker to restart (${Math.round(elapsedMs / 1000)} s): ${reason}`),
+  };
+}
 
 /** Keeps the call open while the broker says `pending`, reporting progress (which also keeps idle timeouts away). */
-async function pollUntilDone(
+export async function pollUntilDone(
   tool: ToolName, args: Record<string, unknown>, caller: Caller, extra: Extra, limitMs: number, signal: AbortSignal = extra.signal,
+  progress: ProgressState = createProgressState(extra), testing: { pollMs?: number; callOptions?: CallOptions } = {},
 ) {
   const started = Date.now();
-  const token = extra._meta?.progressToken;
   let lastProgress = '';
   let lastSent = 0;
-  let step = 0;
   for (;;) {
-    const res = await call(tool, args, caller);
+    const res = await call(tool, args, caller, callOptions(extra, progress, signal, testing.callOptions));
     if (!res.pending || signal.aborted) return res;
-    if (Date.now() - started > limitMs) return call(tool, { ...args, give_up: true }, caller);
+    if (Date.now() - started > limitMs) {
+      return call(tool, { ...args, give_up: true }, caller, callOptions(extra, progress, signal, testing.callOptions));
+    }
     const now = Date.now();
-    if (token !== undefined && (res.progress !== lastProgress || now - lastSent > HEARTBEAT_MS)) {
+    if (progress.token !== undefined && (res.progress !== lastProgress || now - lastSent > HEARTBEAT_MS)) {
       lastProgress = res.progress ?? '';
       lastSent = now;
-      await extra.sendNotification({
-        method: 'notifications/progress',
-        params: { progressToken: token, progress: ++step, message: res.progress ?? res.text },
-      }).catch(() => undefined);
+      await sendProgress(extra, progress, res.progress ?? res.text);
     }
-    await sleep(POLL_MS, signal);
+    await sleep(testing.pollMs ?? POLL_MS, signal);
   }
 }
 
@@ -111,7 +234,7 @@ const DECISION_SCHEMA = {
  * Asks the user inside the lead's own chat (MCP elicitation), while also watching the broker so a decision made in
  * the CoAgent tab wins too. Falls back to the asynchronous gate when the client cannot show the form.
  */
-async function decideInline(server: McpServer, opened: ToolResponse, caller: Caller, extra: Extra) {
+async function decideInline(server: McpServer, opened: ToolResponse, caller: Caller, extra: Extra, progress: ProgressState) {
   const gate = opened.gate!;
   const files = gate.snapshot?.files ?? [];
   const fileSummary = files.length ? `\n\nFiles (${files.length}):\n${files.slice(0, 30).map((f) => {
@@ -129,7 +252,7 @@ async function decideInline(server: McpServer, opened: ToolResponse, caller: Cal
     { message: `${gate.title}\n\n${gate.body}${fileSummary}`, requestedSchema: DECISION_SCHEMA },
     { signal: formAbort.signal, timeout: GATE_LIMIT_MS },
   ).then((r) => ({ from: 'form' as const, r }), () => ({ from: 'form' as const, r: null }));
-  const watch = pollUntilDone('gate_wait', { gate: gate.id }, caller, extra, GATE_LIMIT_MS, watchAbort.signal)
+  const watch = pollUntilDone('gate_wait', { gate: gate.id }, caller, extra, GATE_LIMIT_MS, watchAbort.signal, progress)
     .then((r) => ({ from: 'tab' as const, r }));
 
   const first = await Promise.race([form, watch]);
@@ -147,7 +270,7 @@ async function decideInline(server: McpServer, opened: ToolResponse, caller: Cal
   const content = (answer.content ?? {}) as Record<string, unknown>;
   const decided = await call('gate_decide', {
     gate: gate.id, approve: content.decision === 'approve', comment: typeof content.comment === 'string' ? content.comment : '',
-  }, caller);
+  }, caller, callOptions(extra, progress));
   return reply({ ok: decided.ok, text: prefix + decided.text });
 }
 
@@ -286,13 +409,16 @@ async function main() {
       const extra = rawExtra as unknown as Extra;
       const args = rawArgs as Record<string, unknown>;
       const caller = callerFrom(process.env, extra._meta, process.cwd());
+      const progress = createProgressState(extra);
 
-      if (t.name === 'wait_for_agents') return reply(await pollUntilDone(t.name, args, caller, extra, WAIT_LIMIT_MS));
+      if (t.name === 'wait_for_agents') {
+        return reply(await pollUntilDone(t.name, args, caller, extra, WAIT_LIMIT_MS, extra.signal, progress));
+      }
 
-      const res = await call(t.name, args, caller);
+      const res = await call(t.name, args, caller, callOptions(extra, progress));
       // Inline approval only for Claude: CloudCLI bridges Claude's elicitation to the chat, not Codex's.
       const canAsk = !!server.server.getClientCapabilities()?.elicitation && caller.provider === 'claude';
-      if (res.ok && res.gate && canAsk) return decideInline(server, res, caller, extra);
+      if (res.ok && res.gate && canAsk) return decideInline(server, res, caller, extra, progress);
       return reply(res);
     });
   }

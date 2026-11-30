@@ -360,6 +360,18 @@ describe('hermetic CloudCLI chain', () => {
     await stopBroker(second);
   });
 
+  test('a shim tool call survives a broker restart in progress', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    await createRun(fixture);
+    await stopBroker(fixture.broker, 'SIGKILL');
+
+    const pendingCall = leadCall(fixture, 'list_agents', {});
+    await sleep(700);
+    fixture.broker = await startBroker(fixture);
+
+    await expect(pendingCall).resolves.toMatch(/lead/i);
+  });
+
   test('a 409 busy response retries the delivery exactly once', async () => {
     const fixture = await makeFixture(async (turn, host) => {
       const id = turn.session.agentId;

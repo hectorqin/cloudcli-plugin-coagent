@@ -5,6 +5,8 @@ export interface RuntimeState {
   leases: Map<string, number>;
   /** Leads currently inside wait_for_agents (for the timeline). */
   waiting: Set<string>;
+  /** Whether a wait had at least one unfinished target at its first poll. */
+  waitHadUnfinished: Map<string, boolean>;
   inflight: Set<Promise<unknown>>;
   /** Message ids carried by the turn this process is running for an agent. */
   dispatches: Map<string, number[]>;
@@ -25,7 +27,8 @@ export interface RuntimeState {
 
 export function createRuntimeState(): RuntimeState {
   return {
-    backoff: new Map(), leases: new Map(), waiting: new Set(), inflight: new Set(), dispatches: new Map(),
+    backoff: new Map(), leases: new Map(), waiting: new Set(), waitHadUnfinished: new Map(),
+    inflight: new Set(), dispatches: new Map(),
     detached: new Map(), openTurns: new Set(), checkingDetached: false,
     endRunsInProgress: new Map(), finishing: new Set(), handingOff: new Set(), reviewing: new Set(),
   };
