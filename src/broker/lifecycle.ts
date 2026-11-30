@@ -453,7 +453,10 @@ export class LifecycleService {
       store.endRun(run.id);
     });
     // A lead blocked in wait_for_agents stops waiting now; its next poll is told the run ended.
-    if (this.context.runtime.waiting.delete(run.leadAgentId)) store.addEvent(run.id, run.leadAgentId, 'wait_end', { reason: 'run_ended' });
+    if (this.context.runtime.waiting.delete(run.leadAgentId)) {
+      this.context.runtime.waitHadUnfinished.delete(run.leadAgentId);
+      store.addEvent(run.id, run.leadAgentId, 'wait_end', { reason: 'run_ended' });
+    }
     this.context.runtime.leases.delete(run.leadAgentId);
     return true;
   }
@@ -507,7 +510,10 @@ export class LifecycleService {
     if (!agent || !run || run.status === 'active' || run.leadAgentId !== agent.id) return null;
     const stop = 'Stop working on this run and END YOUR TURN.';
     if (req.tool === 'wait_for_agents') {
-      if (this.context.runtime.waiting.delete(agent.id)) store.addEvent(run.id, agent.id, 'wait_end', { reason: 'run_ended' });
+      if (this.context.runtime.waiting.delete(agent.id)) {
+        this.context.runtime.waitHadUnfinished.delete(agent.id);
+        store.addEvent(run.id, agent.id, 'wait_end', { reason: 'run_ended' });
+      }
       return `The user ended run ${run.id}; its workers no longer run. ${stop}`;
     }
     const gate = store.gate(Number(req.args.gate));

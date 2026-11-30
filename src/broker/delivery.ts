@@ -58,6 +58,7 @@ export class DeliveryService {
     for (const leadId of [...this.context.runtime.waiting]) {
       if (this.leased(leadId)) continue;
       this.context.runtime.waiting.delete(leadId);
+      this.context.runtime.waitHadUnfinished.delete(leadId);
       const lead = store.agent(leadId);
       if (lead) store.addEvent(lead.runId, leadId, 'wait_end', { reason: 'abandoned' });
     }
@@ -157,7 +158,9 @@ export class DeliveryService {
 
     if (!this.context.runtime.waiting.has(leadId)) {
       this.context.runtime.waiting.add(leadId);
-      store.addEvent(runId, leadId, 'wait_start', { mode, agents: [...ids] });
+      const hadUnfinished = targets.some((target) => !finished(target));
+      this.context.runtime.waitHadUnfinished.set(leadId, hadUnfinished);
+      store.addEvent(runId, leadId, 'wait_start', { mode, agents: [...ids], hadUnfinished });
     }
     this.holdLease(leadId);
 
@@ -174,10 +177,13 @@ export class DeliveryService {
     }
 
     this.context.runtime.waiting.delete(leadId);
+    const hadUnfinished = this.context.runtime.waitHadUnfinished.get(leadId) === true;
+    this.context.runtime.waitHadUnfinished.delete(leadId);
     this.context.runtime.leases.delete(leadId);
     // `agents` + `allFinished` let the tab notify "all targeted workers finished while the lead waited", once per wait.
     store.addEvent(runId, leadId, 'wait_end', {
-      mode, reason: a.give_up ? 'timeout' : urgent ? 'urgent' : 'done', agents: [...ids], allFinished: targets.length > 0 && allDone,
+      mode, reason: a.give_up ? 'timeout' : urgent ? 'urgent' : 'done', agents: [...ids],
+      allFinished: targets.length > 0 && hadUnfinished && allDone,
     });
     store.markDelivered(inbox.map((m) => m.id));
     const paused = targets.filter((t) => !store.busy.has(t.id) && t.status === 'paused');

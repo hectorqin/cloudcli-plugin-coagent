@@ -943,6 +943,20 @@ describe('wait_for_agents and batched results', () => {
     expect(types.at(-1)).toBe('wait_end');
     expect(store.events(run.id).at(-1)!.data).toMatchObject({ reason: 'done', agents: [w.id], allFinished: true });
   });
+
+  it('does not mark a wait as finished-during-wait when every target was already finished', async () => {
+    const run = await startApprovedRun();
+    const w = await spawnHeld();
+    await broker.handleTool({ tool: 'report_result', args: { summary: 'already done', agent_id: w.id }, caller: workerCaller(workerProv(w.id)) });
+    cc.holds.splice(0).forEach((release) => release());
+    await broker.settle();
+
+    const result = await wait({ agents: [w.id] });
+    expect(result.pending).toBeFalsy();
+    expect(store.events(run.id).at(-1)).toMatchObject({
+      type: 'wait_end', data: { reason: 'done', agents: [w.id], allFinished: false },
+    });
+  });
 });
 
 describe('inline gates (elicitation path)', () => {
