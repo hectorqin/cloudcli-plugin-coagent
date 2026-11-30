@@ -108,6 +108,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const notificationDeduper = new NotificationDeduper();
   let notificationsEnabled = loadNotificationOptIn(safeStorage());
   let versionChecks = true;
+  /** Session/run target that produced `state`; incremental cursors are valid only while this target is unchanged. */
+  let stateTarget: string | null = null;
   let lastHiddenPoll = 0;
   const expandedByRun = new Map<string, Record<string, boolean>>();
   const filters = { onlyActive: false, provider: '', role: '', text: '' };
@@ -139,8 +141,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const q = new URLSearchParams();
     if (ctx.session?.id) q.set('session', ctx.session.id);
     if (selectedRun) q.set('run', selectedRun);
+    const target = selectedRun ? `run:${selectedRun}` : `session:${ctx.session?.id ?? ''}`;
     const loadedRun = selectedRun ?? state?.current?.run.id;
-    if (loadedRun && loadedMessages.has(loadedRun)) {
+    if (versionChecks && target === stateTarget && loadedRun && loadedMessages.has(loadedRun)) {
       q.set('after_message', String(Math.max(...loadedMessages.get(loadedRun)!.keys(), 0)));
       q.set('after_event', String(Math.max(...loadedEvents.get(loadedRun)!.keys(), 0)));
     }
@@ -156,12 +159,26 @@ export function mount(container: HTMLElement, api: PluginAPI) {
             if (error) { error = ''; render(); }
             return;
           }
+          // The session now resolves to another run. Its first page must be the newest page, not an incremental
+          // request using ids from the run that happened to be displayed before it.
+          if (version.runId !== state.current?.run.id) {
+            q.delete('after_message');
+            q.delete('after_event');
+          }
         } catch {
           // Fall through to full state. A successful response below re-enables checks on a new broker.
           versionChecks = false;
+          q.delete('after_message');
+          q.delete('after_event');
         }
       }
-      const next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      let next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      if ((q.has('after_message') || q.has('after_event')) && next.current?.run.id !== loadedRun) {
+        q.delete('after_message');
+        q.delete('after_event');
+        next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      }
+      stateTarget = target;
       versionChecks = typeof next.revision === 'string';
       error = '';
       const json = JSON.stringify(next);
@@ -169,14 +186,16 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       state = next;
       if (next.current) {
         const id = next.current.run.id;
-        const messages = loadedMessages.get(id) ?? new Map<number, MessageDTO>();
-        const events = loadedEvents.get(id) ?? new Map<number, EventDTO>();
-        const first = !loadedMessages.has(id);
+        const incremental = q.has('after_message') || q.has('after_event');
+        // A cursor-free response is the broker's newest page. Replace any partial cache for this run so an older
+        // visit cannot leave a gap between cached rows and the new page; paging back starts at this page's boundary.
+        const messages = incremental ? loadedMessages.get(id) ?? new Map<number, MessageDTO>() : new Map<number, MessageDTO>();
+        const events = incremental ? loadedEvents.get(id) ?? new Map<number, EventDTO>() : new Map<number, EventDTO>();
         for (const message of next.current.messages) messages.set(message.id, message);
         for (const event of next.current.events) events.set(event.id, event);
         loadedMessages.set(id, messages);
         loadedEvents.set(id, events);
-        if (first) {
+        if (!incremental) {
           moreOlderMessages.set(id, next.history?.beforeMessage != null);
           moreOlderEvents.set(id, next.history?.beforeEvent != null);
         }
@@ -364,8 +383,17 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       const target = cleanupTarget(a, afterEnd);
       return target?.kind === 'project' ? typeof api.archiveProject === 'function' : !!target && typeof api.archiveSession === 'function';
     });
+    const stoppedWorkers = d.agents.filter((a) => a.id !== d.run.leadAgentId && !['reported', 'merged', 'ended'].includes(a.status));
+    const pausedWorkers = stoppedWorkers.some((a) => a.status === 'paused');
+    const stoppedWorkerList = stoppedWorkers.length ? `<div data-ending-workers>
+      <div class="err"><b>Ending the run stops these workers${pausedWorkers ? '; paused workers will NOT auto-resume' : ''}.</b></div>
+      ${stoppedWorkers.map((a) => `<div class="row" data-ending-worker="${esc(a.id)}">
+        <b>${esc(a.id)}</b><span>${esc(a.role)} · ${esc(a.provider)}</span><span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
+        ${a.status === 'paused' && a.resumeAt ? `<span class="sub">auto-resume scheduled for ${esc(utcClock(a.resumeAt))}</span>` : ''}
+      </div>`).join('')}</div>` : '';
     const endPanel = !controlsLocked(d.run) && isLead && endPanelRun === d.run.id ? `<div class="card" style="margin:0 16px 8px"><b>End run ${esc(d.run.id)}</b>
       <div class="sub">Choose cleanup to run after the collaboration ends.</div>
+      ${stoppedWorkerList}
       ${d.agents.some((a) => a.worktreePath && a.status !== 'merged') ? '<label><input style="width:auto" type="checkbox" data-end-option="worktrees"> Delete unmerged worktrees</label>' : ''}
       ${endArchivable ? '<label><input style="width:auto" type="checkbox" data-end-option="archive"> Archive all worker sessions</label>' : ''}
       ${writerCount ? '<label><input style="width:auto" type="checkbox" data-end-option="branches"> Delete merged branches (safe only)</label>' : ''}
