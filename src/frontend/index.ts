@@ -143,7 +143,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     if (selectedRun) q.set('run', selectedRun);
     const target = selectedRun ? `run:${selectedRun}` : `session:${ctx.session?.id ?? ''}`;
     const loadedRun = selectedRun ?? state?.current?.run.id;
-    if (target === stateTarget && loadedRun && loadedMessages.has(loadedRun)) {
+    if (versionChecks && target === stateTarget && loadedRun && loadedMessages.has(loadedRun)) {
       q.set('after_message', String(Math.max(...loadedMessages.get(loadedRun)!.keys(), 0)));
       q.set('after_event', String(Math.max(...loadedEvents.get(loadedRun)!.keys(), 0)));
     }
@@ -168,9 +168,16 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         } catch {
           // Fall through to full state. A successful response below re-enables checks on a new broker.
           versionChecks = false;
+          q.delete('after_message');
+          q.delete('after_event');
         }
       }
-      const next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      let next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      if ((q.has('after_message') || q.has('after_event')) && next.current?.run.id !== loadedRun) {
+        q.delete('after_message');
+        q.delete('after_event');
+        next = (await api.rpc('GET', `state?${q}`)) as StateDTO;
+      }
       stateTarget = target;
       versionChecks = typeof next.revision === 'string';
       error = '';
@@ -374,10 +381,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       const target = cleanupTarget(a, afterEnd);
       return target?.kind === 'project' ? typeof api.archiveProject === 'function' : !!target && typeof api.archiveSession === 'function';
     });
-    const stoppedWorkers = d.agents.filter((a) => a.id !== d.run.leadAgentId && laneMustStayExpanded(a, d)
-      && !['reported', 'merged', 'ended'].includes(a.status));
+    const stoppedWorkers = d.agents.filter((a) => a.id !== d.run.leadAgentId && !['reported', 'merged', 'ended'].includes(a.status));
+    const pausedWorkers = stoppedWorkers.some((a) => a.status === 'paused');
     const stoppedWorkerList = stoppedWorkers.length ? `<div data-ending-workers>
-      <div class="err"><b>Ending the run stops these workers; paused workers will NOT auto-resume.</b></div>
+      <div class="err"><b>Ending the run stops these workers${pausedWorkers ? '; paused workers will NOT auto-resume' : ''}.</b></div>
       ${stoppedWorkers.map((a) => `<div class="row" data-ending-worker="${esc(a.id)}">
         <b>${esc(a.id)}</b><span>${esc(a.role)} · ${esc(a.provider)}</span><span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
         ${a.status === 'paused' && a.resumeAt ? `<span class="sub">auto-resume scheduled for ${esc(utcClock(a.resumeAt))}</span>` : ''}

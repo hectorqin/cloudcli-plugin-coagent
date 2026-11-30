@@ -136,6 +136,31 @@ describe('large timeline controls', () => {
     expect(container.textContent).toContain('Run r-new');
   });
 
+  it('does not carry timeline cursors through open-run or back navigation', async () => {
+    const d = detail();
+    const list: StateDTO = {
+      ...state(), current: null,
+      runs: [{ ...d.run, agentCount: d.agents.length, pendingGates: 0 }],
+    };
+    const paths: string[] = [];
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      paths.push(path);
+      return new URLSearchParams(path.split('?')[1]).has('run') ? state(d) : list;
+    }));
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"]')!.click();
+    await vi.waitFor(() => expect(container.querySelector('[data-act="back"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="back"]')!.click();
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"]')!.click();
+    await vi.waitFor(() => expect(paths.filter((path) => path.startsWith('state?'))).toHaveLength(4));
+    for (const path of paths.filter((item) => item.startsWith('state?'))) {
+      expect(path).not.toContain('after_message');
+      expect(path).not.toContain('after_event');
+    }
+  });
+
   it('preserves focused end options and filter text across background state changes', async () => {
     vi.useFakeTimers();
     let revision = 'one';
