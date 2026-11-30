@@ -2453,7 +2453,7 @@ describe('first-class review protocol', () => {
     broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
 
     expect((await call('pr_status', { worker: w.id })).ok).toBe(true);
-    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: recordedHead });
+    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: recordedHead, observedHeadSha: 'external-head' });
     expect(store.agent(w.id)!.status).not.toBe('merged');
     const local = await call('request_merge', { worker: w.id, merge_strategy: 'local' });
     expect(local.ok, local.text).toBe(true);
@@ -2466,6 +2466,29 @@ describe('first-class review protocol', () => {
     expect(published).toHaveLength(1);
     expect(published[0].existing).toBeNull();
     expect(store.pullRequest(w.id)).toMatchObject({ number: 13, headSha: workerHead, state: 'OPEN' });
+  });
+
+  it('allows a local gate when a merged PR drifted beyond the unchanged reviewed worker head', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const workerHead = sh(w.worktreePath!, 'rev-parse', 'HEAD');
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: workerHead, base: 'main', state: 'OPEN', mergeable: null,
+      mergeStateStatus: null, checks: [{ name: 'real-check' }], checkedAt: new Date(clock).toISOString() });
+    const fake = {
+      status: async (_cwd: string, pr: any) => ({ ...pr, state: 'MERGED', observedHeadSha: 'external-head' }),
+    } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+
+    const status = await call('pr_status', { worker: w.id });
+    expect(status.ok, status.text).toBe(true);
+    expect(status.text).toMatch(/remote head external-head differs.*request_merge remains available/);
+    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: workerHead,
+      observedHeadSha: 'external-head', checks: [{ name: 'real-check' }] });
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    const local = await call('request_merge', { worker: w.id, merge_strategy: 'local' });
+    expect(local.ok, local.text).toBe(true);
   });
 
   it('selects the other provider, falls back explicitly when unavailable, and auto-ends reviewers', async () => {

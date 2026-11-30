@@ -85,6 +85,8 @@ CloudCLI Claude/Codex 会话并停止。每个安装目录带 `.coagent-owned` �
     reviewed SHA, creates or reuses a PR with `gh`, and persists remote/URL/number/head/base. It never remotely merges by
     default. After reviewed rework, the same open PR may be updated only by a non-force fast-forward from its recorded
     head. Merge gates also snapshot the lead's branch name and expire if approval would target a different branch.
+    If a terminal PR's remote head drifted from the reviewed SHA, an internal marker is persisted inside the existing
+    checks JSON (and filtered from displayed CI checks), so cleanup stays fenced and later reviewed work is not blocked.
     The branch name is stored with files in the existing `snapshot_files` JSON field (legacy arrays remain readable);
     like the rest of the schema, this forward format is not guaranteed to be readable by an older plugin downgrade.
     `pr_status` and the tab refresh checks plus mergeable/merged state; a remotely merged PR transitions the

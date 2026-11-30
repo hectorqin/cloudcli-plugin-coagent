@@ -210,7 +210,7 @@ export interface PullRequestDTO {
   mergeStateStatus: string | null;
   checks: unknown[];
   checkedAt: string | null;
-  /** Latest remotely observed head; transient when it differs from the recorded reviewed head. */
+  /** Latest remotely observed head when it differs from the recorded reviewed head. */
   observedHeadSha?: string | null;
 }
 

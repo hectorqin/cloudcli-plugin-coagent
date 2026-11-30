@@ -322,7 +322,8 @@ export class ToolRouter {
           if (published?.state?.toUpperCase() === 'OPEN' && published.headSha === snapshot.workerHead) {
             fail(`${wid} already has open PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status instead of publishing it again.`);
           }
-          if (published?.state?.toUpperCase() === 'MERGED' && published.headSha === snapshot.workerHead) {
+          if (published?.state?.toUpperCase() === 'MERGED' && published.headSha === snapshot.workerHead
+            && (published.observedHeadSha ?? published.headSha) === published.headSha) {
             fail(`${wid} has merged PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status to finish the merged transition before requesting another merge.`);
           }
           const exempt = this.context.reviewExemptForFiles(w!.role, snapshot.files);
@@ -366,7 +367,10 @@ export class ToolRouter {
         if (!w || w.runId !== run.id) fail(`No worker "${wid}" in this run.`);
         const pr = await this.context.prStatus(wid);
         return `PR #${pr.number}: ${pr.state ?? 'unknown'}; mergeable ${pr.mergeable ?? 'unknown'}; merge state ${pr.mergeStateStatus ?? 'unknown'}; `
-          + `CI checks ${JSON.stringify(pr.checks)}; head ${pr.headSha}; base ${pr.base}; ${pr.url}`;
+          + `CI checks ${JSON.stringify(pr.checks)}; head ${pr.headSha}; base ${pr.base}; ${pr.url}`
+          + (pr.observedHeadSha && pr.observedHeadSha !== pr.headSha
+            ? `; remote head ${pr.observedHeadSha} differs from the recorded reviewed head, so cleanup was skipped and request_merge remains available`
+            : '');
       }
 
       case 'wait_for_agents':

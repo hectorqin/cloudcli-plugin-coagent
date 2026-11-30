@@ -949,13 +949,16 @@ export class Store {
     return r ? toPullRequest(r) : null;
   }
   savePullRequest(pr: PullRequestDTO) {
+    const checks = pr.observedHeadSha && pr.observedHeadSha !== pr.headSha
+      ? [...pr.checks, { __coagentObservedHeadSha: pr.observedHeadSha }]
+      : pr.checks;
     this.transaction(() => { this.db.prepare(`INSERT INTO pull_requests
       (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
       number=excluded.number, head_sha=excluded.head_sha, base=excluded.base, state=excluded.state,
       mergeable=excluded.mergeable, merge_state_status=excluded.merge_state_status, checks=excluded.checks,
       checked_at=excluded.checked_at`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
-      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt); });
+      pr.mergeable, pr.mergeStateStatus, JSON.stringify(checks), pr.checkedAt); });
   }
   gate(id: number): GateDTO | null {
     const r = this.db.prepare('SELECT * FROM gates WHERE id = ?').get(id) as Row | undefined;
@@ -1272,9 +1275,14 @@ function toGate(r: Row): GateDTO {
 }
 
 function toPullRequest(r: Row): PullRequestDTO {
+  const storedChecks = JSON.parse(String(r.checks ?? '[]')) as unknown[];
+  const marker = storedChecks.find((check) => check && typeof check === 'object'
+    && typeof (check as Record<string, unknown>).__coagentObservedHeadSha === 'string') as Record<string, unknown> | undefined;
+  const checks = storedChecks.filter((check) => check !== marker);
   return { workerId: String(r.worker_id), remote: String(r.remote), url: String(r.url), number: Number(r.number),
     headSha: String(r.head_sha), base: String(r.base), state: s(r.state), mergeable: s(r.mergeable),
-    mergeStateStatus: s(r.merge_state_status), checks: JSON.parse(String(r.checks ?? '[]')) as unknown[], checkedAt: s(r.checked_at) };
+    mergeStateStatus: s(r.merge_state_status), checks, checkedAt: s(r.checked_at),
+    observedHeadSha: marker ? String(marker.__coagentObservedHeadSha) : undefined };
 }
 
 function toReview(r: Row): ReviewDTO {
