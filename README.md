@@ -38,6 +38,18 @@ PR approval publishes (but never remotely merges) the reviewed SHA: CoAgent push
 `pr_status` or “Refresh PR status” in the tab to refresh checks and GitHub mergeability/state. Once GitHub reports the PR
 merged, the worker becomes merged and its worktree is cleaned up.
 
+`submit_plan` also accepts optional run controls: `provider_caps: { claude?, codex? }`,
+`auto_handoff_after_minutes`, and `budget_tokens`. Provider caps count only workers currently starting/running (including
+detached live turns); idle, reported, finished, and paused workers do not count. Missing caps are unlimited unless the
+global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually launched broker) supplies one. Reviews
+fall back to the other provider when possible. Auto-handoff is off by default; when enabled, a worker paused on a usage
+limit for the configured time is handed to the other available, uncapped provider unless it has a pending merge gate.
+
+The soft token budget counts only the reliable summable unit CloudCLI exposes today: Codex per-turn input plus output
+tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
+and tab get a one-time warning. At 100%, each new `spawn_agent` or `handoff_agent` needs a budget gate approval; that
+approval permits exactly one spawn. Existing workers keep running and no dollar estimates are shown.
+
 ## Install / Upgrade / Uninstall
 
 CloudCLI requires Node.js 22.13 or newer for CoAgent's `node:sqlite` database.
@@ -123,7 +135,7 @@ time, or one more than 7 days away, the broker waits a configurable backoff (at 
 its own session**. If CloudCLI had already accepted the cut-off turn, the worker also gets one message: “Your previous
 turn was interrupted (…). Check your worktree state (git status / git diff) and continue the task.” That message is
 never repeated: if the resumed turn hits the limit again, the worker is simply paused again with a new time. A paused
-worker keeps its worker slot. Messages to it wait for the resume. `end_agent` cancels the resume. The pause survives
+worker keeps its general worker slot, but does not consume its provider's concurrency cap. Messages to it wait for the resume. `end_agent` cancels the resume. The pause survives
 broker restarts.
 
 Other failures are still not retried automatically. The CoAgent tab drawer and the wait/spawn chat cards offer

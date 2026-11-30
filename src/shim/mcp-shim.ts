@@ -288,6 +288,10 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       auto_review: z.boolean().optional().describe('Automatically review every writer after report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
       merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Run merge strategy; local is the default.'),
+      provider_caps: z.object({ claude: z.number().int().nonnegative().optional(), codex: z.number().int().nonnegative().optional() }).optional()
+        .describe('Per-provider concurrent working-worker caps; omitted providers use the global default.'),
+      auto_handoff_after_minutes: z.number().positive().nullable().optional().describe('Auto-handoff usage-limited paused workers after this many minutes; null/off by default.'),
+      budget_tokens: z.number().int().positive().nullable().optional().describe('Soft run budget in reliably summable tokens; null disables it.'),
     },
   },
   {

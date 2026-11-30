@@ -7,6 +7,7 @@ import type { BaseFeatureContext } from './feature.js';
 import { BACKOFF_MAX, BACKOFF_MIN, DETACHED_CHECK_MS, ORPHAN_NOTE, READONLY_ROLES } from './constants.js';
 
 export interface TurnContext extends BaseFeatureContext {
+  checkBudgetWarning(runId: string): void;
   autoEndReportedReadOnly(agentId: string): void;
   consumePendingAutoReview(agent: AgentDTO, reason: string): void;
   finishStop(runId: string, data: Record<string, unknown>): void;
@@ -253,6 +254,7 @@ export class TurnService {
       openTurn(); // a run that finished without announcing its session still was a turn
       const id = turnId!;
       store.finishTurn(id, res.status === 'error' ? 'error' : res.status === 'aborted' ? 'aborted' : 'ok');
+      this.context.checkBudgetWarning(agent.runId);
       this.context.runtime.openTurns.delete(id);
       store.addEvent(agent.runId, agent.id, 'turn_end', res.status === 'error' ? { ok: false, error: res.error, turn: id }
         : res.status === 'aborted' ? { ok: false, aborted: true, turn: id } : { ok: true, turn: id });

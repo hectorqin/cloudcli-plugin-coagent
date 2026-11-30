@@ -6,6 +6,7 @@ import type { BaseFeatureContext } from './feature.js';
 import { BACKOFF_MAX, BACKOFF_MIN, DISPATCH_LEASE_MS, FINISHED_STATUSES, LEASE_MS, MAX_WORKERS, NO_DELIVERY, READONLY_ROLES } from './constants.js';
 
 export interface DeliveryContext extends BaseFeatureContext {
+  autoHandoffDue(): void;
   checkDetached(): Promise<void>;
   holdsSlot(agent: AgentDTO, countPending?: boolean): boolean;
   pausedWait(agent: AgentDTO): string | null;
@@ -67,6 +68,7 @@ export class DeliveryService {
     for (const ids of this.context.runtime.dispatches.values()) store.renewDispatch(ids, until);
     this.sweepOrphans();
     await this.context.checkDetached();
+    this.context.autoHandoffDue();
     this.context.resumeDue();
     for (const id of store.agentsWithUndelivered()) this.deliver(id);
   }

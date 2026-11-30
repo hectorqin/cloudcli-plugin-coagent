@@ -93,6 +93,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
   const config = () => ({
     roleProviders: d.broker.roleProviders(), autoRegister: d.store.getJson('autoRegister', true),
     quotaBackoffMinutes: d.broker.quotaBackoffMinutes(),
+    providerCaps: d.broker.providerCaps(),
     reviewExemptRoles: d.broker.reviewExemptRoles(),
   });
 
@@ -170,6 +171,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
       if (body.roleProviders && typeof body.roleProviders === 'object') d.broker.setRoleProviders(body.roleProviders as Record<string, string>);
       if (typeof body.autoRegister === 'boolean') d.store.setJson('autoRegister', body.autoRegister);
       if (body.quotaBackoffMinutes !== undefined) d.broker.setQuotaBackoffMinutes(body.quotaBackoffMinutes);
+      if (body.providerCaps !== undefined) d.broker.setProviderCaps(body.providerCaps);
       if (body.reviewExemptRoles !== undefined) d.broker.setReviewExemptRoles(body.reviewExemptRoles);
       return config();
     }

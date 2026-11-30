@@ -2,7 +2,7 @@
 import type { AgentDTO, EventDTO, GateDTO, MessageDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
-import { drawerUsageHtml, laneUsageHtml, runUsageHtml, runUsageText } from './usage.js';
+import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageHtml, runUsageText } from './usage.js';
 import { controlsLocked, runPhase, runPhaseBadge } from './runPhase.js';
 import { cleanupTarget, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
 import { utcClock } from './clock.js';
@@ -35,6 +35,8 @@ const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.ch
 const httpsUrl = (s: unknown) => typeof s === 'string' && s.startsWith('https://') ? s : null;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s);
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+const capText = (caps: Partial<Record<'claude' | 'codex', number>> | undefined) =>
+  `claude ${caps?.claude ?? '∞'}, codex ${caps?.codex ?? '∞'}`;
 
 const CSS = `
 .ca{--bg:#fff;--fg:#1f2328;--muted:#656d76;--line:#d0d7de;--card:#f6f8fa;--accent:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700;
@@ -349,8 +351,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)}
         <span class="badge b-${esc(r.planStatus)}">plan ${esc(r.planStatus)}</span>${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
-        <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
-        ${r.usage ? `<div class="sub">${esc(runUsageText(r.usage))}</div>` : ''}</div>
+        <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · caps: ${esc(capText(r.providerCaps))} · auto-handoff: ${esc(r.autoHandoffAfterMinutes == null ? 'off' : `${r.autoHandoffAfterMinutes}m`)} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
+        ${r.usage ? `<div class="sub">${esc(runUsageText(r.usage))}</div>` : ''}${budgetHtml(r.usage, r.budgetTokens)}</div>
       <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`).join('')}` : ''}</div>`;
   }
 
@@ -403,10 +405,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${ended ? `<span class="badge">ended</span>${endedActions}`
           : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
             : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
-      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b> · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b>${runUsageHtml(d.run.usage)}</div>
+      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b> · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
-        ? `plan #${g.id} from ${esc(g.requestedBy)}` : `merge ${esc(g.subjectAgent)} (#${g.id})`}</b></span>
+        ? `plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `budget-exceeded spawn (#${g.id})` : `merge ${esc(g.subjectAgent)} (#${g.id})`}</b></span>
         <button class="primary" data-act="select" data-type="gate" data-id="${g.id}">Review</button></div>`).join('')}
       ${errHtml}</div>`;
     const older = state!.history && (state!.history.beforeEvent || state!.history.beforeMessage)
@@ -550,7 +552,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   }
 
   function gateDetail(g: GateDTO, ended: boolean, close: string): string {
-    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : g.mergeStrategy === 'pull_request'
+    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `Budget exceeded · allow one spawn? (#${g.id})` : g.mergeStrategy === 'pull_request'
       ? `Publish PR for ${esc(g.subjectAgent)} (#${g.id})` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
     const actions = g.status === 'pending' && !ended
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>

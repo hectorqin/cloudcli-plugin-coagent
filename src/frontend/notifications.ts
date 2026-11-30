@@ -51,7 +51,8 @@ export class NotificationDeduper {
     for (const gate of pending) if (!this.gates.has(gate.id)) {
       this.gates.add(gate.id);
       out.push({ key: `gate:${gate.id}`, title: 'CoAgent needs your approval',
-        body: gate.kind === 'plan' ? `Plan #${gate.id} is waiting` : `Merge for ${gate.subjectAgent ?? 'a worker'} is waiting`,
+        body: gate.kind === 'plan' ? `Plan #${gate.id} is waiting` : gate.kind === 'budget'
+          ? `Budget-exceeded spawn #${gate.id} is waiting` : `Merge for ${gate.subjectAgent ?? 'a worker'} is waiting`,
         target: { type: 'gate', id: gate.id } });
     }
     for (const agent of attention) if (!this.agents.has(agent.id)) {

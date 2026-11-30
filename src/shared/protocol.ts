@@ -66,7 +66,7 @@ export type AgentStatus = 'lead' | 'starting' | 'running' | 'idle' | 'reported' 
  * from queued to delivered.
  */
 export type DeliveryState = 'queued' | 'dispatching' | 'delivered' | 'cancelled';
-export type GateKind = 'plan' | 'merge';
+export type GateKind = 'plan' | 'merge' | 'budget';
 /** 'failed': the user approved a merge, but git could not merge it (nothing changed; the lead may request again). */
 export type GateStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'failed';
 
@@ -132,6 +132,13 @@ export interface RunDTO {
   ending?: boolean;
   planStatus: PlanStatus;
   mergeStrategy?: MergeStrategyName;
+  /** Per-provider concurrent working-worker caps. Missing means unlimited. Paused workers do not count. */
+  providerCaps?: Partial<Record<Provider, number>>;
+  /** Minutes a usage-limited pause waits before a cross-provider handoff; null disables it. */
+  autoHandoffAfterMinutes?: number | null;
+  /** Soft budget of reliably summable tokens (currently Codex per-turn input + output only). */
+  budgetTokens?: number | null;
+  budgetWarned?: boolean;
   createdAt: string;
   /** Totals over every turn the broker ran in this run (lead and workers). */
   usage: RunUsageDTO;
@@ -243,7 +250,7 @@ export type EventType =
   | 'wait_start' | 'wait_end' | 'recovered' | 'agent_ended'
   | 'agent_reopened'
   | 'workspace_archived' | 'workspace_deleted' | 'branches_deleted'
-  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff';
+  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning';
 
 /** Timeline facts that are not messages. `agentId` is the lane the event belongs to (null = the user). */
 export interface EventDTO {

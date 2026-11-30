@@ -71,7 +71,14 @@ export class MergeService {
     const already = () => fail(`Gate #${gateId} is already ${store.gate(gateId)!.status}.`, 409);
     const fb = comment ? `\n\nUser comment: ${comment}` : '';
 
-    if (gate.kind === 'plan') {
+    if (gate.kind === 'budget') {
+      if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
+      if (approve) store.grantBudgetSpawnOverride(run.id);
+      store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'budget', status: approve ? 'approved' : 'rejected', comment });
+      store.addMessage(run.id, null, lead, 'gate', approve
+        ? `The user APPROVED one spawn over budget (gate #${gate.id}). Retry the spawn or handoff now; this approval is consumed once.${fb}`
+        : `The user REJECTED spawning over budget (gate #${gate.id}).${fb}`, gate.id);
+    } else if (gate.kind === 'plan') {
       if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
       store.setPlanStatus(run.id, approve ? 'approved' : 'rejected');
       store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'plan', status: approve ? 'approved' : 'rejected', comment });

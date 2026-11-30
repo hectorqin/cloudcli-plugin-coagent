@@ -78,3 +78,14 @@ export function drawerUsageHtml(u: AgentUsageDTO | undefined): string {
 export function runUsageHtml(u: RunUsageDTO | undefined): string {
   return u ? ` · <span title="turns the broker ran · total turn time · summed per-turn tokens (— = not reported)">${esc(runUsageText(u))}</span>` : '';
 }
+
+export function budgetHtml(u: RunUsageDTO | undefined, limit: number | null | undefined): string {
+  if (!u || limit == null) return '';
+  const used = (u.inputTokens ?? 0) + (u.outputTokens ?? 0);
+  const pct = Math.min(100, Math.round(used / limit * 100));
+  const state = used >= limit ? 'exceeded' : used >= limit * .8 ? 'warning' : 'ok';
+  const color = state === 'exceeded' ? 'var(--bad)' : state === 'warning' ? 'var(--warn)' : 'var(--ok)';
+  return `<div class="sub" title="Summed Codex per-turn input + output tokens; Claude context snapshots are excluded.">
+    Budget ${esc(fmtTokens(used))}/${esc(fmtTokens(limit))} · ${state}
+    <span style="display:inline-block;width:100px;height:6px;border:1px solid var(--line);border-radius:4px;overflow:hidden;vertical-align:middle"><span style="display:block;width:${pct}%;height:100%;background:${color}"></span></span></div>`;
+}

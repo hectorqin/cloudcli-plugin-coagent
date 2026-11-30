@@ -91,7 +91,7 @@ describe('versioned schema migrations', () => {
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);
   });
 
-  it('upgrades v10 to the v11 lease/operations schema and preserves C10 data', () => {
+  it('upgrades v10 through v12 and preserves C10 data', () => {
     const { dir, file } = tempFile();
     new Store(file).close();
     const old = new DatabaseSync(file);
@@ -106,12 +106,13 @@ describe('versioned schema migrations', () => {
       VALUES('r-pr','merge','lead-pr','coder-pr','publish','pending','pull_request','t')`).run();
     old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
       VALUES('coder-pr','origin','https://example.test/pr/42',42,'reviewed-sha','main','OPEN','[]')`).run();
-    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations']);
+    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations',
+      'v12: provider quotas and run token budgets']);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(11);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare("SELECT v FROM kv WHERE k='v10-data'").get()).toEqual({ v: 'preserved' });
     expect(db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='pull_requests'").get())
       .toEqual({ name: 'pull_requests' });
@@ -138,6 +139,7 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v9: structured worker review rounds', 'v10: pull request merge strategy',
       'v11: broker ownership lease and persisted operations',
+      'v12: provider quotas and run token budgets',
     ]);
     old.close();
 
@@ -166,6 +168,7 @@ describe('versioned schema migrations', () => {
     old.exec('PRAGMA user_version = 9');
     expect(pendingMigrations(old)).toEqual([
       'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
+      'v12: provider quotas and run token budgets',
     ]);
     old.close();
     const store = new Store(file);
@@ -177,6 +180,22 @@ describe('versioned schema migrations', () => {
     expect((db.prepare('PRAGMA table_info(pull_requests)').all() as { name: string }[]).map((x) => x.name))
       .toEqual(expect.arrayContaining(['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'checks']));
     db.close();
+  });
+
+  it('upgrades v11 with persisted quota and budget defaults', () => {
+    const { file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    for (const column of ['provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides']) {
+      old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
+    }
+    old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 11');
+    expect(pendingMigrations(old)).toEqual(['v12: provider quotas and run token budgets']);
+    old.close();
+    const upgraded = new Store(file);
+    upgraded.createRun('r', 'lead', '/repo');
+    expect(upgraded.run('r')).toMatchObject({ providerCaps: {}, autoHandoffAfterMinutes: null, budgetTokens: null, budgetWarned: false });
+    upgraded.close();
   });
 
   it.each([1, 2, 3, 4, 5, 6])('upgrades the historical v%i shape, preserves data, and is idempotent', (version) => {

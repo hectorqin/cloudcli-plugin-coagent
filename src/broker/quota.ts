@@ -19,6 +19,16 @@ export interface QuotaHit {
   resetAt: number | null;
 }
 
+export function reliableTokenTotal(usage: { inputTokens: number | null; outputTokens: number | null }): number {
+  return (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0);
+}
+
+export function budgetState(used: number, limit: number | null): 'off' | 'ok' | 'warning' | 'exceeded' {
+  if (limit === null) return 'off';
+  if (used >= limit) return 'exceeded';
+  return used >= limit * 0.8 ? 'warning' : 'ok';
+}
+
 /**
  * Phrases only providers use about the account's own quota: they count wherever the error came from.
  * Everything else below is generic wording that a tool or an external API can produce too (an agent debugging an HTTP

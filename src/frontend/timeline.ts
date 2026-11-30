@@ -120,7 +120,8 @@ export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): T
       case 'gate_opened': {
         const g = gateById.get(Number(e.data.gate));
         const status = g?.status ?? 'pending';
-        const what = e.data.kind === 'plan' ? `plan #${e.data.gate}` : `merge ${String(e.data.subject ?? '')} #${e.data.gate}`;
+        const what = e.data.kind === 'plan' ? `plan #${e.data.gate}` : e.data.kind === 'budget'
+          ? `budget spawn #${e.data.gate}` : `merge ${String(e.data.subject ?? '')} #${e.data.gate}`;
         row = {
           kind: 'node', ts: e.createdAt, lane, label: `${what} · ${status}`, shape: 'diamond',
           tone: status === 'pending' ? 'warn' : status === 'approved' ? 'ok' : 'error', ref: { type: 'gate', id: Number(e.data.gate) },

@@ -241,6 +241,18 @@ const PULL_REQUEST_FRAGMENT: SchemaFragment = {
 };
 const GATE_STRATEGY_FRAGMENT: SchemaFragment = { table: 'gates', columns: { merge_strategy: 'TEXT' } };
 
+const QUOTA_BUDGET_FRAGMENT: SchemaFragment = {
+  table: 'runs',
+  columns: {
+    provider_caps: "TEXT NOT NULL DEFAULT '{}'",
+    auto_handoff_after_minutes: 'REAL',
+    budget_tokens: 'INTEGER',
+    budget_warned: 'INTEGER NOT NULL DEFAULT 0',
+    budget_spawn_overrides: 'INTEGER NOT NULL DEFAULT 0',
+  },
+};
+const PAUSED_AT_FRAGMENT: SchemaFragment = { table: 'agents', columns: { paused_at: 'TEXT' } };
+
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
   indexes: {
@@ -365,6 +377,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
     repair: [OWNER_LEASE_FRAGMENT, OPERATIONS_FRAGMENT], up: (db) => {
       applyFragment(db, OWNER_LEASE_FRAGMENT); applyFragment(db, OPERATIONS_FRAGMENT);
     } },
+  fragmentStep(12, 'provider quotas and run token budgets', [QUOTA_BUDGET_FRAGMENT, PAUSED_AT_FRAGMENT], 'runs'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -569,9 +582,10 @@ export class Store {
 
   diagnostics(now = Date.now()) {
     const expected: Record<string, string[]> = {
-      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy'],
+      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy',
+        'provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
-        'result_details', 'result_files', 'result_verification', 'result_open_issues'],
+        'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
         'delivery_state', 'attempts', 'lease_until'],
       gates: ['id', 'run_id', 'kind', 'status', 'created_at', 'worker_head', 'lead_head', 'merge_base',
@@ -716,6 +730,21 @@ export class Store {
   setMergeStrategy(runId: string, strategy: MergeStrategyName) {
     this.db.prepare('UPDATE runs SET merge_strategy = ? WHERE id = ?').run(strategy, runId);
   }
+  setRunQuotaPolicy(runId: string, providerCaps: Partial<Record<Provider, number>>,
+    autoHandoffAfterMinutes: number | null, budgetTokens: number | null) {
+    this.db.prepare(`UPDATE runs SET provider_caps=?, auto_handoff_after_minutes=?, budget_tokens=? WHERE id=?`)
+      .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, runId);
+  }
+  markBudgetWarned(runId: string): boolean {
+    return Number(this.db.prepare('UPDATE runs SET budget_warned=1 WHERE id=? AND budget_warned=0').run(runId).changes) > 0;
+  }
+  grantBudgetSpawnOverride(runId: string) {
+    this.db.prepare('UPDATE runs SET budget_spawn_overrides=budget_spawn_overrides+1 WHERE id=?').run(runId);
+  }
+  consumeBudgetSpawnOverride(runId: string): boolean {
+    return Number(this.db.prepare(`UPDATE runs SET budget_spawn_overrides=budget_spawn_overrides-1
+      WHERE id=? AND budget_spawn_overrides>0`).run(runId).changes) > 0;
+  }
   /** Persists the intent to end an active run (no-op otherwise). From now on nothing may start a turn in it. */
   markEnding(runId: string) {
     this.db.prepare("UPDATE runs SET ending_at = COALESCE(ending_at, ?) WHERE id = ? AND status = 'active'").run(this.ts(), runId);
@@ -805,12 +834,12 @@ export class Store {
   }
   /** Marks a worker paused until `resumeAt` (ISO). `nudge`: its resume must tell it that a turn was cut off. */
   pauseAgent(id: string, resumeAt: string, reason: string, nudge: boolean, lastError: string | null) {
-    this.db.prepare(`UPDATE agents SET status = 'paused', resume_at = ?, pause_reason = ?, pause_nudge = ?, last_error = ?
-      WHERE id = ?`).run(resumeAt, reason, nudge ? 1 : 0, lastError, id);
+    this.db.prepare(`UPDATE agents SET status = 'paused', resume_at = ?, pause_reason = ?, pause_nudge = ?, last_error = ?, paused_at=?
+      WHERE id = ?`).run(resumeAt, reason, nudge ? 1 : 0, lastError, this.ts(), id);
   }
   /** Leaves the paused state (or clears stale pause data): sets `status` and forgets the resume plan. */
   clearPause(id: string, status: AgentStatus) {
-    this.db.prepare('UPDATE agents SET status = ?, resume_at = NULL, pause_reason = NULL, pause_nudge = NULL WHERE id = ?')
+    this.db.prepare('UPDATE agents SET status = ?, resume_at = NULL, pause_reason = NULL, pause_nudge = NULL, paused_at=NULL WHERE id = ?')
       .run(status, id);
   }
   pauseNudge(id: string): boolean {
@@ -822,6 +851,14 @@ export class Store {
     return (this.db.prepare(`SELECT a.id, a.run_id, a.resume_at FROM agents a JOIN runs r ON r.id = a.run_id
       WHERE a.status = 'paused' AND r.status = 'active'`).all() as Row[])
       .filter((r) => !(Date.parse(String(r.resume_at)) > now.getTime())) // a missing/unreadable time is due now
+      .map((r) => ({ id: String(r.id), runId: String(r.run_id) }));
+  }
+  autoHandoffDue(now: Date): { id: string; runId: string }[] {
+    return (this.db.prepare(`SELECT a.id, a.run_id, a.paused_at, r.auto_handoff_after_minutes
+      FROM agents a JOIN runs r ON r.id=a.run_id
+      WHERE a.status='paused' AND a.pause_reason='usage limit' AND r.status='active'
+        AND r.ending_at IS NULL AND r.auto_handoff_after_minutes IS NOT NULL`).all() as Row[])
+      .filter((r) => Date.parse(String(r.paused_at)) + Number(r.auto_handoff_after_minutes) * 60_000 <= now.getTime())
       .map((r) => ({ id: String(r.id), runId: String(r.run_id) }));
   }
 
@@ -1014,7 +1051,9 @@ export class Store {
     parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state), String(ids.pr_state));
     // Open-turn duration is derived from the clock rather than a stored column, so let it tick once per second.
     if (Number(ids.open_turns) > 0) parts.push(`clock:${Math.floor(this.now().getTime() / 1000)}`);
-    const run = this.db.prepare("SELECT status || ':' || plan_status || ':' || merge_strategy || ':' || COALESCE(ending_at,'') AS value FROM runs WHERE id = ?")
+    const run = this.db.prepare(`SELECT status || ':' || plan_status || ':' || merge_strategy || ':' || COALESCE(ending_at,'')
+      || ':' || provider_caps || ':' || COALESCE(auto_handoff_after_minutes,'') || ':' || COALESCE(budget_tokens,'')
+      || ':' || budget_warned || ':' || budget_spawn_overrides AS value FROM runs WHERE id = ?`)
       .get(runId) as Row | undefined;
     parts.push(String(run?.value ?? 'missing'));
     parts.push([...this.busy].filter((id) => parts.some((p) => p.startsWith(`${id}:`))).sort().map((id) => `b:${id}`).join(','));
@@ -1225,6 +1264,9 @@ export class Store {
       id: String(r.id), leadAgentId: String(r.lead_agent_id), projectPath: String(r.project_path),
       status: String(r.status) as RunDTO['status'], planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
       mergeStrategy: r.merge_strategy === 'pull_request' ? 'pull_request' : 'local',
+      providerCaps: parseProviderCaps(r.provider_caps),
+      autoHandoffAfterMinutes: n(r.auto_handoff_after_minutes), budgetTokens: n(r.budget_tokens),
+      budgetWarned: Number(r.budget_warned ?? 0) === 1,
       ...(r.ending_at != null && String(r.status) === 'active' ? { ending: true } : {}),
       usage: usage ? usage.get(String(r.id)) ?? emptyRunUsage() : this.runUsage(String(r.id)),
     };
@@ -1235,6 +1277,15 @@ function parseStringArray(value: unknown): string[] {
   if (typeof value !== 'string') return [];
   try { const parsed = JSON.parse(value) as unknown; return Array.isArray(parsed) ? parsed.map(String) : []; } catch { return []; }
 }
+function parseProviderCaps(value: unknown): Partial<Record<Provider, number>> {
+  if (typeof value !== 'string') return {};
+  try {
+    const parsed = JSON.parse(value) as Record<string, unknown>;
+    return Object.fromEntries(Object.entries(parsed).filter(([k, v]) => SUPPORTED_PROVIDER_KEYS.has(k)
+      && typeof v === 'number' && Number.isInteger(v) && v >= 0)) as Partial<Record<Provider, number>>;
+  } catch { return {}; }
+}
+const SUPPORTED_PROVIDER_KEYS = new Set<string>(['claude', 'codex']);
 
 const emptyAgentUsage = (): AgentUsageDTO => ({
   turns: 0, totalMs: null, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null,

@@ -11,7 +11,9 @@ export interface ToolRouterContext extends BaseFeatureContext {
   deliver(agentId: string): void;
   endAgent(agentId: string, removeWorktree: boolean, by: string | null): Promise<string>;
   endedRunAnswer(req: ToolRequest): string | null;
-  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null): Promise<string>;
+  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null, automatic?: boolean): Promise<string>;
+  budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
+  providerCapError(runId: string, provider: Provider): string | null;
   holdLease(agentId: string): void;
   kick(): void;
   queueMessage(worker: AgentDTO, from: string | null, body: string): { wait: string | null; };
@@ -78,6 +80,21 @@ export class ToolRouter {
         if (a.auto_review === true) store.setJson(`autoReview:${run.id}`, {
           enabled: true, maxRounds: positiveInt(a.max_rounds, 3, 'max_rounds'),
         });
+        const caps: Partial<Record<Provider, number>> = {};
+        if (a.provider_caps !== undefined) {
+          if (!a.provider_caps || typeof a.provider_caps !== 'object' || Array.isArray(a.provider_caps)) fail('provider_caps must be an object.');
+          for (const [p, v] of Object.entries(a.provider_caps as Record<string, unknown>)) {
+            if (!SUPPORTED_PROVIDERS.includes(p as Provider) || typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+              fail('provider_caps entries must be claude/codex non-negative integers.');
+            }
+            caps[p as Provider] = Number(v);
+          }
+        }
+        const autoHandoff = a.auto_handoff_after_minutes === undefined ? run.autoHandoffAfterMinutes ?? null
+          : a.auto_handoff_after_minutes === null ? null : positiveNumber(a.auto_handoff_after_minutes, 'auto_handoff_after_minutes');
+        const budget = a.budget_tokens === undefined ? run.budgetTokens ?? null
+          : a.budget_tokens === null ? null : positiveInt(a.budget_tokens, 0, 'budget_tokens');
+        store.setRunQuotaPolicy(run.id, a.provider_caps === undefined ? run.providerCaps ?? {} : caps, autoHandoff, budget);
         const prev = store.pendingGate(run.id, 'plan', null);
         if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
           store.addEvent(run.id, agent.id, 'gate_decided', { gate: prev.id, kind: 'plan', status: 'rejected', comment: 'superseded by a newer plan' });
@@ -101,6 +118,8 @@ export class ToolRouter {
         const task = str(a.task, 'task');
         const provider = (typeof a.provider === 'string' && a.provider ? a.provider : this.context.roleProviders()[role] ?? 'claude') as Provider;
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+        const capped = this.context.providerCapError(run.id, provider);
+        if (capped) fail(capped, 409);
         const full = () => {
           const used = this.context.slotHolders(run.id);
           if (used.length >= MAX_WORKERS) {
@@ -109,6 +128,8 @@ export class ToolRouter {
           }
         };
         full();
+        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
+        if (budgetGate) return budgetGate;
         const id = this.context.uniqueId(role, (x) => !!store.agent(x));
         let cwd = lead.cwd;
         let branch: string | null = null;
@@ -146,6 +167,8 @@ export class ToolRouter {
             // ended (or is ending) while the worktree was created
             if (!this.context.runOpen(run.id)) fail('This run has ended.');
             full(); // re-checked: another spawn may have finished while the worktree was created
+            const cappedNow = this.context.providerCapError(run.id, provider);
+            if (cappedNow) fail(cappedNow, 409);
             store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task });
             const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
             if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${id}`, {
@@ -380,6 +403,10 @@ export class ToolRouter {
         const wid = str(a.worker, 'worker');
         const provider = str(a.provider, 'provider') as Provider;
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : null;
+        const capped = this.context.providerCapError(run.id, provider);
+        if (capped) fail(capped, 409);
+        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
+        if (budgetGate) return budgetGate;
         return this.context.handoffAgent(run.id, lead, wid, provider, note);
       }
 
@@ -477,4 +504,9 @@ export class ToolRouter {
     this.context.log('run started', { runId, agentId: leadId });
     return store.agent(leadId)!;
   }
+}
+
+function positiveNumber(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) fail(`${name} must be a positive number.`);
+  return Number(value);
 }

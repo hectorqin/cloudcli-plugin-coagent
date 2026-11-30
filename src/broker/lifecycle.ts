@@ -1,7 +1,7 @@
 /** Worker lifecycle: capacity, pause/resume, handoff, ending, cleanup, and run shutdown. */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentDTO, Provider, ToolRequest } from '../shared/protocol.js';
+import type { AgentDTO, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import type { WorkingTreeSnapshot } from './git.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from './helpers.js';
@@ -15,6 +15,8 @@ export interface LifecycleContext extends BaseFeatureContext {
   kick(): void;
   queueMessage(worker: AgentDTO, from: string | null, body: string): { wait: string | null; };
   quotaBackoffMinutes(): number;
+  budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
+  providerCapError(runId: string, provider: Provider): string | null;
   track(promise: Promise<unknown>): void;
   withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T>;
 }
@@ -155,6 +157,25 @@ export class LifecycleService {
     }
   }
 
+  /** Tick-time cross-provider escape hatch for long usage-limit pauses. The persisted handoff path owns recovery. */
+  autoHandoffDue() {
+    const { store } = this.context.deps;
+    for (const { id, runId } of store.autoHandoffDue(new Date(this.context.now()))) {
+      const worker = store.agent(id);
+      const run = store.run(runId);
+      if (!worker || !run || this.workerInFlight(id) || this.context.runtime.handingOff.has(id)) continue;
+      if (store.pendingGate(runId, 'merge', id)) continue;
+      const provider: Provider = worker.provider === 'claude' ? 'codex' : 'claude';
+      if (store.agents(runId).some((a) => a.provider === provider && a.status === 'paused')) continue;
+      if (this.context.providerCapError(runId, provider)) continue;
+      if (this.context.budgetSpawnGate(runId, run.leadAgentId)) continue;
+      const lead = store.agent(run.leadAgentId)!;
+      this.context.track(this.handoffAgent(runId, lead, id, provider, null, true).catch((error) => {
+        this.context.log('auto-handoff failed', { runId, agentId: id, provider, error });
+      }));
+    }
+  }
+
   /**
  * Ends one worker (lead tool `end_agent`, or the user from the tab): it stops receiving messages and frees its
  * slot. Its worktree is only deleted when asked; its branch is always kept. `by` null = the user.
@@ -223,9 +244,12 @@ export class LifecycleService {
  * Then, in one transaction: the old worker ends (worktree and branch kept, slot freed, queued messages cancelled,
  * pending merge gate rejected) and the new one is created with a hand-over task. Event `handoff` {from, to, provider}.
  */
-  async handoffAgent(runId: string, lead: AgentDTO, wid: string, provider: Provider, note: string | null): Promise<string> {
+  async handoffAgent(runId: string, lead: AgentDTO, wid: string, provider: Provider, note: string | null,
+    automatic = false): Promise<string> {
     const { store, git } = this.context.deps;
     if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+    const capped = this.context.providerCapError(runId, provider);
+    if (capped) fail(capped, 409);
     const check = (mine = false) => {
       const w = store.agent(wid);
       if (!w || w.runId !== runId) return fail(`No worker "${wid}" in this run.`);
@@ -326,6 +350,8 @@ export class LifecycleService {
               fail(`Worker limit reached (${MAX_WORKERS} in use: ${used.map((x) => `${x.id} ${x.status}`).join(', ')}). `
                 + 'Merge or end_agent a worker first. Nothing was changed.');
             }
+            const cappedNow = this.context.providerCapError(runId, provider);
+            if (cappedNow) fail(`${cappedNow} Nothing was changed.`, 409);
             const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch });
             store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task });
             store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
@@ -355,7 +381,8 @@ export class LifecycleService {
       ? ` Its worktree starts at ${wid}'s HEAD ${snap.head.slice(0, 10)}${snap.changed.length
         ? `, with its ${snap.changed.length} uncommitted path(s) carried over (verified identical)` : ' (it had no uncommitted changes)'}.`
       : '';
-    return `Handed ${wid} off to ${id} (role ${old.role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}.${carried} `
+    if (automatic) store.addMessage(runId, null, lead.id, 'system', `auto-handed off ${wid} → ${id}`);
+    return `${automatic ? 'Auto-h' : 'H'}anded ${wid} off to ${id} (role ${old.role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}.${carried} `
       + `${wid} is ended and frees its slot${old.worktreePath ? `; its worktree ${old.worktreePath} and branch ${old.branch} are kept` : ''}.`
       + `${gate !== null ? ` Its pending merge request (gate #${gate}) was rejected; request_merge ${id} when it reports.` : ''}`
       + `${carriedMessages ? ` ${carriedMessages} undelivered message(s) to ${wid} were included in the hand-over.` : ''}`
