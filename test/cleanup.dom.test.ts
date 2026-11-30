@@ -238,6 +238,49 @@ describe('workspace cleanup controls', () => {
     expect(empty.querySelector('[data-act="delete-branches"]')).toBeNull();
   });
 
+  it('warns that a paused worker will not auto-resume and shows its scheduled time', async () => {
+    const paused = structuredClone(state);
+    paused.current!.agents.push(agent('paused-coder', 'coder', {
+      provider: 'codex', status: 'paused', pauseReason: 'usage limit', resumeAt: '2026-01-02T03:04:00Z',
+    }));
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc: vi.fn(async () => paused) });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="end"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="end"]')!.click();
+    const row = container.querySelector('[data-ending-worker="paused-coder"]')!;
+    expect(container.textContent).toContain('paused workers will NOT auto-resume');
+    expect(row.textContent).toContain('paused-coder');
+    expect(row.textContent).toContain('coder · codex');
+    expect(row.textContent).toContain('paused');
+    expect(row.textContent).toContain('03:04 UTC');
+  });
+
+  it('lists active workers with role, provider, and status while excluding finished workers', async () => {
+    const active = structuredClone(state);
+    active.current!.agents.push(agent('active-reviewer', 'reviewer', { provider: 'codex', status: 'running', busy: true }));
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc: vi.fn(async () => active) });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="end"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="end"]')!.click();
+    const row = container.querySelector('[data-ending-worker="active-reviewer"]')!;
+    expect(row.textContent).toContain('reviewer · codex');
+    expect(row.textContent).toContain('running');
+    expect(container.querySelector('[data-ending-worker="coder-1"]')).toBeNull();
+    expect(container.querySelector('[data-ending-worker="reviewer-1"]')).toBeNull();
+  });
+
+  it('omits the worker-stop warning when no unfinished workers remain', async () => {
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc: vi.fn(async () => state) });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="end"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="end"]')!.click();
+    expect(container.querySelector('[data-ending-workers]')).toBeNull();
+    expect(container.textContent).not.toContain('paused workers will NOT auto-resume');
+  });
+
   it('archives a read-only worker by session only and refuses the lead session id', async () => {
     const archiveProject = vi.fn(async () => ({ ok: true as const }));
     const archiveSession = vi.fn(async () => ({ ok: true as const }));

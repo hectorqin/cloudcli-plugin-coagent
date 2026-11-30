@@ -112,6 +112,30 @@ describe('large timeline controls', () => {
     expect(full).toBe(2);
   });
 
+  it('drops the previous run cursors when the session switches runs', async () => {
+    vi.useFakeTimers();
+    const old = state(detail(), 'old-revision');
+    old.current!.messages[0].id = 900;
+    old.current!.events = [{ id: 800, runId: 'r', agentId: 'lead', type: 'turn_start', data: {}, createdAt: '' }];
+    const nextDetail = detail();
+    nextDetail.run = { ...nextDetail.run, id: 'r-new' };
+    const next = state(nextDetail, 'new-revision');
+    const fullPaths: string[] = [];
+    let full = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      if (path.startsWith('state/version')) return { runId: 'r-new', revision: 'new-revision' };
+      fullPaths.push(path);
+      return full++ === 0 ? old : next;
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(fullPaths).toHaveLength(2);
+    expect(fullPaths[1]).not.toContain('after_message');
+    expect(fullPaths[1]).not.toContain('after_event');
+    expect(container.textContent).toContain('Run r-new');
+  });
+
   it('preserves focused end options and filter text across background state changes', async () => {
     vi.useFakeTimers();
     let revision = 'one';
