@@ -62,7 +62,8 @@ export class MergeService {
         const title = summary.split('\n')[0].slice(0, 120);
         const verdict = review ? `Review round ${review.round}: ${review.verdict ?? review.status}` : 'Review: skipped by the lead';
         const body = `${summary}\n\n${verdict}\n\nReviewed commit: ${snapshot.workerHead}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`;
-        const existing = store.pullRequest(worker.id);
+        const recorded = store.pullRequest(worker.id);
+        const existing = recorded?.state?.toUpperCase() === 'OPEN' ? recorded : null;
         try {
           const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead,
             mergeBase: snapshot.mergeBase, title, body, workerId: worker.id, existing,

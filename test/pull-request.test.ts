@@ -17,6 +17,7 @@ class FakeRunner implements CommandRunner {
     if (args[0] === 'auth') return { stdout: 'ok', stderr: '' };
     if (args[0] === 'pr' && args[1] === 'list') return { stdout: JSON.stringify(this.existing), stderr: '' };
     if (args[0] === 'pr' && args[1] === 'create') return { stdout: 'https://github.test/o/r/pull/7', stderr: '' };
+    if (args[0] === 'pr' && args[1] === 'edit') return { stdout: '', stderr: '' };
     const target = args[2] ?? '';
     const number = target.endsWith('/9') ? 9 : 7;
     return { stdout: JSON.stringify({ number, url: target.startsWith('https://') ? target : `https://github.test/o/r/pull/${number}`, state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [], headRefOid: this.viewHeads.shift() ?? 'abc', baseRefName: 'main' }), stderr: '' };
@@ -42,7 +43,7 @@ describe('PullRequestService', () => {
 
   it('updates the recorded open PR with a non-force fast-forward push', async () => {
     const runner = new FakeRunner();
-    runner.viewHeads = ['def'];
+    runner.viewHeads = ['abc', 'def'];
     const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
       headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
     const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
@@ -51,6 +52,7 @@ describe('PullRequestService', () => {
     expect(runner.calls).toContainEqual({ file: 'git', args: ['push', 'origin', 'def:refs/heads/coagent/r/coder'] });
     expect(runner.calls.some((c) => c.file === 'git' && c.args.includes('--force'))).toBe(false);
     expect(runner.calls.some((c) => c.file === 'gh' && ['list', 'create'].includes(c.args[1]))).toBe(false);
+    expect(runner.calls).toContainEqual({ file: 'gh', args: ['pr', 'edit', existing.url, '--title', 'change', '--body', 'body'] });
   });
 
   it('refuses to update an open PR when the reviewed head is not a fast-forward', async () => {
@@ -65,6 +67,27 @@ describe('PullRequestService', () => {
     await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
       .rejects.toThrow(/does not fast-forward from recorded head abc/);
     expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+  });
+
+  it('creates a new PR when a recorded open PR was closed remotely before publication', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['def'];
+    const original = runner.run.bind(runner);
+    let viewedRecorded = false;
+    runner.run = async (file, args) => {
+      if (file === 'gh' && args[0] === 'pr' && args[1] === 'view' && !viewedRecorded) {
+        viewedRecorded = true;
+        runner.calls.push({ file, args });
+        return { stdout: JSON.stringify({ number: 9, url: args[2], state: 'CLOSED', headRefOid: 'abc', baseRefName: 'main' }), stderr: '' };
+      }
+      return original(file, args);
+    };
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
+    expect(pr).toMatchObject({ number: 7, headSha: 'def', state: 'OPEN' });
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'create')).toBe(true);
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'edit')).toBe(false);
   });
 
   it('does not reuse a closed PR and waits for the pushed head to become visible', async () => {

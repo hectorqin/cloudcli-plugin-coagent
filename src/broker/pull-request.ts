@@ -32,10 +32,13 @@ export class PullRequestService {
 
   async publish(input: { cwd: string; branch: string; headSha: string; mergeBase: string; title: string; body: string;
     workerId: string; existing?: PullRequestDTO | null; assertOwner?: () => void }): Promise<PullRequestDTO> {
+    let existing = input.existing ?? null;
     const remotes = (await this.git(input.cwd, 'remote')).split('\n').map((x) => x.trim()).filter(Boolean);
     if (!remotes.length) throw new Error('cannot publish PR: the lead repository has no git remote');
-    const remote = input.existing?.remote ?? (remotes.includes('origin') ? 'origin' : remotes[0]);
-    if (!remotes.includes(remote)) throw new Error(`cannot update PR #${input.existing!.number}: recorded remote ${remote} no longer exists`);
+    const remote = existing?.remote ?? (remotes.includes('origin') ? 'origin' : remotes[0]);
+    if (existing && !remotes.includes(remote)) {
+      throw new Error(`cannot update PR #${existing.number}: recorded remote ${remote} no longer exists`);
+    }
     const base = await this.git(input.cwd, 'branch', '--show-current');
     if (!base) throw new Error('cannot publish PR: the lead is not on a named base branch');
     try { await this.gh(input.cwd, 'auth', 'status'); }
@@ -43,22 +46,37 @@ export class PullRequestService {
       const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
       throw new Error(missing ? 'cannot publish PR: gh is not installed' : `cannot publish PR: gh is not authenticated (${firstLine(e)})`);
     }
+    if (existing) {
+      const number = existing.number;
+      const recorded = await this.view(input.cwd, existing.url)
+        .catch((e) => { throw new Error(`cannot update PR #${number}: gh pr view failed (${firstLine(e)})`); });
+      if (recorded.state?.toUpperCase() !== 'OPEN') existing = null;
+      else if (recorded.headRefOid && recorded.headRefOid !== existing.headSha) {
+        throw new Error(`cannot update PR #${existing.number}: remote head ${recorded.headRefOid} differs from recorded head ${existing.headSha}; call pr_status first`);
+      }
+    }
     try {
       await this.git(input.cwd, 'fetch', '--quiet', remote, `+refs/heads/${base}:refs/remotes/${remote}/${base}`);
       await this.git(input.cwd, 'merge-base', '--is-ancestor', input.mergeBase, `refs/remotes/${remote}/${base}`);
     } catch {
       throw new Error(`cannot publish PR: the remote ${remote}/${base} does not contain the reviewed base ${input.mergeBase}; push the lead branch first`);
     }
-    if (input.existing) {
-      if (input.existing.base !== base) throw new Error(`cannot update PR #${input.existing.number}: it targets ${input.existing.base}, not reviewed base branch ${base}`);
-      try { await this.git(input.cwd, 'merge-base', '--is-ancestor', input.existing.headSha, input.headSha); }
-      catch { throw new Error(`cannot update PR #${input.existing.number}: reviewed commit ${input.headSha} does not fast-forward from recorded head ${input.existing.headSha}`); }
+    if (existing) {
+      if (existing.base !== base) throw new Error(`cannot update PR #${existing.number}: it targets ${existing.base}, not reviewed base branch ${base}`);
+      try { await this.git(input.cwd, 'merge-base', '--is-ancestor', existing.headSha, input.headSha); }
+      catch { throw new Error(`cannot update PR #${existing.number}: reviewed commit ${input.headSha} does not fast-forward from recorded head ${existing.headSha}`); }
     }
     input.assertOwner?.();
     try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
     catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
 
-    let view = input.existing ? { number: input.existing.number, url: input.existing.url } : await this.findExisting(input.cwd, input.branch, base);
+    if (existing) {
+      input.assertOwner?.();
+      try { await this.gh(input.cwd, 'pr', 'edit', existing.url, '--title', input.title, '--body', input.body); }
+      catch (e) { throw new Error(`cannot update PR #${existing.number}: gh pr edit failed (${firstLine(e)})`); }
+    }
+
+    let view = existing ? { number: existing.number, url: existing.url } : await this.findExisting(input.cwd, input.branch, base);
     if (!view) {
       let url: string;
       input.assertOwner?.();

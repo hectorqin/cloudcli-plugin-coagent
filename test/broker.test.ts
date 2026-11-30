@@ -2380,6 +2380,29 @@ describe('first-class review protocol', () => {
     expect(store.pullRequest(w.id)!.headSha).not.toBe(oldHead);
   });
 
+  it('creates a new PR instead of reusing a recorded closed PR', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: sh(repo, 'rev-parse', 'HEAD'), base: 'main', state: 'CLOSED', mergeable: null,
+      mergeStateStatus: null, checks: [], checkedAt: new Date(clock).toISOString() });
+    const published: { existing?: unknown }[] = [];
+    const fake = { publish: async (input: { workerId: string; headSha: string; existing?: unknown }) => {
+      published.push(input);
+      return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/13', number: 13,
+        headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+        checks: [], checkedAt: new Date(clock).toISOString() };
+    } } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+    const opened = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(opened.ok, opened.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    expect(published).toHaveLength(1);
+    expect(published[0].existing).toBeNull();
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 13, state: 'OPEN' });
+  });
+
   it('selects the other provider, falls back explicitly when unavailable, and auto-ends reviewers', async () => {
     const w = await reportedCoder();
     const first = await requestAndReviewer(w);

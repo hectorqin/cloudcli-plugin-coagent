@@ -85,6 +85,8 @@ CloudCLI Claude/Codex 会话并停止。每个安装目录带 `.coagent-owned` �
     reviewed SHA, creates or reuses a PR with `gh`, and persists remote/URL/number/head/base. It never remotely merges by
     default. After reviewed rework, the same open PR may be updated only by a non-force fast-forward from its recorded
     head. Merge gates also snapshot the lead's branch name and expire if approval would target a different branch.
+    The branch name is stored with files in the existing `snapshot_files` JSON field (legacy arrays remain readable);
+    like the rest of the schema, this forward format is not guaranteed to be readable by an older plugin downgrade.
     `pr_status` and the tab refresh checks plus mergeable/merged state; a remotely merged PR transitions the
     worker to merged and performs normal worktree cleanup.
 - 生命周期：worker 完成后会话保留为 idle，可通过 `send_message` 返工（同 sessionId）；合并成功后删 worktree、保留分支；「结束协作」清理未合并 worktree 前二次确认。
