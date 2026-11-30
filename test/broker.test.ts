@@ -171,7 +171,9 @@ describe('identity and promotion', () => {
 
   it('lists templates and submits a template body with explicit defaults winning', async () => {
     const listed = await call('list_templates', {});
-    expect(listed.ok).toBe(false); // listing is lead-only and does not silently create a run
+    expect(listed.ok).toBe(true);
+    expect(listed.text).toMatch(/bugfix \[built-in\]/);
+    expect(store.runs()).toHaveLength(0); // discovery is read-only and does not silently create a run
     const submitted = await call('submit_plan', {
       template: 'bugfix', plan: 'Only touch parser.ts.', auto_review: false, max_rounds: 7, merge_strategy: 'pull_request',
     });
@@ -189,6 +191,40 @@ describe('identity and promotion', () => {
     const result = await call('submit_plan', { template: 'feature-pair' });
     expect(result.ok, result.text).toBe(true);
     expect(store.gates(store.runs()[0].id)[0].payload).toMatch(/Implement the feature with a coder/);
+  });
+
+  it('rejects bad fresh template submissions before promotion and reports validation as a tool error', async () => {
+    expect((await call('submit_plan', { template: 'typo' })).text).toMatch(/Unknown plan template "typo"/);
+    expect(store.runs()).toHaveLength(0);
+    expect((await call('submit_plan', {})).text).toMatch(/requires plan, template, or both/);
+    expect(store.runs()).toHaveLength(0);
+    const dir = path.join(repo, '.coagent/templates');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'bad.md'), 'not frontmatter');
+    const malformed = await call('submit_plan', { template: 'bad' });
+    expect(malformed.ok).toBe(false);
+    expect(malformed.text).toMatch(/^Invalid plan template repo\/bad\.md:/);
+    expect(malformed.text).not.toMatch(/internal error/);
+    expect(store.runs()).toHaveLength(0);
+  });
+
+  it('validates a resubmission before atomically changing run defaults and gates', async () => {
+    await call('submit_plan', { plan: 'original', merge_strategy: 'pull_request' });
+    const run = store.runs()[0];
+    const gates = store.gates(run.id).length;
+    const failed = await call('submit_plan', { template: 'bugfix', merge_strategy: 'local', max_rounds: 0 });
+    expect(failed.ok).toBe(false);
+    expect(store.run(run.id)).toMatchObject({ template: null, mergeStrategy: 'pull_request' });
+    expect(store.gates(run.id)).toHaveLength(gates);
+  });
+
+  it('keeps state usable and exposes an error when a visible template is malformed', () => {
+    const dir = path.join(repo, '.coagent/templates');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'bad.md'), 'broken');
+    const state = broker.state('lead-app', null);
+    expect(state.templates).toEqual([]);
+    expect(state.templatesError).toMatch(/^Invalid plan template repo\/bad\.md:/);
   });
 
   it('refuses to promote a session CloudCLI does not know', async () => {

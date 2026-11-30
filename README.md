@@ -35,6 +35,8 @@ Plan templates are Markdown files with strict YAML frontmatter and a plan skelet
 users can add `<data-dir>/templates/*.md`, and a lead repository can add `.coagent/templates/*.md`. Repository templates
 override user templates, which override same-named built-ins. Use `list_templates`, then pass `template` to
 `submit_plan`; explicit review/round/merge arguments override its defaults and optional plan text is appended to its body.
+Template discovery does not start a run. Invalid templates are rejected by planning tools; the tab remains usable and
+shows the validation error. Inline YAML comments are not part of the supported frontmatter subset; quote strings containing `#`.
 
 Merge strategy defaults to `local`: approval merges the exact reviewed snapshot into the lead's checked-out branch.
 Pass `merge_strategy: "pull_request"` to `submit_plan` to make it the run default, or to `request_merge` for one request.

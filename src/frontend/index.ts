@@ -347,7 +347,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const templates = state!.templates ?? [];
     const intro = `<div class="card sub">This session is not part of a coagent run. Ask any Claude or Codex session to
       “plan this and delegate it to sub-agents”: it calls <code>submit_plan</code> and becomes the lead.</div>`;
-    const templateList = `<h3>Templates</h3>${templates.map((template) => `<div class="card"><div class="row"><b>${esc(template.name)}</b><span class="badge">${esc(template.source)}</span></div>
+    const templateList = `<h3>Templates</h3>${state!.templatesError ? `<div class="card err">${esc(state!.templatesError)}</div>` : ''}${templates.map((template) => `<div class="card"><div class="row"><b>${esc(template.name)}</b><span class="badge">${esc(template.source)}</span></div>
       <div class="sub">${esc(template.description)}</div><div class="sub">${template.steps.map((step) => esc(step.role)).join(' → ')}</div></div>`).join('')}`;
     return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)}
@@ -388,7 +388,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       return target?.kind === 'project' ? typeof api.archiveProject === 'function' : !!target && typeof api.archiveSession === 'function';
     });
     const stoppedWorkers = d.agents.filter((a) => a.id !== d.run.leadAgentId && !['reported', 'merged', 'ended'].includes(a.status));
-    const templateSummary = `<details style="padding:0 16px 8px"><summary>Templates (${state!.templates?.length ?? 0})</summary>${(state!.templates ?? [])
+    const templateSummary = `<details style="padding:0 16px 8px"><summary>Templates (${state!.templates?.length ?? 0})</summary>${state!.templatesError ? `<div class="err">${esc(state!.templatesError)}</div>` : ''}${(state!.templates ?? [])
       .map((template) => `<div class="sub"><b>${esc(template.name)}</b> · ${esc(template.source)} · ${esc(template.description)}</div>`).join('')}</details>`;
     const pausedWorkers = stoppedWorkers.some((a) => a.status === 'paused');
     const stoppedWorkerList = stoppedWorkers.length ? `<div data-ending-workers>

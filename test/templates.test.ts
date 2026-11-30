@@ -36,6 +36,8 @@ describe('plan templates', () => {
     ['invalid names', markdown('../bad'), /name must use lowercase/],
     ['missing body', markdown('bad').replace('Plan bad.', ''), /body must not be empty/],
     ['invalid provider', markdown('bad').replace('provider: claude', 'provider: other'), /provider must be claude or codex/],
+    ['duplicate steps', markdown('bad').replace('auto_review:', 'steps:\n  - role: tester\nauto_review:'), /duplicate field steps/],
+    ['inline comments', markdown('bad').replace('description: bad', 'description: bad # comment'), /inline YAML comments are not supported/],
   ])('rejects %s with a clear error', (_label, input, expected) => {
     expect(() => parseTemplate(input as string, 'fixture.md')).toThrow(expected as RegExp);
   });

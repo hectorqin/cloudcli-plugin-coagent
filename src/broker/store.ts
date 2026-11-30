@@ -723,17 +723,17 @@ export class Store {
     this.db.prepare('UPDATE runs SET template = ? WHERE id = ?').run(template, runId);
   }
   /** Forward-compatible with optional C12 fields that may be supplied by a parallel run-schema migration. */
-  setOptionalTemplateFields(runId: string, fields: { budget?: number; autoHandoffAfterMinutes?: number }): string[] {
+  setOptionalTemplateFields(runId: string, fields: { budget?: number; autoHandoffAfterMinutes?: number } | null): string[] {
     const columns = new Set((this.db.prepare('PRAGMA table_info(runs)').all() as Row[]).map((row) => String(row.name)));
     const ignored: string[] = [];
-    if (fields.budget !== undefined) {
-      if (columns.has('budget')) this.db.prepare('UPDATE runs SET budget = ? WHERE id = ?').run(fields.budget, runId);
-      else ignored.push('budget');
+    if (columns.has('budget')) this.db.prepare('UPDATE runs SET budget = ? WHERE id = ?').run(fields?.budget ?? null, runId);
+    else if (fields?.budget !== undefined) {
+      ignored.push('budget');
     }
-    if (fields.autoHandoffAfterMinutes !== undefined) {
-      if (columns.has('auto_handoff_after_minutes')) this.db.prepare('UPDATE runs SET auto_handoff_after_minutes = ? WHERE id = ?')
-        .run(fields.autoHandoffAfterMinutes, runId);
-      else ignored.push('auto_handoff_after_minutes');
+    if (columns.has('auto_handoff_after_minutes')) {
+      this.db.prepare('UPDATE runs SET auto_handoff_after_minutes = ? WHERE id = ?').run(fields?.autoHandoffAfterMinutes ?? null, runId);
+    } else if (fields?.autoHandoffAfterMinutes !== undefined) {
+      ignored.push('auto_handoff_after_minutes');
     }
     return ignored;
   }

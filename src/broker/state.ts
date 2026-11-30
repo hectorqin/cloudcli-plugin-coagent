@@ -22,12 +22,19 @@ export class StateService {
     const templateRepo = showRun ? store.run(showRun)?.projectPath
       : me ? store.run(me.runId)?.projectPath
         : appSessionId ? cloudcli.sessionByAppId(appSessionId)?.projectPath : null;
+    let templates: StateDTO['templates'] = [];
+    let templatesError: string | undefined;
+    try {
+      templates = loadTemplates(templateRepo ?? null).map(({ name, description, source, steps }) => ({ name, description, source, steps }));
+    } catch (error) {
+      templatesError = (error as Error).message;
+    }
     return {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
       current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
       runs: store.runSummaries(), runsCount: store.runCount(),
-      templates: loadTemplates(templateRepo ?? null).map(({ name, description, source, steps }) => ({ name, description, source, steps })),
+      templates, ...(templatesError ? { templatesError } : {}),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
     };

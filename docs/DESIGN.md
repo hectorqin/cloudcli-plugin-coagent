@@ -264,4 +264,6 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 正文是 plan skeleton。加载优先级为 lead 仓库 `.coagent/templates/*.md`、`DATA_DIR/templates/*.md`、插件内置
 `templates/*.md`；同名取较早来源。加载器拒绝未知字段、非法类型、路径穿越和指向目录外的 symlink。
 `list_templates` 返回来源与步骤；`submit_plan(template, plan?)` 用显式参数覆盖模板默认值，把正文与补充 plan 拼接，
-并把模板名持久化到 run（v12）。Tab 的 run header 显示所选模板，并只读列出当前仓库可见模板及来源。
+并把模板名持久化到 run（v12）。`list_templates` 在 run 创建前也可只读调用；无效模板会让 planning tool 明确失败，
+但 `/state` 降级为空列表并返回 `templatesError`，因此 Tab 仍可用且会显示错误。Tab 的 run header 显示所选模板，
+并只读列出当前仓库可见模板及来源。

@@ -39,6 +39,7 @@ function stringValue(raw: string, origin: string, field: string): string {
     if (!value.endsWith("'") || value.length < 2) return error(origin, `${field} has invalid single-quoted syntax`);
     return value.slice(1, -1).replaceAll("''", "'");
   }
+  if (value.includes('#')) return error(origin, `${field} contains an unquoted #; inline YAML comments are not supported (quote the value)`);
   if (/^[\[{]/.test(value) || /[\]}]$/.test(value)) return error(origin, `${field} must be a scalar string`);
   return value;
 }
@@ -65,6 +66,7 @@ export function parseTemplate(markdown: string, origin = '<template>'): PlanTemp
   const steps: TemplateStepDTO[] = [];
   let current: Record<string, string> | null = null;
   let inSteps = false;
+  let sawSteps = false;
   const finishStep = () => {
     if (!current) return;
     const unknown = Object.keys(current).filter((key) => !['role', 'provider', 'note'].includes(key));
@@ -80,7 +82,10 @@ export function parseTemplate(markdown: string, origin = '<template>'): PlanTemp
 
   for (const [index, line] of frontmatter.split('\n').entries()) {
     if (!line.trim() || line.trimStart().startsWith('#')) continue;
-    if (/^steps:\s*$/.test(line)) { finishStep(); inSteps = true; continue; }
+    if (/^steps:\s*$/.test(line)) {
+      if (sawSteps) error(origin, 'duplicate field steps');
+      finishStep(); inSteps = true; sawSteps = true; continue;
+    }
     if (inSteps && /^\s+-\s+/.test(line)) {
       finishStep(); current = {};
       const match = /^\s+-\s+([a-z_]+):\s*(.*)$/.exec(line)

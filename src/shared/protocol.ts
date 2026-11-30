@@ -302,6 +302,8 @@ export interface StateDTO {
   runs: (RunDTO & { agentCount: number; pendingGates: number })[];
   /** Templates visible to the selected/current lead repository, in override order. */
   templates?: TemplateDTO[];
+  /** A malformed or unreadable template never breaks state; the tab displays this source-scoped validation error. */
+  templatesError?: string;
   /** Total run count; `runs` contains only the newest 50. */
   runsCount?: number;
   /** Non-null ids mean older timeline rows can be requested with the corresponding `before_*` query. */

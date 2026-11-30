@@ -280,7 +280,7 @@ const agentId = z.string().optional()
 const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
   {
     name: 'list_templates',
-    description: 'LEAD ONLY: list visible plan templates, including their source and role steps. Repository templates override user and built-in templates.',
+    description: 'List visible plan templates, including their source and role steps, without starting a run. Repository templates override user and built-in templates.',
     shape: {},
   },
   {
