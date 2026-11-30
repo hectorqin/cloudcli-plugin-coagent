@@ -42,7 +42,8 @@ describe('pull request strategy with a bare remote', () => {
 
     const runner = new FakeGhRunner(reviewed);
     const pr = await new PullRequestService(runner).publish({ cwd: repo, branch: 'coagent/r-1/coder-1', headSha: reviewed,
-      title: 'feature', body: 'summary\n\nReview round 1: pass\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)', workerId: 'coder-1' });
+      mergeBase: await git(repo, 'merge-base', 'main', reviewed), title: 'feature',
+      body: 'summary\n\nReview round 1: pass\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)', workerId: 'coder-1' });
     expect(await git(repo, '--git-dir', remote, 'rev-parse', 'refs/heads/coagent/r-1/coder-1')).toBe(reviewed);
     expect(pr).toMatchObject({ number: 42, headSha: reviewed, base: 'main', remote: 'origin' });
     expect(runner.body.endsWith('🤖 Generated with [Claude Code](https://claude.com/claude-code)')).toBe(true);

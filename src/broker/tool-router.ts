@@ -279,6 +279,10 @@ export class ToolRouter {
         const skipReason = skip ? str(a.reason, 'reason') : null;
         const strategy = (a.merge_strategy ?? run.mergeStrategy ?? 'local') as MergeStrategyName;
         if (strategy !== 'local' && strategy !== 'pull_request') fail('merge_strategy must be local or pull_request.');
+        const published = store.pullRequest(wid);
+        if (published?.state?.toUpperCase() === 'OPEN') {
+          fail(`${wid} already has open PR #${published.number} (${published.url}); call pr_status instead of ${strategy === 'local' ? 'merging it locally' : 'publishing it again'}.`);
+        }
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : (w!.result ?? '(no summary)');
         const worktreePath = w!.worktreePath!;
         // Serialized with merges and endRun on this repository: the worktree cannot be removed under us.

@@ -52,8 +52,8 @@ export class MergeService {
         const verdict = review ? `Review round ${review.round}: ${review.verdict ?? review.status}` : 'Review: skipped by the lead';
         const body = `${summary}\n\n${verdict}\n\nReviewed commit: ${snapshot.workerHead}\n\n🤖 Generated with [Claude Code](https://claude.com/claude-code)`;
         try {
-          const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead, title, body, workerId: worker.id });
-          if (pr.headSha !== snapshot.workerHead) return { ok: false, reason: `published PR head ${pr.headSha} does not match reviewed commit ${snapshot.workerHead}`, conflicts: [] };
+          const pr = await pullRequests!.publish({ cwd: lead.cwd, branch: worker.branch!, headSha: snapshot.workerHead,
+            mergeBase: snapshot.mergeBase, title, body, workerId: worker.id });
           store.savePullRequest(pr);
           return { ok: true, kind: 'pull_request', pr };
         } catch (e) { return { ok: false, reason: (e as Error).message, conflicts: [] }; }
@@ -181,17 +181,27 @@ export class MergeService {
     const existing = store.pullRequest(workerId) ?? fail(`${workerId} has no published pull request.`);
     const pr = await pullRequests!.status(lead.cwd, existing);
     store.savePullRequest(pr);
-    if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged') {
-      store.transaction(() => { store.updateAgent(worker.id, { status: 'merged' }); store.cancelQueued(worker.id); });
+    if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged') await this.withLeadRepo(lead, async () => {
+      let current = store.agent(workerId);
+      const recorded = store.pullRequest(workerId);
+      if (!current || GONE.has(current.status) || !recorded || recorded.headSha !== pr.headSha) return;
+      if (this.context.workerInFlight(current.id) || store.pendingCount(current.id) > 0 || store.pendingGate(run.id, 'merge', current.id)) return;
+      if (!current.branch || await git.resolve(lead.cwd, current.branch).catch(() => null) !== pr.headSha) return;
+      // git.resolve yielded: a queued rework could have started meanwhile. Re-read immediately before the synchronous
+      // terminal transition; once status is merged, delivery refuses new work and queued messages are cancelled.
+      current = store.agent(workerId);
+      if (!current || GONE.has(current.status) || this.context.workerInFlight(current.id) || store.pendingCount(current.id) > 0
+        || store.pendingGate(run.id, 'merge', current.id) || current.branch !== worker.branch) return;
+      store.transaction(() => { store.updateAgent(current.id, { status: 'merged' }); store.cancelQueued(current.id); });
       let removed = false;
-      if (worker.worktreePath) {
-        removed = await git.removeWorktree(worker.worktreePath).then(() => true).catch((e) => {
-          this.context.log('worktree remove failed after remote merge', { runId: run.id, agentId: worker.id, error: e }); return false;
+      if (current.worktreePath) {
+        removed = await git.removeWorktree(current.worktreePath).then(() => true).catch((e) => {
+          this.context.log('worktree remove failed after remote merge', { runId: run.id, agentId: current.id, error: e }); return false;
         });
-        if (removed) store.updateAgent(worker.id, { worktreePath: null });
+        if (removed) store.updateAgent(current.id, { worktreePath: null });
       }
-      store.addEvent(run.id, worker.id, 'merge', { ok: true, strategy: 'pull_request', remoteMerged: true, pr: pr.url, number: pr.number });
-    }
+      store.addEvent(run.id, current.id, 'merge', { ok: true, strategy: 'pull_request', remoteMerged: true, pr: pr.url, number: pr.number });
+    });
     return pr;
   }
 

@@ -24,12 +24,13 @@ type GhView = {
 const firstLine = (error: unknown) => (error as Error).message.split('\n')[0];
 
 export class PullRequestService {
-  constructor(private runner: CommandRunner = commandRunner, private now: () => Date = () => new Date()) { }
+  constructor(private runner: CommandRunner = commandRunner, private now: () => Date = () => new Date(),
+    private delay: (ms: number) => Promise<void> = (ms) => new Promise((resolve) => setTimeout(resolve, ms))) { }
 
   private async git(cwd: string, ...args: string[]) { return (await this.runner.run('git', args, cwd)).stdout.trim(); }
   private async gh(cwd: string, ...args: string[]) { return (await this.runner.run('gh', args, cwd)).stdout.trim(); }
 
-  async publish(input: { cwd: string; branch: string; headSha: string; title: string; body: string; workerId: string }): Promise<PullRequestDTO> {
+  async publish(input: { cwd: string; branch: string; headSha: string; mergeBase: string; title: string; body: string; workerId: string }): Promise<PullRequestDTO> {
     const remotes = (await this.git(input.cwd, 'remote')).split('\n').map((x) => x.trim()).filter(Boolean);
     if (!remotes.length) throw new Error('cannot publish PR: the lead repository has no git remote');
     const remote = remotes.includes('origin') ? 'origin' : remotes[0];
@@ -40,28 +41,57 @@ export class PullRequestService {
       const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
       throw new Error(missing ? 'cannot publish PR: gh is not installed' : `cannot publish PR: gh is not authenticated (${firstLine(e)})`);
     }
+    try {
+      await this.git(input.cwd, 'fetch', '--quiet', remote, `+refs/heads/${base}:refs/remotes/${remote}/${base}`);
+      await this.git(input.cwd, 'merge-base', '--is-ancestor', input.mergeBase, `refs/remotes/${remote}/${base}`);
+    } catch {
+      throw new Error(`cannot publish PR: the remote ${remote}/${base} does not contain the reviewed base ${input.mergeBase}; push the lead branch first`);
+    }
     try { await this.git(input.cwd, 'push', remote, `${input.headSha}:refs/heads/${input.branch}`); }
     catch (e) { throw new Error(`cannot publish PR: push to ${remote} was rejected (${firstLine(e)})`); }
 
-    let view = await this.findExisting(input.cwd, input.branch);
+    let view = await this.findExisting(input.cwd, input.branch, base);
     if (!view) {
       let url: string;
-      try { url = await this.gh(input.cwd, 'pr', 'create', '--base', base, '--head', input.branch, '--title', input.title, '--body', input.body); }
-      catch (e) { throw new Error(`cannot publish PR: gh pr create failed (${firstLine(e)})`); }
-      view = await this.view(input.cwd, url.trim());
+      try {
+        url = await this.gh(input.cwd, 'pr', 'create', '--base', base, '--head', input.branch, '--title', input.title, '--body', input.body);
+        view = { number: 0, url: url.trim() };
+      } catch (e) {
+        // Another publisher may have won between list and create. Reuse only a matching open PR; otherwise surface
+        // the original error and leave the database untouched.
+        view = await this.findExisting(input.cwd, input.branch, base).catch(() => null);
+        if (!view) throw new Error(`cannot publish PR: gh pr create failed (${firstLine(e)})`);
+      }
     }
+    view = await this.viewAtHead(input.cwd, view.url, input.headSha);
     return this.dto(input.workerId, remote, input.headSha, base, view);
   }
 
   async status(cwd: string, pr: PullRequestDTO): Promise<PullRequestDTO> {
-    try { return { ...this.dto(pr.workerId, pr.remote, pr.headSha, pr.base, await this.view(cwd, pr.url)), headSha: pr.headSha }; }
+    try {
+      const view = await this.view(cwd, pr.url);
+      if (view.headRefOid && view.headRefOid !== pr.headSha) {
+        throw new Error(`PR head ${view.headRefOid} differs from reviewed commit ${pr.headSha}`);
+      }
+      return { ...this.dto(pr.workerId, pr.remote, pr.headSha, pr.base, view), headSha: pr.headSha };
+    }
     catch (e) { throw new Error(`cannot refresh PR status: ${firstLine(e)}`); }
   }
 
-  private async findExisting(cwd: string, branch: string): Promise<GhView | null> {
-    const raw = await this.gh(cwd, 'pr', 'list', '--head', branch, '--state', 'all', '--json', 'number,url,state,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,baseRefName');
+  private async findExisting(cwd: string, branch: string, base: string): Promise<GhView | null> {
+    const raw = await this.gh(cwd, 'pr', 'list', '--head', branch, '--state', 'open', '--json', 'number,url,state,mergeable,mergeStateStatus,statusCheckRollup,headRefOid,baseRefName');
     const rows = JSON.parse(raw || '[]') as GhView[];
-    return rows[0] ?? null;
+    return rows.find((row) => row.state?.toUpperCase() === 'OPEN' && row.baseRefName === base) ?? null;
+  }
+
+  private async viewAtHead(cwd: string, url: string, headSha: string): Promise<GhView> {
+    let last: GhView | null = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      last = await this.view(cwd, url);
+      if (last.headRefOid === headSha) return last;
+      if (attempt < 2) await this.delay(200);
+    }
+    throw new Error(`cannot publish PR: branch was pushed and PR ${url} may exist, but its visible head ${last?.headRefOid ?? 'is unknown'} does not yet match reviewed commit ${headSha}; refresh and retry`);
   }
 
   private async view(cwd: string, target: string): Promise<GhView> {

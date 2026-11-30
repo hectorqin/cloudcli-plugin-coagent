@@ -5,6 +5,7 @@ class FakeRunner implements CommandRunner {
   calls: { file: string; args: string[] }[] = [];
   remotes = 'origin';
   existing: unknown[] = [];
+  viewHeads: string[] = [];
   fail?: string;
   async run(file: string, args: string[]) {
     this.calls.push({ file, args });
@@ -12,14 +13,17 @@ class FakeRunner implements CommandRunner {
     if (file === 'git' && args[0] === 'remote') return { stdout: this.remotes, stderr: '' };
     if (file === 'git' && args[0] === 'branch') return { stdout: 'main', stderr: '' };
     if (file === 'git' && args[0] === 'push') return { stdout: '', stderr: '' };
+    if (file === 'git') return { stdout: '', stderr: '' };
     if (args[0] === 'auth') return { stdout: 'ok', stderr: '' };
     if (args[0] === 'pr' && args[1] === 'list') return { stdout: JSON.stringify(this.existing), stderr: '' };
     if (args[0] === 'pr' && args[1] === 'create') return { stdout: 'https://github.test/o/r/pull/7', stderr: '' };
-    return { stdout: JSON.stringify({ number: 7, url: 'https://github.test/o/r/pull/7', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [], headRefOid: 'abc', baseRefName: 'main' }), stderr: '' };
+    const target = args[2] ?? '';
+    const number = target.endsWith('/9') ? 9 : 7;
+    return { stdout: JSON.stringify({ number, url: target.startsWith('https://') ? target : `https://github.test/o/r/pull/${number}`, state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [], headRefOid: this.viewHeads.shift() ?? 'abc', baseRefName: 'main' }), stderr: '' };
   }
 }
 
-const input = { cwd: '/repo', branch: 'coagent/r/coder', headSha: 'abc', title: 'change', body: 'body', workerId: 'coder' };
+const input = { cwd: '/repo', branch: 'coagent/r/coder', headSha: 'abc', mergeBase: 'base', title: 'change', body: 'body', workerId: 'coder' };
 
 describe('PullRequestService', () => {
   it('pushes the exact reviewed SHA and creates a PR', async () => {
@@ -36,6 +40,17 @@ describe('PullRequestService', () => {
     expect(runner.calls.some((c) => c.args[1] === 'create')).toBe(false);
   });
 
+  it('does not reuse a closed PR and waits for the pushed head to become visible', async () => {
+    const runner = new FakeRunner();
+    runner.existing = [{ number: 8, url: 'https://github.test/pull/8', state: 'CLOSED', headRefOid: 'old', baseRefName: 'main' }];
+    runner.viewHeads = ['old', 'old', 'abc'];
+    const pr = await new PullRequestService(runner, () => new Date(), async () => undefined).publish(input);
+    expect(pr.number).toBe(7);
+    expect(runner.calls.some((c) => c.args[1] === 'create')).toBe(true);
+    expect(runner.calls.filter((c) => c.args[1] === 'view')).toHaveLength(3);
+    expect(runner.calls.find((c) => c.args[1] === 'list')?.args).toContain('open');
+  });
+
   it('reports no remote, missing gh, and rejected pushes clearly', async () => {
     const noRemote = new FakeRunner(); noRemote.remotes = '';
     await expect(new PullRequestService(noRemote).publish(input)).rejects.toThrow(/no git remote/);
@@ -43,5 +58,14 @@ describe('PullRequestService', () => {
     await expect(new PullRequestService(noGh).publish(input)).rejects.toThrow(/gh is not installed/);
     const rejected = new FakeRunner(); rejected.fail = 'git:push origin';
     await expect(new PullRequestService(rejected).publish(input)).rejects.toThrow(/push to origin was rejected/);
+    const unpushedBase = new FakeRunner(); unpushedBase.fail = 'git:merge-base --is-ancestor';
+    await expect(new PullRequestService(unpushedBase).publish(input)).rejects.toThrow(/push the lead branch first/);
+  });
+
+  it('refuses a status result whose PR head moved away from the reviewed commit', async () => {
+    const runner = new FakeRunner(); runner.viewHeads = ['different'];
+    await expect(new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
+      url: 'https://github.test/o/r/pull/7', number: 7, headSha: 'abc', base: 'main', state: 'OPEN',
+      mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null })).rejects.toThrow(/differs from reviewed commit/);
   });
 });

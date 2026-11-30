@@ -32,6 +32,7 @@ const LANE_COLORS = ['#8b949e', '#4493f8', '#a371f7', '#3fb950', '#d29922', '#db
 let teardown: (() => void) | null = null;
 
 const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+const httpsUrl = (s: unknown) => typeof s === 'string' && s.startsWith('https://') ? s : null;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s);
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -575,8 +576,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
           <button data-act="newtab" data-id="${esc(a.appSessionId)}">Open ↗</button>` : ''}${close}</div>
       <div class="sub">${esc(a.cwd)}${a.branch ? ` · ${esc(a.branch)}` : ''}</div>
       ${drawerUsageHtml(a.usage)}
-      ${a.pullRequest ? `<div class="card sub"><b>PR #${a.pullRequest.number}</b> · ${esc(a.pullRequest.state ?? 'unknown')} · mergeable ${esc(a.pullRequest.mergeable ?? 'unknown')} · checks ${esc(a.pullRequest.mergeStateStatus ?? 'unknown')}<br>
-        <a href="${esc(a.pullRequest.url)}">${esc(a.pullRequest.url)}</a><br>head ${esc(a.pullRequest.headSha)} → ${esc(a.pullRequest.base)} · remote ${esc(a.pullRequest.remote)}
+      ${a.pullRequest ? `<div class="card sub"><b>PR #${a.pullRequest.number}</b> · ${esc(a.pullRequest.state ?? 'unknown')} · mergeable ${esc(a.pullRequest.mergeable ?? 'unknown')} · merge state ${esc(a.pullRequest.mergeStateStatus ?? 'unknown')}<br>
+        ${httpsUrl(a.pullRequest.url) ? `<a href="${esc(a.pullRequest.url)}">${esc(a.pullRequest.url)}</a>` : esc(a.pullRequest.url)}<br>head ${esc(a.pullRequest.headSha)} → ${esc(a.pullRequest.base)} · remote ${esc(a.pullRequest.remote)}
         <details><summary>CI checks (${a.pullRequest.checks.length})</summary><pre>${esc(JSON.stringify(a.pullRequest.checks, null, 2))}</pre></details>
         ${!ended ? `<button data-act="pr-status" data-id="${esc(a.id)}">Refresh PR status</button>` : ''}</div>` : ''}
       ${a.lastError ? `<div class="err sub">${esc(a.lastError)}</div>` : ''}

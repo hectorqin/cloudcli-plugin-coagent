@@ -498,8 +498,16 @@ describe('merge gate', () => {
     expect(store.pullRequest(w.id)).toMatchObject({ number: 12, headSha: gate.snapshot!.workerHead, base: 'main' });
     expect(store.agent(w.id)!.status).not.toBe('merged');
     expect(fs.existsSync(w.worktreePath!)).toBe(true);
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'local', skip_review: true, reason: 'fixture' })).text)
+      .toMatch(/already has open PR #12/);
     remoteState = 'MERGED';
-    const status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
+    store.busy.add(w.id); // a rework turn started after publication; remote status must not delete its worktree
+    let status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
+    expect(status.ok, status.text).toBe(true);
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    expect(fs.existsSync(w.worktreePath!)).toBe(true);
+    store.busy.delete(w.id);
+    status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
     expect(status.ok, status.text).toBe(true);
     expect(store.agent(w.id)!.status).toBe('merged');
     expect(fs.existsSync(w.worktreePath!)).toBe(false);
