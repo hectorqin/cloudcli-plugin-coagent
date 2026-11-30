@@ -24,12 +24,19 @@ them, and merges their branches. The user approves the plan and every merge in t
   pending plan/merge approvals.
 
 Tools: `submit_plan`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
-`report_review`, `request_merge`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
+`report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
 summary in ordinary delivery; `get_result` fetches full details on demand. With a Claude lead, plan and merge approvals
 appear as a form in the lead's chat (MCP elicitation), and
 `wait_for_agents` keeps the call open until the workers are done, so delegation reads like native subagents. With the
 CloudCLI fork's `toolRenderers` extension point, these calls render as live worker cards.
 Protocol prompts live in `prompts/` and are read fresh on every use.
+
+Merge strategy defaults to `local`: approval merges the exact reviewed snapshot into the lead's checked-out branch.
+Pass `merge_strategy: "pull_request"` to `submit_plan` to make it the run default, or to `request_merge` for one request.
+PR approval publishes (but never remotely merges) the reviewed SHA: CoAgent pushes the worker branch, uses authenticated
+`gh` to create or reuse a PR into the lead's current branch, and records its URL, number, head, base, and remote. Use
+`pr_status` or “Refresh PR status” in the tab to refresh checks and GitHub mergeability/state. Once GitHub reports the PR
+merged, the worker becomes merged and its worktree is cleaned up.
 
 ## Install / Upgrade / Uninstall
 

@@ -64,12 +64,12 @@ describe('versioned schema migrations', () => {
     old.exec('ALTER TABLE gates DROP COLUMN skip_review_reason');
     old.exec('PRAGMA user_version = 8');
     old.prepare('INSERT INTO kv(k,v) VALUES (?,?)').run('v8-data', 'preserved');
-    expect(pendingMigrations(old)).toEqual(['v9: structured worker review rounds']);
+    expect(pendingMigrations(old)).toEqual(['v9: structured worker review rounds', 'v10: pull request merge strategy']);
     old.close();
 
     new Store(file).close();
     const db = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(db)).toBe(9);
+    expect(userVersion(db)).toBe(SCHEMA_VERSION);
     expect(db.prepare("SELECT v FROM kv WHERE k='v8-data'").get()).toEqual({ v: 'preserved' });
     expect((db.prepare('PRAGMA table_info(reviews)').all() as { name: string }[]).map((x) => x.name)).toEqual(expect.arrayContaining([
       'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict', 'findings', 'worker_head',
@@ -80,6 +80,27 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(db)).toEqual([]);
     db.close();
     expect(fs.readdirSync(path.join(dir, 'backups'))).toHaveLength(1);
+  });
+
+  it('upgrades v9 with run/gate strategies and pull request metadata', () => {
+    const { file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE pull_requests');
+    old.exec('ALTER TABLE runs DROP COLUMN merge_strategy');
+    old.exec('ALTER TABLE gates DROP COLUMN merge_strategy');
+    old.exec('PRAGMA user_version = 9');
+    expect(pendingMigrations(old)).toEqual(['v10: pull request merge strategy']);
+    old.close();
+    const store = new Store(file);
+    store.createRun('r-pr', 'lead-pr', '/repo');
+    expect(store.run('r-pr')!.mergeStrategy).toBe('local');
+    store.close();
+    const db = new DatabaseSync(file, { readOnly: true });
+    expect(userVersion(db)).toBe(10);
+    expect((db.prepare('PRAGMA table_info(pull_requests)').all() as { name: string }[]).map((x) => x.name))
+      .toEqual(expect.arrayContaining(['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'checks']));
+    db.close();
   });
 
   it.each([1, 2, 3, 4, 5, 6])('upgrades the historical v%i shape, preserves data, and is idempotent', (version) => {
@@ -119,7 +140,7 @@ describe('versioned schema migrations', () => {
 
     new Store(file).close();
     const upgraded = new DatabaseSync(file, { readOnly: true });
-    expect(userVersion(upgraded)).toBe(9);
+    expect(userVersion(upgraded)).toBe(SCHEMA_VERSION);
     expect((upgraded.prepare('PRAGMA table_info(agents)').all() as { name: string }[]).map((x) => x.name))
       .toEqual(expect.arrayContaining(['result_details', 'result_files', 'result_verification', 'result_open_issues']));
     expect(upgraded.prepare("SELECT result FROM agents WHERE id = 'lead'").get()).toEqual({ result: 'existing summary' });

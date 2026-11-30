@@ -4,7 +4,7 @@ import path from 'node:path';
 import type {
   AgentDTO, AgentStatus, DeliveryState, EventDTO, EventType, GateDTO, GateKind, GateStatus, MergeSnapshot,
   AgentUsageDTO, MergeSnapshotData, MessageDTO, PlanStatus, Provider, RunDTO, RunUsageDTO, TurnOutcome,
-  ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict,
+  ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO,
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
@@ -204,6 +204,17 @@ const GATE_REVIEWS_FRAGMENT: SchemaFragment = {
   table: 'gates', columns: { review_rounds: "TEXT NOT NULL DEFAULT '[]'", skip_review_reason: 'TEXT' },
 };
 
+const PULL_REQUEST_FRAGMENT: SchemaFragment = {
+  table: 'runs',
+  columns: { merge_strategy: "TEXT NOT NULL DEFAULT 'local'" },
+  create: `CREATE TABLE IF NOT EXISTS pull_requests (
+    worker_id TEXT PRIMARY KEY REFERENCES agents(id), remote TEXT NOT NULL, url TEXT NOT NULL, number INTEGER NOT NULL,
+    head_sha TEXT NOT NULL, base TEXT NOT NULL, state TEXT, mergeable TEXT, merge_state_status TEXT,
+    checks TEXT NOT NULL DEFAULT '[]', checked_at TEXT
+  )`,
+};
+const GATE_STRATEGY_FRAGMENT: SchemaFragment = { table: 'gates', columns: { merge_strategy: 'TEXT' } };
+
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
   indexes: {
@@ -295,8 +306,8 @@ const fragmentStep = (version: number, description: string, fragments: readonly 
  * - Also update Store.diagnostics() (its `expected` column map) for new tables/columns; pendingMigrations() and the
  *   repair list follow from `repair` automatically.
  * - Add the shape to test/migrations.test.ts (upgrade from N-1, idempotent, backup only on the version change).
- * - Reserved for branches in flight: v8 = result details (A2), v9 = reviews (A3). Take the next free number when
- *   rebasing onto whichever lands first.
+ * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10). Parallel branches must renumber
+ *   their appended step when rebasing if another migration lands first.
  */
 export const MIGRATIONS: readonly VersionedMigration[] = [
   { version: 1, description: 'initial run, agent, message, gate and event schema', repair: BASE_FRAGMENTS,
@@ -309,6 +320,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(7, 'hot-path query indexes', [HOT_INDEXES_FRAGMENT]),
   fragmentStep(8, 'structured agent result details', [RESULT_DETAILS_FRAGMENT], 'agents'),
   fragmentStep(9, 'structured worker review rounds', [REVIEWS_FRAGMENT, GATE_REVIEWS_FRAGMENT], 'reviews'),
+  fragmentStep(10, 'pull request merge strategy', [PULL_REQUEST_FRAGMENT, GATE_STRATEGY_FRAGMENT], 'pull_requests'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -483,17 +495,18 @@ export class Store {
 
   diagnostics(now = Date.now()) {
     const expected: Record<string, string[]> = {
-      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at'],
+      runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
         'result_details', 'result_files', 'result_verification', 'result_open_issues'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
         'delivery_state', 'attempts', 'lease_until'],
       gates: ['id', 'run_id', 'kind', 'status', 'created_at', 'worker_head', 'lead_head', 'merge_base',
-        'diff_stat', 'name_status', 'snapshot_files', 'unified_diff', 'diff_truncated', 'review_rounds', 'skip_review_reason'],
+        'diff_stat', 'name_status', 'snapshot_files', 'unified_diff', 'diff_truncated', 'review_rounds', 'skip_review_reason', 'merge_strategy'],
       events: ['id', 'run_id', 'type', 'data', 'created_at'],
       turns: ['id', ...Object.keys(TURN_COLUMNS)],
       reviews: ['id', 'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict',
         'findings', 'worker_head', 'created_at', 'decided_at'],
+      pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at'],
       kv: ['k', 'v'],
     };
     const missingColumns: Record<string, string[]> = {};
@@ -535,9 +548,9 @@ export class Store {
   }
 
   // ── runs ──────────────────────────────────────────────────────────
-  createRun(id: string, leadAgentId: string, projectPath: string) {
-    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, created_at) VALUES (?,?,?,?)')
-      .run(id, leadAgentId, projectPath, this.ts());
+  createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local') {
+    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, merge_strategy, created_at) VALUES (?,?,?,?,?)')
+      .run(id, leadAgentId, projectPath, mergeStrategy, this.ts());
   }
   run(id: string): RunDTO | null {
     const r = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as Row | undefined;
@@ -563,6 +576,9 @@ export class Store {
   }
   setPlanStatus(runId: string, st: PlanStatus) {
     this.db.prepare('UPDATE runs SET plan_status = ? WHERE id = ?').run(st, runId);
+  }
+  setMergeStrategy(runId: string, strategy: MergeStrategyName) {
+    this.db.prepare('UPDATE runs SET merge_strategy = ? WHERE id = ?').run(strategy, runId);
   }
   /** Persists the intent to end an active run (no-op otherwise). From now on nothing may start a turn in it. */
   markEnding(runId: string) {
@@ -777,16 +793,30 @@ export class Store {
 
   // ── gates ─────────────────────────────────────────────────────────
   addGate(runId: string, kind: GateKind, requestedBy: string, subjectAgent: string | null, payload: string,
-    snapshot: MergeSnapshotData | null = null, reviews: ReviewDTO[] = [], skipReviewReason: string | null = null): number {
+    snapshot: MergeSnapshotData | null = null, reviews: ReviewDTO[] = [], skipReviewReason: string | null = null,
+    mergeStrategy: MergeStrategyName | null = null): number {
     const r = this.db.prepare(`INSERT INTO gates (run_id, kind, requested_by, subject_agent, payload, created_at,
       worker_head, lead_head, merge_base, diff_stat, name_status, snapshot_files, unified_diff, diff_truncated,
-      review_rounds, skip_review_reason)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      review_rounds, skip_review_reason, merge_strategy)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       runId, kind, requestedBy, subjectAgent, payload, this.ts(), snapshot?.workerHead ?? null, snapshot?.leadHead ?? null,
       snapshot?.mergeBase ?? null, snapshot?.stat ?? null, snapshot?.nameStatus ?? null,
       snapshot ? JSON.stringify(snapshot.files) : null, snapshot?.diff ?? null, snapshot ? Number(snapshot.diffTruncated) : null,
-      JSON.stringify(reviews), skipReviewReason);
+      JSON.stringify(reviews), skipReviewReason, mergeStrategy);
     return Number(r.lastInsertRowid);
+  }
+  pullRequest(workerId: string): PullRequestDTO | null {
+    const r = this.db.prepare('SELECT * FROM pull_requests WHERE worker_id = ?').get(workerId) as Row | undefined;
+    return r ? toPullRequest(r) : null;
+  }
+  savePullRequest(pr: PullRequestDTO) {
+    this.db.prepare(`INSERT INTO pull_requests
+      (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
+      number=excluded.number, head_sha=excluded.head_sha, base=excluded.base, state=excluded.state,
+      mergeable=excluded.mergeable, merge_state_status=excluded.merge_state_status, checks=excluded.checks,
+      checked_at=excluded.checked_at`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
+      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt);
   }
   gate(id: number): GateDTO | null {
     const r = this.db.prepare('SELECT * FROM gates WHERE id = ?').get(id) as Row | undefined;
@@ -839,13 +869,16 @@ export class Store {
         COALESCE(SUM(status='rejected'),0) || ':' || COALESCE(SUM(status='failed'),0) FROM gates WHERE run_id = ?) gate_state,
       (SELECT COUNT(*) || ':' || COALESCE(SUM(status='pending'),0) || ':' || COALESCE(SUM(status='running'),0) || ':' ||
         COALESCE(SUM(status='passed'),0) || ':' || COALESCE(SUM(status='blocked'),0) || ':' || COALESCE(SUM(status='failed'),0)
-        FROM reviews WHERE run_id = ?) review_state`).get(runId, runId, runId, runId, runId, runId, runId, runId, runId) as Row;
+        FROM reviews WHERE run_id = ?) review_state,
+      (SELECT COUNT(*) || ':' || COALESCE(MAX(p.checked_at),'') || ':' || COALESCE(GROUP_CONCAT(p.state || ':' || p.mergeable || ':' || p.merge_state_status),'')
+        FROM pull_requests p JOIN agents a ON a.id = p.worker_id WHERE a.run_id = ?) pr_state`)
+      .get(runId, runId, runId, runId, runId, runId, runId, runId, runId, runId) as Row;
     const parts = (this.db.prepare(`SELECT id || ':' || status || ':' || COALESCE(resume_at,'') AS value
       FROM agents WHERE run_id = ? ORDER BY id`).all(runId) as Row[]).map((r) => String(r.value));
-    parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state));
+    parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state), String(ids.pr_state));
     // Open-turn duration is derived from the clock rather than a stored column, so let it tick once per second.
     if (Number(ids.open_turns) > 0) parts.push(`clock:${Math.floor(this.now().getTime() / 1000)}`);
-    const run = this.db.prepare("SELECT status || ':' || plan_status || ':' || COALESCE(ending_at,'') AS value FROM runs WHERE id = ?")
+    const run = this.db.prepare("SELECT status || ':' || plan_status || ':' || merge_strategy || ':' || COALESCE(ending_at,'') AS value FROM runs WHERE id = ?")
       .get(runId) as Row | undefined;
     parts.push(String(run?.value ?? 'missing'));
     parts.push([...this.busy].filter((id) => parts.some((p) => p.startsWith(`${id}:`))).sort().map((id) => `b:${id}`).join(','));
@@ -1055,6 +1088,7 @@ export class Store {
     return {
       id: String(r.id), leadAgentId: String(r.lead_agent_id), projectPath: String(r.project_path),
       status: String(r.status) as RunDTO['status'], planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
+      mergeStrategy: r.merge_strategy === 'pull_request' ? 'pull_request' : 'local',
       ...(r.ending_at != null && String(r.status) === 'active' ? { ending: true } : {}),
       usage: usage ? usage.get(String(r.id)) ?? emptyRunUsage() : this.runUsage(String(r.id)),
     };
@@ -1091,7 +1125,14 @@ function toGate(r: Row): GateDTO {
     id: Number(r.id), runId: String(r.run_id), kind: String(r.kind) as GateKind, requestedBy: String(r.requested_by),
     subjectAgent: s(r.subject_agent), payload: String(r.payload), status: String(r.status) as GateStatus,
     comment: s(r.comment), createdAt: String(r.created_at), snapshot,
+    mergeStrategy: s(r.merge_strategy) as MergeStrategyName | null,
   };
+}
+
+function toPullRequest(r: Row): PullRequestDTO {
+  return { workerId: String(r.worker_id), remote: String(r.remote), url: String(r.url), number: Number(r.number),
+    headSha: String(r.head_sha), base: String(r.base), state: s(r.state), mergeable: s(r.mergeable),
+    mergeStateStatus: s(r.merge_state_status), checks: JSON.parse(String(r.checks ?? '[]')) as unknown[], checkedAt: s(r.checked_at) };
 }
 
 function toReview(r: Row): ReviewDTO {

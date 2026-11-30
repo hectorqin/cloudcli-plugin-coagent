@@ -287,6 +287,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       plan: z.string().describe('Sub-tasks, the role for each (planner/coder/reviewer/tester), order, and how to verify.'),
       auto_review: z.boolean().optional().describe('Automatically review every writer after report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
+      merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Run merge strategy; local is the default.'),
     },
   },
   {
@@ -368,7 +369,13 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
     shape: {
       worker: z.string().describe('Worker agent id'), note: z.string().optional(), skip_review: z.boolean().optional(),
       reason: z.string().optional().describe('Required when skip_review is true; recorded in the merge gate.'),
+      merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Override this request only.'),
     },
+  },
+  {
+    name: 'pr_status',
+    description: 'LEAD ONLY: refresh CI checks and mergeable/merged state for a published pull request. A remotely merged PR marks the worker merged and cleans its worktree.',
+    shape: { worker: z.string().describe('Worker agent id') },
   },
   {
     name: 'end_agent',

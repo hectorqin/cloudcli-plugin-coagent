@@ -39,7 +39,7 @@ export class StateService {
     const { store } = this.d;
     const run = store.run(runId);
     return run ? {
-      run, agents: store.agents(runId), reviews: store.reviews(runId),
+      run, agents: store.agents(runId).map((agent) => ({ ...agent, pullRequest: store.pullRequest(agent.id) })), reviews: store.reviews(runId),
       messages: afterMessage !== null ? store.messagesAfter(runId, afterMessage) : store.messages(runId, 200, beforeMessage),
       gates: store.gates(runId),
       events: afterEvent !== null ? store.eventsAfter(runId, afterEvent) : store.events(runId, 200, beforeEvent),
