@@ -50,10 +50,11 @@ describe('large timeline controls', () => {
       return { ...state(current), sessionRuns };
     }));
     await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"][data-id="r-old"]')).not.toBeNull());
-    expect(container.textContent).toContain('r-old · Phase 1 · ended · archived');
+    expect(container.querySelector('[data-run-switch="segments"]')).not.toBeNull();
+    expect(container.querySelector('[data-id="r-old"]')?.getAttribute('title')).toBe('Phase 1 · ended · archived');
     expect(container.querySelector('[data-act="back"]')).not.toBeNull();
     container.querySelector<HTMLButtonElement>('[data-act="open-run"][data-id="r-old"]')!.click();
-    await vi.waitFor(() => expect(container.textContent).toContain('Run r-old'));
+    await vi.waitFor(() => expect(container.querySelector('.run-identity b')?.textContent).toBe('r-old'));
     container.querySelector<HTMLButtonElement>('[data-act="back"]')!.click();
     await vi.waitFor(() => expect(container.textContent).toContain('Runs by phase chain'));
     expect(paths.some((path) => path === 'state?')).toBe(true);
@@ -62,7 +63,7 @@ describe('large timeline controls', () => {
   it('keeps working with an old broker that omits sessionRuns', async () => {
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async () => state()));
-    await vi.waitFor(() => expect(container.textContent).toContain('Run r'));
+    await vi.waitFor(() => expect(container.querySelector('.run-identity b')?.textContent).toBe('r'));
     expect(container.querySelector('[data-act="back"]')?.textContent).toBe('All runs');
     expect(container.textContent).not.toContain('Session runs:');
   });
@@ -99,8 +100,59 @@ describe('large timeline controls', () => {
     expect(paths.find((path) => path.startsWith('state/version'))).toContain('session=lead-app');
     expect(paths.find((path) => path.startsWith('state/version'))).toContain('run=r-old');
     expect(selectedFetches).toBe(2);
-    expect(container.textContent).toContain('r-child · Phase 2 · active');
-    expect(container.textContent).toContain('r-old · Phase 1 · ended · archived');
+    expect(container.querySelector('[data-run-switch="segments"] [data-id="r-child"]')).not.toBeNull();
+    expect(container.querySelector('[data-run-switch="segments"] [data-id="r-old"]')).not.toBeNull();
+  });
+
+  it('keeps registration details in Settings and uses a select for four or more session runs', async () => {
+    const current = detail();
+    const sessionRuns = ['r', 'r-2', 'r-3', 'r-4'].map((id, index) => ({
+      id, status: 'active' as const, archived: false, createdAt: String(index), parentRunId: null,
+      planStatus: 'approved' as const, phase: index + 1,
+    }));
+    const registered = { ...state(current), sessionRuns, setup: { apiKeyConfigured: true, autoRegister: true,
+      registration: { claude: 'registered', codex: 'registered', 'claude-skill': 'registered', 'codex-skill': 'registered' } } };
+    const switched = detail(); switched.run = { ...switched.run, id: 'r-2' };
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => path.includes('run=r-2') ? { ...registered, current: switched } : registered));
+    await vi.waitFor(() => expect(container.querySelector('[data-run-switch="select"] select')).not.toBeNull());
+    const settings = container.querySelector('.settings-menu')!;
+    expect(settings.textContent).toContain('claude registered');
+    expect(container.querySelector('.global-title')?.textContent).toContain('MCP ✓ · skills ✓');
+    expect(container.querySelector('[data-run-switch="segments"]')).toBeNull();
+    const select = container.querySelector<HTMLSelectElement>('[data-run-switch="select"] select')!;
+    select.focus(); select.value = 'r-2'; select.dispatchEvent(new Event('change', { bubbles: true }));
+    await vi.waitFor(() => expect(container.querySelector('.run-identity b')?.textContent).toBe('r-2'));
+  });
+
+  it('keeps Settings open when polling renders a changed state', async () => {
+    vi.useFakeTimers();
+    const before = state(detail(), 'before');
+    const after = state(detail(), 'after');
+    after.current!.run.usage = { turns: 1, totalMs: 1000, inputTokens: 2, outputTokens: 3 };
+    let full = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      if (path.startsWith('state/version')) return { runId: 'r', revision: 'after' };
+      return full++ === 0 ? before : after;
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    const settings = container.querySelector<HTMLDetailsElement>('[data-menu="settings"]')!;
+    settings.open = true;
+    settings.dispatchEvent(new Event('toggle'));
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(full).toBe(2);
+    expect(container.querySelector<HTMLDetailsElement>('[data-menu="settings"]')?.open).toBe(true);
+  });
+
+  it('does not show archive-all or a zero-result message when nothing is archivable', async () => {
+    const ended = detail();
+    ended.run.status = 'ended';
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { ...api(async () => state(ended)), archiveProject: vi.fn(async () => ({ ok: true as const })) });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="download-report"]')).not.toBeNull());
+    expect(container.querySelector('[data-act="archive-all"]')).toBeNull();
+    expect(container.textContent).not.toContain('Archive all: 0 archived.');
   });
 
   it('folds finished lanes, expands on click, and restores the per-run choice', async () => {
@@ -181,9 +233,9 @@ describe('large timeline controls', () => {
       return full++ === 0 ? old : next;
     }));
     await vi.advanceTimersByTimeAsync(0);
-    expect(container.textContent).toContain('Run r');
+    expect(container.querySelector('.run-identity b')?.textContent).toBe('r');
     await vi.advanceTimersByTimeAsync(2_000);
-    expect(container.textContent).toContain('Run r-new');
+    expect(container.querySelector('.run-identity b')?.textContent).toBe('r-new');
     expect(full).toBe(2);
   });
 
@@ -208,7 +260,7 @@ describe('large timeline controls', () => {
     expect(fullPaths).toHaveLength(2);
     expect(fullPaths[1]).not.toContain('after_message');
     expect(fullPaths[1]).not.toContain('after_event');
-    expect(container.textContent).toContain('Run r-new');
+    expect(container.querySelector('.run-identity b')?.textContent).toBe('r-new');
   });
 
   it('does not carry timeline cursors through open-run or back navigation', async () => {
