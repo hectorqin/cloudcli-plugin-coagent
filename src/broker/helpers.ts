@@ -21,7 +21,8 @@ export const positiveInt = (v: unknown, fallback: number, name: string): number 
   return Number(v);
 };
 export const snapshotSummary = (s: MergeSnapshotData): MergeSnapshot => ({
-  workerHead: s.workerHead, leadHead: s.leadHead, mergeBase: s.mergeBase, files: s.files, diffTruncated: s.diffTruncated,
+  workerHead: s.workerHead, leadHead: s.leadHead, mergeBase: s.mergeBase, baseBranch: s.baseBranch,
+  files: s.files, diffTruncated: s.diffTruncated,
 });
 
 /** Process-wide serialization for operations against the same git common directory. */

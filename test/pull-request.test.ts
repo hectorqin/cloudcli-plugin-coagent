@@ -6,6 +6,7 @@ class FakeRunner implements CommandRunner {
   remotes = 'origin';
   existing: unknown[] = [];
   viewHeads: string[] = [];
+  viewState = 'OPEN';
   fail?: string;
   async run(file: string, args: string[]) {
     this.calls.push({ file, args });
@@ -17,9 +18,10 @@ class FakeRunner implements CommandRunner {
     if (args[0] === 'auth') return { stdout: 'ok', stderr: '' };
     if (args[0] === 'pr' && args[1] === 'list') return { stdout: JSON.stringify(this.existing), stderr: '' };
     if (args[0] === 'pr' && args[1] === 'create') return { stdout: 'https://github.test/o/r/pull/7', stderr: '' };
+    if (args[0] === 'pr' && args[1] === 'edit') return { stdout: '', stderr: '' };
     const target = args[2] ?? '';
     const number = target.endsWith('/9') ? 9 : 7;
-    return { stdout: JSON.stringify({ number, url: target.startsWith('https://') ? target : `https://github.test/o/r/pull/${number}`, state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [], headRefOid: this.viewHeads.shift() ?? 'abc', baseRefName: 'main' }), stderr: '' };
+    return { stdout: JSON.stringify({ number, url: target.startsWith('https://') ? target : `https://github.test/o/r/pull/${number}`, state: this.viewState, mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', statusCheckRollup: [], headRefOid: this.viewHeads.shift() ?? 'abc', baseRefName: 'main' }), stderr: '' };
   }
 }
 
@@ -38,6 +40,97 @@ describe('PullRequestService', () => {
     runner.existing = [{ number: 9, url: 'https://github.test/pull/9', state: 'OPEN', headRefOid: 'abc', baseRefName: 'main' }];
     expect((await new PullRequestService(runner).publish(input)).number).toBe(9);
     expect(runner.calls.some((c) => c.args[1] === 'create')).toBe(false);
+  });
+
+  it('updates the recorded open PR with a non-force fast-forward push', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['abc', 'def'];
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
+    expect(pr).toMatchObject({ number: 9, url: existing.url, headSha: 'def' });
+    expect(runner.calls).toContainEqual({ file: 'git', args: ['merge-base', '--is-ancestor', 'abc', 'def'] });
+    expect(runner.calls).toContainEqual({ file: 'git', args: ['push', 'origin', 'def:refs/heads/coagent/r/coder'] });
+    expect(runner.calls.some((c) => c.file === 'git' && c.args.includes('--force'))).toBe(false);
+    expect(runner.calls.some((c) => c.file === 'gh' && ['list', 'create'].includes(c.args[1]))).toBe(false);
+    expect(runner.calls).toContainEqual({ file: 'gh', args: ['pr', 'edit', existing.url, '--title', 'change', '--body', 'body'] });
+  });
+
+  it('refuses to update an open PR when the reviewed head is not a fast-forward', async () => {
+    const runner = new FakeRunner();
+    const original = runner.run.bind(runner);
+    runner.run = async (file, args) => {
+      if (file === 'git' && args.join(' ') === 'merge-base --is-ancestor abc def') throw new Error('not ancestor');
+      return original(file, args);
+    };
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
+      .rejects.toThrow(/does not fast-forward from recorded head abc/);
+    expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+  });
+
+  it('resumes an update when the reviewed head was already pushed but not recorded', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['def', 'def'];
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
+    expect(pr).toMatchObject({ number: 9, headSha: 'def', state: 'OPEN' });
+    expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+    expect(runner.calls).not.toContainEqual({ file: 'git', args: ['merge-base', '--is-ancestor', 'abc', 'def'] });
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'edit')).toBe(true);
+  });
+
+  it('refuses an update when the remote head is neither recorded nor reviewed', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['unexpected'];
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
+      .rejects.toThrow(/remote head unexpected differs from recorded head abc and reviewed head def.*changed outside coagent.*reset it to the recorded or reviewed head, or delete the remote branch/);
+    expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+  });
+
+  it('refuses to republish a recorded PR that was merged remotely', async () => {
+    const runner = new FakeRunner();
+    const original = runner.run.bind(runner);
+    let viewedRecorded = false;
+    runner.run = async (file, args) => {
+      if (file === 'gh' && args[0] === 'pr' && args[1] === 'view' && !viewedRecorded) {
+        viewedRecorded = true;
+        runner.calls.push({ file, args });
+        return { stdout: JSON.stringify({ number: 9, url: args[2], state: 'MERGED', headRefOid: 'abc', baseRefName: 'main' }), stderr: '' };
+      }
+      return original(file, args);
+    };
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    await expect(new PullRequestService(runner).publish({ ...input, headSha: 'def', existing }))
+      .rejects.toThrow(/was merged at abc; call pr_status to record the merge, then request_merge again for reviewed head def/);
+    expect(runner.calls.some((c) => c.file === 'git' && c.args[0] === 'push')).toBe(false);
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'create')).toBe(false);
+  });
+
+  it('creates a new PR when a recorded open PR was closed remotely before publication', async () => {
+    const runner = new FakeRunner();
+    runner.viewHeads = ['def'];
+    const original = runner.run.bind(runner);
+    let viewedRecorded = false;
+    runner.run = async (file, args) => {
+      if (file === 'gh' && args[0] === 'pr' && args[1] === 'view' && !viewedRecorded) {
+        viewedRecorded = true;
+        runner.calls.push({ file, args });
+        return { stdout: JSON.stringify({ number: 9, url: args[2], state: 'CLOSED', headRefOid: 'abc', baseRefName: 'main' }), stderr: '' };
+      }
+      return original(file, args);
+    };
+    const existing = { workerId: 'coder', remote: 'origin', url: 'https://github.test/o/r/pull/9', number: 9,
+      headSha: 'abc', base: 'main', state: 'OPEN', mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null };
+    const pr = await new PullRequestService(runner).publish({ ...input, headSha: 'def', existing });
+    expect(pr).toMatchObject({ number: 7, headSha: 'def', state: 'OPEN' });
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'create')).toBe(true);
+    expect(runner.calls.some((c) => c.file === 'gh' && c.args[1] === 'edit')).toBe(false);
   });
 
   it('does not reuse a closed PR and waits for the pushed head to become visible', async () => {
@@ -82,5 +175,15 @@ describe('PullRequestService', () => {
     await expect(new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
       url: 'https://github.test/o/r/pull/7', number: 7, headSha: 'abc', base: 'main', state: 'OPEN',
       mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null })).rejects.toThrow(/differs from reviewed commit/);
+  });
+
+  it.each(['MERGED', 'CLOSED'])('records terminal %s state despite remote head drift', async (state) => {
+    const runner = new FakeRunner();
+    runner.viewState = state;
+    runner.viewHeads = ['external'];
+    const pr = await new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
+      url: 'https://github.test/o/r/pull/7', number: 7, headSha: 'abc', base: 'main', state: 'OPEN',
+      mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null });
+    expect(pr).toMatchObject({ state, headSha: 'abc', observedHeadSha: 'external' });
   });
 });
