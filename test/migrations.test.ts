@@ -86,6 +86,16 @@ describe('versioned schema migrations', () => {
     first.close(); second.close();
   });
 
+  it('reinstalls lease guards when the same connection acquires a new owner', () => {
+    const { file } = tempFile();
+    const store = new Store(file);
+    expect(store.acquireLease('one', 101, 15_000, () => false).acquired).toBe(true);
+    store.releaseLease();
+    expect(store.acquireLease('two', 202, 15_000, () => false).acquired).toBe(true);
+    expect(() => store.setJson('new-owner-write', true)).not.toThrow();
+    store.close();
+  });
+
   it('has an ordered, gap-free, append-only ledger', () => {
     expect(MIGRATIONS.map((m) => m.version)).toEqual(Array.from({ length: SCHEMA_VERSION }, (_, i) => i + 1));
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);

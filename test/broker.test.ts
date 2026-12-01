@@ -583,6 +583,8 @@ describe('merge gate', () => {
     expect(store.pullRequest(w.id)).toMatchObject({ number: 12, headSha: gate.snapshot!.workerHead, base: 'main' });
     expect(store.agent(w.id)!.status).not.toBe('merged');
     expect(fs.existsSync(w.worktreePath!)).toBe(true);
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'pull_request', skip_review: true, reason: 'fixture' })).text)
+      .toMatch(/already has open PR #12.*at reviewed commit/);
     expect((await call('request_merge', { worker: w.id, merge_strategy: 'local', skip_review: true, reason: 'fixture' })).text)
       .toMatch(/already has open PR #12/);
     remoteState = 'MERGED';
@@ -592,6 +594,8 @@ describe('merge gate', () => {
     expect(store.agent(w.id)!.status).not.toBe('merged');
     expect(fs.existsSync(w.worktreePath!)).toBe(true);
     store.busy.delete(w.id);
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'pull_request', skip_review: true, reason: 'fixture' })).text)
+      .toMatch(/has merged PR #12.*call pr_status/);
     status = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
     expect(status.ok, status.text).toBe(true);
     expect(store.agent(w.id)!.status).toBe('merged');
@@ -612,6 +616,7 @@ describe('merge gate', () => {
     expect(gate.snapshot).toMatchObject({
       workerHead: sh(w.worktreePath!, 'rev-parse', 'HEAD'),
       leadHead: sh(repo, 'rev-parse', 'HEAD'),
+      baseBranch: 'main',
       mergeBase: sh(repo, 'rev-parse', 'HEAD'),
       diffTruncated: false,
       files: [{ path: 'hello.txt', oldPath: null, status: 'A', additions: 1, deletions: 0, binary: false }],
@@ -634,6 +639,20 @@ describe('merge gate', () => {
     store.close();
     store = new Store(path.join(tmp, 'db.sqlite')); // migrations are idempotent and the review survives restart
     expect(store.gate(gate.id)!.snapshot).toEqual(expectedSnapshot);
+  });
+
+  it.each(['local', 'pull_request'] as const)('expires a %s gate when the lead changes branches after review', async (strategy) => {
+    await startApprovedRun();
+    const w = await spawn('coder');
+    fs.writeFileSync(path.join(w.worktreePath!, 'branch-target.txt'), 'reviewed target\n');
+    await call('request_merge', { worker: w.id, merge_strategy: strategy });
+    const gate = store.gates(w.runId).find((g) => g.kind === 'merge')!;
+    expect(gate.snapshot?.baseBranch).toBe('main');
+    sh(repo, 'branch', '-m', 'different-base');
+    await broker.decideGate(gate.id, true, null);
+    await broker.settle();
+    expect(store.gate(gate.id)?.status).toBe('expired');
+    expect(cc.calls.at(-1)!.message).toMatch(/lead branch changed from main to different-base after review/);
   });
 
   it('refuses to open a merge gate while the worker is busy', async () => {
@@ -2415,6 +2434,147 @@ describe('first-class review protocol', () => {
   async function verdict(reviewer: AgentDTO, value: 'pass' | 'block', findings: Record<string, unknown>[] = []) {
     return call('report_review', { verdict: value, findings }, workerCaller(reviewer.providerSessionId!, reviewer.provider));
   }
+
+  it('updates an open PR only after rework receives a current passing review', async () => {
+    const w = await reportedCoder();
+    let reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const published: { headSha: string; existing?: { headSha: string } | null }[] = [];
+    const fake = { publish: async (input: { workerId: string; headSha: string; existing?: any }) => {
+      published.push(input);
+      return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+        headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+        checks: [], checkedAt: new Date(clock).toISOString() };
+    } } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+    await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    const oldHead = store.pullRequest(w.id)!.headSha;
+
+    fs.writeFileSync(path.join(w.worktreePath!, 'reviewed.txt'), 'reviewed rework\n');
+    sh(w.worktreePath!, 'add', '-A');
+    sh(w.worktreePath!, 'commit', '-q', '-m', 'fix: reviewed rework');
+    expect((await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' })).text).toMatch(/changes after the review/);
+    reviewed = await requestAndReviewer(store.agent(w.id)!);
+    await verdict(reviewed.reviewer, 'pass');
+    const opened = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(opened.ok, opened.text).toBe(true);
+    const gate = store.gates(w.runId).findLast((g) => g.kind === 'merge')!;
+    await broker.decideGate(gate.id, true, null);
+    expect(published).toHaveLength(2);
+    expect(published[1].existing).toMatchObject({ headSha: oldHead });
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 12, headSha: gate.snapshot!.workerHead, state: 'OPEN' });
+    expect(store.pullRequest(w.id)!.headSha).not.toBe(oldHead);
+  });
+
+  it('creates a new PR instead of reusing a recorded closed PR', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: sh(repo, 'rev-parse', 'HEAD'), base: 'main', state: 'CLOSED', mergeable: null,
+      mergeStateStatus: null, checks: [], checkedAt: new Date(clock).toISOString() });
+    const published: { existing?: unknown }[] = [];
+    const fake = { publish: async (input: { workerId: string; headSha: string; existing?: unknown }) => {
+      published.push(input);
+      return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/13', number: 13,
+        headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+        checks: [], checkedAt: new Date(clock).toISOString() };
+    } } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+    const opened = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(opened.ok, opened.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    expect(published).toHaveLength(1);
+    expect(published[0].existing).toBeNull();
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 13, state: 'OPEN' });
+  });
+
+  it('creates a new PR when reviewed work advanced past a recorded merged PR', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const mergedHead = sh(repo, 'rev-parse', 'HEAD');
+    expect(sh(w.worktreePath!, 'rev-parse', 'HEAD')).not.toBe(mergedHead);
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: mergedHead, base: 'main', state: 'MERGED', mergeable: null,
+      mergeStateStatus: null, checks: [], checkedAt: new Date(clock).toISOString() });
+    const published: { existing?: unknown }[] = [];
+    const fake = { publish: async (input: { workerId: string; headSha: string; existing?: unknown }) => {
+      published.push(input);
+      return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/13', number: 13,
+        headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+        checks: [], checkedAt: new Date(clock).toISOString() };
+    } } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+    const opened = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(opened.ok, opened.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    expect(published).toHaveLength(1);
+    expect(published[0].existing).toBeNull();
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 13, state: 'OPEN' });
+  });
+
+  it('records a drifted merged PR then allows local and PR gates for later reviewed work', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const recordedHead = sh(repo, 'rev-parse', 'HEAD');
+    const workerHead = sh(w.worktreePath!, 'rev-parse', 'HEAD');
+    expect(workerHead).not.toBe(recordedHead);
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: recordedHead, base: 'main', state: 'OPEN', mergeable: null,
+      mergeStateStatus: null, checks: [], checkedAt: new Date(clock).toISOString() });
+    const published: { existing?: unknown }[] = [];
+    const fake = {
+      status: async (_cwd: string, pr: any) => ({ ...pr, state: 'MERGED', observedHeadSha: 'external-head' }),
+      publish: async (input: { workerId: string; headSha: string; existing?: unknown }) => {
+        published.push(input);
+        return { workerId: input.workerId, remote: 'origin', url: 'https://example.test/pull/13', number: 13,
+          headSha: input.headSha, base: 'main', state: 'OPEN', mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN',
+          checks: [], checkedAt: new Date(clock).toISOString() };
+      },
+    } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+
+    expect((await call('pr_status', { worker: w.id })).ok).toBe(true);
+    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: recordedHead, observedHeadSha: 'external-head' });
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    const local = await call('request_merge', { worker: w.id, merge_strategy: 'local' });
+    expect(local.ok, local.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, false, null);
+    await broker.settle();
+
+    const pull = await call('request_merge', { worker: w.id, merge_strategy: 'pull_request' });
+    expect(pull.ok, pull.text).toBe(true);
+    await broker.decideGate(store.gates(w.runId).findLast((g) => g.kind === 'merge')!.id, true, null);
+    expect(published).toHaveLength(1);
+    expect(published[0].existing).toBeNull();
+    expect(store.pullRequest(w.id)).toMatchObject({ number: 13, headSha: workerHead, state: 'OPEN' });
+  });
+
+  it('allows a local gate when a merged PR drifted beyond the unchanged reviewed worker head', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w);
+    await verdict(reviewed.reviewer, 'pass');
+    const workerHead = sh(w.worktreePath!, 'rev-parse', 'HEAD');
+    store.savePullRequest({ workerId: w.id, remote: 'origin', url: 'https://example.test/pull/12', number: 12,
+      headSha: workerHead, base: 'main', state: 'OPEN', mergeable: null,
+      mergeStateStatus: null, checks: [{ name: 'real-check' }], checkedAt: new Date(clock).toISOString() });
+    const fake = {
+      status: async (_cwd: string, pr: any) => ({ ...pr, state: 'MERGED', observedHeadSha: 'external-head' }),
+    } as unknown as PullRequestService;
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+
+    const status = await call('pr_status', { worker: w.id });
+    expect(status.ok, status.text).toBe(true);
+    expect(status.text).toMatch(/remote head external-head differs.*request_merge remains available/);
+    expect(store.pullRequest(w.id)).toMatchObject({ state: 'MERGED', headSha: workerHead,
+      observedHeadSha: 'external-head', checks: [{ name: 'real-check' }] });
+    expect(store.agent(w.id)!.status).not.toBe('merged');
+    const local = await call('request_merge', { worker: w.id, merge_strategy: 'local' });
+    expect(local.ok, local.text).toBe(true);
+  });
 
   it('selects the other provider, falls back explicitly when unavailable, and auto-ends reviewers', async () => {
     const w = await reportedCoder();
