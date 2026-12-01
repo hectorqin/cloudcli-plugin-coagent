@@ -213,7 +213,7 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 - **已知限制（上下文可能偏高）**：SDK 不带逐条 assistant usage 时，CloudCLI 退回 `extractCumulativeTokenBudget`（整轮账单，含所有请求与子 agent），线上无法区分，此时 “ctx” 可能是实际占用的数倍。coagent 无法可靠修正，UI 在提示中标注为近似值。
 - **用户中止**：已被接受的 turn 被用户在 CloudCLI 中止时（`complete.aborted` / `status.aborted`），send 返回 `aborted`，turn 记 `aborted`，投递关闭不重试，worker 置 idle 并以 system 消息告知 lead（不按失败处理）。
 - **查询开销**：`/state` 的 run 列表与当前 run 的 agent 用量都用分组查询批量计算，查询数不随历史增长。迁移项以 `MIGRATIONS`（含 `TURNS_MIGRATION`）导出，`pendingMigrations(db)` 只读判断是否需要迁移。
-- **Schema 版本（v0.5）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata；v11 保存 broker lease 与 persisted operations。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
+- **Schema 版本（v0.6）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata；v11 保存 broker lease 与 persisted operations；v12 保存所选 plan template；v13 保存 provider caps、auto-handoff、soft token budget 与 paused timestamp。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
 - 只覆盖 broker 跑的 turn；用户在 UI 里直接与 lead 的对话不经过 broker，不计入。
 
 ## 14. 合并后的清理（2026-11-26，Q38–Q40）
@@ -270,6 +270,26 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 正文是 plan skeleton。加载优先级为 lead 仓库 `.coagent/templates/*.md`、`DATA_DIR/templates/*.md`、插件内置
 `templates/*.md`；同名取较早来源。加载器拒绝未知字段、非法类型、路径穿越和指向目录外的 symlink。
 `list_templates` 返回来源与步骤；`submit_plan(template, plan?)` 用显式参数覆盖模板默认值，把正文与补充 plan 拼接，
-并把模板名持久化到 run（v12）。`list_templates` 在 run 创建前也可只读调用；无效模板会让 planning tool 明确失败，
-但 `/state` 降级为空列表并返回 `templatesError`，因此 Tab 仍可用且会显示错误。Tab 的 run header 显示所选模板，
-并只读列出当前仓库可见模板及来源。
+并把模板名持久化到 run（v12）。模板的 `budget` 和 `auto_handoff_after_minutes` 默认值直接写入 run 的
+v13 quota 列；显式 `budget_tokens`/自动交接参数优先，切换或移除模板时，新模板未定义的值会清空。
+`list_templates` 在 run 创建前也可只读调用；无效模板会让 planning tool 明确失败，但 `/state` 降级为空列表并返回
+`templatesError`，因此 Tab 仍可用且会显示错误。Tab 的 run header 显示所选模板，并只读列出当前仓库可见模板及来源。
+
+## 19. Provider 并发与 run soft budget（v0.6 C12）
+
+- `submit_plan` 可保存 `provider_caps {claude?,codex?}`、`auto_handoff_after_minutes`、`budget_tokens`；未设 cap
+  时沿用全局 kv `providerCaps`（手工启动 broker 也可用 `COAGENT_PROVIDER_CAPS` JSON），再未设即无限制。
+- provider “in use” 只指 `starting`/`running`、进程内 busy 或 restart 后 detached 的 worker。paused 不计 provider
+  cap（它没有占用 provider 执行并发），但仍按 §4.2 占一般 worker slot。spawn/handoff 超限明确要求等待或换 provider；
+  review 优先换到未 capped 的 provider；已有 idle/reported worker 的 rework/resume 消息在同 provider turn 满额时留在
+  queue，空出后再投递，因此 cap 约束实际并发 turn，不只是新 worker admission。
+- auto-handoff 默认关闭。开启后按 `agents.paused_at` 用 broker clock 检查 usage-limit pause 年龄；pending merge gate
+  存在时跳过，另一 provider 不可用/capped 时等待。实际切换复用 §15 的 `handoffAgent`、`operations` intent、DB owner
+  fencing 与 repo lock；成功给 lead 发 `auto-handed off X → Y`。timer 在 soft budget 已超时只等待，不创建/消费用户
+  budget gate；失败按 pause episode 只通知 lead 一次并退避 30 分钟，避免每个 tick 重做 status/git 操作。
+- `budget_tokens` 的唯一计量是 `usage_kind='turn'` 的 input+output 总和，即当前 CloudCLI 能可靠按 turn 求和的 Codex
+  usage。Claude 上报 context snapshot，不能相加，故明确排除；UI tooltip 也说明这一点，不推算美元。达到 80% 时用
+  `budget_warned` 做一次性消息/事件；达到 100% 后新 spawn/handoff 开 `budget` gate。批准只增加一个 persisted
+  `budget_spawn_overrides`，下一次成功创建 agent 的事务内原子消费（任何 preflight/git/transaction 失败都保留 override）；
+  用户也可重新 submit_plan 提高 budget。budget 改变会清零旧 override、expire pending budget gates、重置 warning edge，
+  并立即按新阈值复核。已运行 worker 永不终止。

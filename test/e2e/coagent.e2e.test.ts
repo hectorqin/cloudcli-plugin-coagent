@@ -238,6 +238,18 @@ afterEach(async () => {
 });
 
 describe('hermetic CloudCLI chain', () => {
+  test('a run-level provider cap rejects an over-cap spawn through the real shim and broker', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    await leadCall(fixture, 'submit_plan', { plan: 'cap scenario', provider_caps: { claude: 0 } });
+    const summary = await until(async () => (await state(fixture)).runs.find((run: any) => run.projectPath === fixture.repo), 'run was not created');
+    await approvePending(fixture, summary.id, 'plan');
+    await until(async () => !(await state(fixture, summary.id)).current.agents.find((a: any) => a.role === 'lead')?.busy,
+      'lead gate delivery stayed busy');
+    await expect(leadCall(fixture, 'spawn_agent', { role: 'coder', provider: 'claude', task: 'must be capped' }))
+      .rejects.toThrow(/claude concurrency cap reached \(0\/0 working\).*other provider/i);
+    expect((await state(fixture, summary.id)).current.agents).toHaveLength(1);
+  });
+
   test('happy path: plan, worker worktree, review, merge and cleanup', async () => {
     const fixture = await makeFixture(async (turn, host) => {
       if (!turn.session.agentId) return;

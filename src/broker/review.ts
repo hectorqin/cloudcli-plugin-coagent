@@ -12,6 +12,7 @@ export interface ReviewContext extends BaseFeatureContext {
   slotHolders(runId: string, except?: string): AgentDTO[];
   uniqueId(prefix: string, taken: (id: string) => boolean): string;
   workerInFlight(agentId: string): boolean;
+  providerCapError(runId: string, provider: Provider): string | null;
 }
 
 export class ReviewService {
@@ -100,13 +101,15 @@ export class ReviewService {
       if (!SUPPORTED_PROVIDERS.includes(desired)) fail(`Unsupported provider "${desired}".`);
       const quotaPaused = store.agents(runId).some((x) => x.provider === desired && x.status === 'paused');
       const unavailableUntil = this.providerUnavailableUntil(desired);
-      const unavailable = unavailableUntil !== null || quotaPaused;
+      const desiredCap = this.context.providerCapError(runId, desired);
+      const unavailable = unavailableUntil !== null || quotaPaused || desiredCap !== null;
       const provider = unavailable ? subject.provider : desired;
       const fallbackUnavailable = this.providerUnavailableUntil(provider) !== null
-        || store.agents(runId).some((x) => x.provider === provider && x.status === 'paused');
-      if (fallbackUnavailable) fail(`Cannot start review: both ${desired} and fallback ${provider} are unavailable.`);
+        || store.agents(runId).some((x) => x.provider === provider && x.status === 'paused')
+        || this.context.providerCapError(runId, provider) !== null;
+      if (fallbackUnavailable) fail(`Cannot start review: ${desired} is unavailable or capped and fallback ${provider} is also unavailable or capped. Wait for a worker to finish.`);
       const fallback = unavailable && provider !== desired
-        ? ` The requested other provider (${desired}) is unavailable${unavailableUntil ? ` until ${formatUtc(unavailableUntil)}` : ''}, so review fell back to ${provider}.`
+        ? ` The requested other provider (${desired}) is unavailable or capped${unavailableUntil ? ` until ${formatUtc(unavailableUntil)}` : ''}, so review fell back to ${provider}.`
         : '';
       const used = this.context.slotHolders(runId);
       if (used.length >= MAX_WORKERS) fail(`Worker limit reached (${MAX_WORKERS}); merge or end a worker before requesting review.`);
@@ -119,6 +122,8 @@ export class ReviewService {
       const task = reviewTask(subject, store.resultDetails(subject.id)?.details, round, snapshot, focus, worktreePath);
       store.transaction(() => {
         if (!this.context.runOpen(runId)) fail('This run has ended.');
+        const cappedNow = this.context.providerCapError(runId, provider);
+        if (cappedNow) fail(cappedNow, 409);
         const current = store.agent(wid)!;
         if (current.status !== 'reported' || current.worktreePath !== worktreePath) fail(`${wid} changed state while review was opening.`);
         store.createAgent({ id: reviewerId, runId, role: 'reviewer', provider, cwd: lead.cwd, status: 'starting', task });

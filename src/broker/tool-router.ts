@@ -12,7 +12,11 @@ export interface ToolRouterContext extends BaseFeatureContext {
   deliver(agentId: string): void;
   endAgent(agentId: string, removeWorktree: boolean, by: string | null): Promise<string>;
   endedRunAnswer(req: ToolRequest): string | null;
-  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null): Promise<string>;
+  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null, automatic?: boolean): Promise<string>;
+  budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
+  providerCapError(runId: string, provider: Provider): string | null;
+  consumeBudgetSpawnAuthorization(runId: string): void;
+  checkBudgetWarning(runId: string): void;
   holdLease(agentId: string): void;
   kick(): void;
   queueMessage(worker: AgentDTO, from: string | null, body: string): { wait: string | null; };
@@ -36,6 +40,9 @@ interface PreparedPlan {
   strategy: MergeStrategyName | undefined;
   autoReview: boolean | undefined;
   maxRounds: number;
+  providerCaps: Partial<Record<Provider, number>> | undefined;
+  autoHandoffAfterMinutes: number | null;
+  budgetTokens: number | null;
 }
 
 export class ToolRouter {
@@ -92,13 +99,13 @@ export class ToolRouter {
       case 'submit_plan': {
         requireLead();
         const prepared = preparedPlan ?? this.preparePlan(a, lead.cwd);
-        let ignoredTemplateFields: string[] = [];
+        let expiredBudgetGates: number[] = [];
         let id = 0;
         store.transaction(() => {
           if (prepared.strategy !== undefined) store.setMergeStrategy(run.id, prepared.strategy);
           store.setTemplate(run.id, prepared.template?.name ?? null);
-          // Changing/removing a template clears optional values that the new template does not define.
-          ignoredTemplateFields = store.setOptionalTemplateFields(run.id, prepared.template);
+          expiredBudgetGates = store.setRunQuotaPolicy(run.id, prepared.providerCaps ?? run.providerCaps ?? {},
+            prepared.autoHandoffAfterMinutes, prepared.budgetTokens, agent.id);
           if (prepared.autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
             enabled: prepared.autoReview, maxRounds: prepared.maxRounds,
           });
@@ -110,9 +117,10 @@ export class ToolRouter {
           store.setPlanStatus(run.id, 'pending');
           store.addEvent(run.id, agent.id, 'gate_opened', { gate: id, kind: 'plan' });
         });
+        this.context.checkBudgetWarning(run.id);
         return {
           text: `${preface}Plan submitted as gate #${id}${prepared.template ? ` using template ${prepared.template.name}` : ''}.`
-            + `${ignoredTemplateFields.length ? ` Template field(s) ${ignoredTemplateFields.join(', ')} were validated but are not supported by this broker and were ignored.` : ''} The user reviews it in the CoAgent tab. `
+            + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because the budget changed.` : ''} The user reviews it in the CoAgent tab. `
             + 'END YOUR TURN NOW; the decision will arrive as a new message.',
           gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: prepared.plan },
         };
@@ -127,6 +135,8 @@ export class ToolRouter {
         const task = str(a.task, 'task');
         const provider = (typeof a.provider === 'string' && a.provider ? a.provider : this.context.roleProviders()[role] ?? 'claude') as Provider;
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+        const capped = this.context.providerCapError(run.id, provider);
+        if (capped) fail(capped, 409);
         const full = () => {
           const used = this.context.slotHolders(run.id);
           if (used.length >= MAX_WORKERS) {
@@ -135,6 +145,8 @@ export class ToolRouter {
           }
         };
         full();
+        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
+        if (budgetGate) return budgetGate;
         const id = this.context.uniqueId(role, (x) => !!store.agent(x));
         let cwd = lead.cwd;
         let branch: string | null = null;
@@ -172,6 +184,9 @@ export class ToolRouter {
             // ended (or is ending) while the worktree was created
             if (!this.context.runOpen(run.id)) fail('This run has ended.');
             full(); // re-checked: another spawn may have finished while the worktree was created
+            const cappedNow = this.context.providerCapError(run.id, provider);
+            if (cappedNow) fail(cappedNow, 409);
+            this.context.consumeBudgetSpawnAuthorization(run.id);
             store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task });
             const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
             if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${id}`, {
@@ -416,6 +431,10 @@ export class ToolRouter {
         const wid = str(a.worker, 'worker');
         const provider = str(a.provider, 'provider') as Provider;
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : null;
+        const capped = this.context.providerCapError(run.id, provider);
+        if (capped) fail(capped, 409);
+        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
+        if (budgetGate) return budgetGate;
         return this.context.handoffAgent(run.id, lead, wid, provider, note);
       }
 
@@ -490,12 +509,34 @@ export class ToolRouter {
     }
     const autoReview = typeof explicitAutoReview === 'boolean' ? explicitAutoReview : template?.autoReview;
     const maxRounds = positiveInt(args.max_rounds, template?.maxRounds ?? 3, 'max_rounds');
+    let providerCaps: Partial<Record<Provider, number>> | undefined;
+    if (args.provider_caps !== undefined) {
+      if (!args.provider_caps || typeof args.provider_caps !== 'object' || Array.isArray(args.provider_caps)) {
+        fail('provider_caps must be an object.');
+      }
+      providerCaps = {};
+      for (const [provider, value] of Object.entries(args.provider_caps as Record<string, unknown>)) {
+        if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+          fail('provider_caps entries must be claude/codex non-negative integers.');
+        }
+        providerCaps[provider as Provider] = Number(value);
+      }
+    }
+    const autoHandoffAfterMinutes = args.auto_handoff_after_minutes === undefined
+      ? template?.autoHandoffAfterMinutes ?? null
+      : args.auto_handoff_after_minutes === null ? null
+        : positiveNumber(args.auto_handoff_after_minutes, 'auto_handoff_after_minutes');
+    const budgetTokens = args.budget_tokens === undefined ? template?.budget ?? null
+      : args.budget_tokens === null ? null : positiveInt(args.budget_tokens, 0, 'budget_tokens');
     return {
       template,
       plan: [template?.body, leadPlan].filter((value): value is string => !!value).join('\n\n'),
       strategy,
       autoReview,
       maxRounds,
+      providerCaps,
+      autoHandoffAfterMinutes,
+      budgetTokens,
     };
   }
 
@@ -553,4 +594,9 @@ export class ToolRouter {
     this.context.log('run started', { runId, agentId: leadId });
     return store.agent(leadId)!;
   }
+}
+
+function positiveNumber(value: unknown, name: string): number {
+  if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) fail(`${name} must be a positive number.`);
+  return Number(value);
 }

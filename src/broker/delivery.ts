@@ -1,11 +1,13 @@
 /** Message queueing, dispatch leases, inbox delivery, and wait-for-agents aggregation. */
-import type { AgentDTO, MessageDTO, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, MessageDTO, Provider, ToolResponse } from '../shared/protocol.js';
 import { fail, formatInbox, groupBy } from './helpers.js';
 import { formatUtc } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
 import { BACKOFF_MAX, BACKOFF_MIN, DISPATCH_LEASE_MS, FINISHED_STATUSES, LEASE_MS, MAX_WORKERS, NO_DELIVERY, READONLY_ROLES } from './constants.js';
 
 export interface DeliveryContext extends BaseFeatureContext {
+  autoHandoffDue(): void;
+  providerTurnCapError(runId: string, provider: Provider, except?: string): string | null;
   checkDetached(): Promise<void>;
   holdsSlot(agent: AgentDTO, countPending?: boolean): boolean;
   pausedWait(agent: AgentDTO): string | null;
@@ -67,6 +69,7 @@ export class DeliveryService {
     for (const ids of this.context.runtime.dispatches.values()) store.renewDispatch(ids, until);
     this.sweepOrphans();
     await this.context.checkDetached();
+    this.context.autoHandoffDue();
     this.context.resumeDue();
     for (const id of store.agentsWithUndelivered()) this.deliver(id);
   }
@@ -86,6 +89,8 @@ export class DeliveryService {
     // Results wake the lead once, when no worker is still working. Anything needing a reaction
     // (user messages, gate decisions, failures, worker questions) goes out at once.
     if (agent.role === 'lead' && msgs.every((m) => m.kind === 'result') && this.activeWorkers(agent.runId).length) return;
+    // A starting worker reserves its own place; an idle/reported worker waits while other turns fill its provider cap.
+    if (agent.role !== 'lead' && this.context.providerTurnCapError(agent.runId, agent.provider, agent.id)) return;
     // Rework for a worker that held no slot waits for a free one.
     if (agent.role !== 'lead' && !this.context.holdsSlot(agent, false) && this.context.slotHolders(agent.runId, agent.id).length >= MAX_WORKERS) return;
     const claimed = new Set(store.claimForDispatch(msgs.map((m) => m.id), this.context.now() + DISPATCH_LEASE_MS));

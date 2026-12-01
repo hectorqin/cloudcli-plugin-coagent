@@ -35,6 +35,8 @@ Plan templates are Markdown files with strict YAML frontmatter and a plan skelet
 users can add `<data-dir>/templates/*.md`, and a lead repository can add `.coagent/templates/*.md`. Repository templates
 override user templates, which override same-named built-ins. Use `list_templates`, then pass `template` to
 `submit_plan`; explicit review/round/merge arguments override its defaults and optional plan text is appended to its body.
+Template `budget` and `auto_handoff_after_minutes` defaults populate the corresponding run controls; explicit submit
+arguments win, and changing/removing a template clears defaults not supplied by the new template.
 Template discovery does not start a run. Invalid templates are rejected by planning tools; the tab remains usable and
 shows the validation error. Inline YAML comments are not part of the supported frontmatter subset; quote strings containing `#`.
 
@@ -44,6 +46,24 @@ PR approval publishes (but never remotely merges) the reviewed SHA: CoAgent push
 `gh` to create or reuse a PR into the lead's current branch, and records its URL, number, head, base, and remote. Use
 `pr_status` or “Refresh PR status” in the tab to refresh checks and GitHub mergeability/state. Once GitHub reports the PR
 merged, the worker becomes merged and its worktree is cleaned up.
+
+`submit_plan` also accepts optional run controls: `provider_caps: { claude?, codex? }`,
+`auto_handoff_after_minutes`, and `budget_tokens`. Provider caps count only workers currently starting/running (including
+detached live turns); idle, reported, finished, and paused workers do not count. Missing caps are unlimited unless the
+global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually launched broker) supplies one. Reviews
+fall back to the other provider when possible. Rework/resume messages remain queued while another turn fills that
+provider's cap. Auto-handoff is off by default; when enabled, a worker paused on a usage limit for the configured time
+is handed to the other available, uncapped provider unless it has a pending merge gate. An automatic handoff never
+opens or consumes a budget approval; above budget it waits for a manual handoff. A failed automatic handoff tells the
+lead once and backs off for 30 minutes before retrying the same pause episode.
+
+The soft token budget counts only the reliable summable unit CloudCLI exposes today: Codex per-turn input plus output
+tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
+and tab get a one-time warning. At 100%, each new `spawn_agent` or `handoff_agent` needs a budget gate approval; that
+approval permits exactly one spawn. It is consumed atomically with agent creation, so a failed spawn/handoff can be
+retried without another approval. Changing `budget_tokens` clears old one-shot approvals and expires pending budget
+gates, since they referred to the previous limit; `submit_plan` reports which gates expired. Existing workers keep
+running and no dollar estimates are shown.
 
 ## Install / Upgrade / Uninstall
 
@@ -130,7 +150,7 @@ time, or one more than 7 days away, the broker waits a configurable backoff (at 
 its own session**. If CloudCLI had already accepted the cut-off turn, the worker also gets one message: “Your previous
 turn was interrupted (…). Check your worktree state (git status / git diff) and continue the task.” That message is
 never repeated: if the resumed turn hits the limit again, the worker is simply paused again with a new time. A paused
-worker keeps its worker slot. Messages to it wait for the resume. `end_agent` cancels the resume. The pause survives
+worker keeps its general worker slot, but does not consume its provider's concurrency cap. Messages to it wait for the resume. `end_agent` cancels the resume. The pause survives
 broker restarts.
 
 Other failures are still not retried automatically. The CoAgent tab drawer and the wait/spawn chat cards offer

@@ -1,10 +1,10 @@
-import type { AgentDTO, Provider, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, Provider, RunDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
 import type { GitOps } from './git.js';
 import type { Prompts } from './prompts.js';
 import type { Store } from './store.js';
-import { DEFAULT_QUOTA_BACKOFF_MINUTES, MAX_QUOTA_BACKOFF_MINUTES } from './quota.js';
+import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, MAX_QUOTA_BACKOFF_MINUTES, reliableTokenTotal } from './quota.js';
 import { createRuntimeState, type RuntimeState } from './runtime.js';
 import { fail, isTestPath, pushActivity, ToolError } from './helpers.js';
 import { StateService } from './state.js';
@@ -60,13 +60,14 @@ export class Broker {
       pausedWait: (a) => this.pausedWait(a), resume: (a) => this.resume(a), resumeDue: () => this.resumeDue(),
       retryStalledStops: () => this.retryStalledStops(), runOpen: (id) => this.runOpen(id),
       runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
-      slotWait: (a) => this.slotWait(a),
+      slotWait: (a) => this.slotWait(a), autoHandoffDue: () => this.autoHandoffDue(),
+      providerTurnCapError: (run, provider, except) => this.providerTurnCapError(run, provider, except),
     });
     this.reviewService = new ReviewService({
       ...base,
       deliver: (id) => this.deliver(id), runOpen: (id) => this.runOpen(id),
       slotHolders: (id, except) => this.slotHolders(id, except), uniqueId: (prefix, taken) => this.uniqueId(prefix, taken),
-      workerInFlight: (id) => this.workerInFlight(id),
+      workerInFlight: (id) => this.workerInFlight(id), providerCapError: (run, provider) => this.providerCapError(run, provider),
     });
     this.mergeService = new MergeService({
       ...base, kick: () => this.kick(), runOpen: (id) => this.runOpen(id),
@@ -78,6 +79,8 @@ export class Broker {
       kick: () => this.kick(), queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
       quotaBackoffMinutes: () => this.quotaBackoffMinutes(), track: (promise) => this.track(promise),
       withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn),
+      providerCapError: (run, provider) => this.providerCapError(run, provider),
+      consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
     });
     this.turnService = new TurnService({
       ...base,
@@ -87,7 +90,7 @@ export class Broker {
       markReviewProviderUnavailable: (provider, until) => this.markReviewProviderUnavailable(provider, until),
       pause: (agent, hit, error, nudge) => this.pause(agent, hit, error, nudge), processing: (agent) => this.processing(agent),
       providerUnavailableUntil: (provider) => this.providerUnavailableUntil(provider),
-      quotaBackoffMinutes: () => this.quotaBackoffMinutes(),
+      quotaBackoffMinutes: () => this.quotaBackoffMinutes(), checkBudgetWarning: (run) => this.checkBudgetWarning(run),
       requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
       reviewExemptForAgent: (lead, worker) => this.reviewExemptForAgent(lead, worker), sweepOrphans: () => this.sweepOrphans(),
     });
@@ -97,6 +100,10 @@ export class Broker {
       decideGate: (id, approve, comment) => this.decideGate(id, approve, comment), deliver: (id) => this.deliver(id),
       endAgent: (id, remove, by) => this.endAgent(id, remove, by), endedRunAnswer: (req) => this.endedRunAnswer(req),
       handoffAgent: (run, lead, worker, provider, note) => this.handoffAgent(run, lead, worker, provider, note),
+      budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
+      providerCapError: (run, provider) => this.providerCapError(run, provider),
+      consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
+      checkBudgetWarning: (run) => this.checkBudgetWarning(run),
       holdLease: (id) => this.holdLease(id), kick: () => this.kick(),
       queueMessage: (worker, from, body) => this.queueMessage(worker, from, body),
       requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
@@ -146,6 +153,7 @@ export class Broker {
   resumeWorker(...args: Parameters<LifecycleService['resumeWorker']>): ReturnType<LifecycleService['resumeWorker']> { return this.lifecycleService.resumeWorker(...args); }
   cancelAutoResume(...args: Parameters<LifecycleService['cancelAutoResume']>): ReturnType<LifecycleService['cancelAutoResume']> { return this.lifecycleService.cancelAutoResume(...args); }
   private resumeDue(...args: Parameters<LifecycleService['resumeDue']>): ReturnType<LifecycleService['resumeDue']> { return this.lifecycleService.resumeDue(...args); }
+  private autoHandoffDue(...args: Parameters<LifecycleService['autoHandoffDue']>): ReturnType<LifecycleService['autoHandoffDue']> { return this.lifecycleService.autoHandoffDue(...args); }
   endAgent(...args: Parameters<LifecycleService['endAgent']>): ReturnType<LifecycleService['endAgent']> { return this.lifecycleService.endAgent(...args); }
   private handoffAgent(...args: Parameters<LifecycleService['handoffAgent']>): ReturnType<LifecycleService['handoffAgent']> { return this.lifecycleService.handoffAgent(...args); }
   private removeAgentWorktree(...args: Parameters<LifecycleService['removeAgentWorktree']>): ReturnType<LifecycleService['removeAgentWorktree']> { return this.lifecycleService.removeAgentWorktree(...args); }
@@ -188,10 +196,108 @@ export class Broker {
     }
     this.d.store.setJson('quotaBackoffMinutes', v);
   }
+  providerCaps(): Partial<Record<Provider, number>> {
+    let env: unknown = {};
+    try { env = JSON.parse(process.env.COAGENT_PROVIDER_CAPS ?? '{}'); } catch { /* invalid env is ignored */ }
+    const raw = { ...(env && typeof env === 'object' ? env : {}),
+      ...this.d.store.getJson<Record<string, unknown>>('providerCaps', {}) } as Record<string, unknown>;
+    return Object.fromEntries(SUPPORTED_PROVIDERS.flatMap((p) => {
+      const v = raw[p]; return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? [[p, v]] : [];
+    })) as Partial<Record<Provider, number>>;
+  }
+  setProviderCaps(value: unknown) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) fail('providerCaps must be an object');
+    const caps: Partial<Record<Provider, number>> = {};
+    for (const [p, v] of Object.entries(value as Record<string, unknown>)) {
+      if (!SUPPORTED_PROVIDERS.includes(p as Provider) || typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
+        fail(`providerCaps entries must be claude/codex non-negative integers`);
+      }
+      caps[p as Provider] = Number(v);
+    }
+    this.d.store.setJson('providerCaps', caps);
+  }
+  effectiveProviderCap(runId: string, provider: Provider): number | null {
+    const run = this.d.store.run(runId)!;
+    return run.providerCaps?.[provider] ?? this.providerCaps()[provider] ?? null;
+  }
+  providerInUse(runId: string, provider: Provider, except?: string): AgentDTO[] {
+    return this.providerWorkersMatching(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.detached.has(agent.id) || agent.status === 'starting' || agent.status === 'running');
+  }
+  private providerWorkersMatching(runId: string, provider: Provider, except: string | undefined,
+    active: (agent: AgentDTO) => boolean): AgentDTO[] {
+    return this.d.store.agents(runId).filter((agent) => agent.role !== 'lead' && agent.provider === provider
+      && agent.id !== except && active(agent));
+  }
+  private providerCapMessage(runId: string, provider: Provider, except: string | undefined,
+    active: (agent: AgentDTO) => boolean, unit: string): string | null {
+    const cap = this.effectiveProviderCap(runId, provider);
+    const used = this.providerWorkersMatching(runId, provider, except, active);
+    return cap !== null && used.length >= cap
+      ? `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`
+      : null;
+  }
+  providerCapError(runId: string, provider: Provider, except?: string): string | null {
+    return this.providerCapMessage(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.detached.has(agent.id) || agent.status === 'starting' || agent.status === 'running', 'working');
+  }
+  providerTurnCapError(runId: string, provider: Provider, except?: string): string | null {
+    return this.providerCapMessage(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.dispatches.has(agent.id) || this.runtime.detached.has(agent.id) || agent.status === 'running',
+      'turns working');
+  }
+  private budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null {
+    const run = this.d.store.run(runId)!;
+    const used = reliableTokenTotal(run.usage);
+    if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded') return null;
+    if (this.d.store.hasBudgetSpawnOverride(runId)) return null;
+    let gate = this.d.store.pendingGate(runId, 'budget', null);
+    if (!gate) {
+      const payload = `Budget exceeded (${used}/${run.budgetTokens}). Allow this spawn?`;
+      const id = this.d.store.addGate(runId, 'budget', leadId, null, payload);
+      this.d.store.addEvent(runId, leadId, 'gate_opened', { gate: id, kind: 'budget', used, limit: run.budgetTokens });
+      gate = this.d.store.gate(id)!;
+    }
+    return { text: `Budget exceeded (${used}/${run.budgetTokens}). Spawn requires user approval (gate #${gate.id}).`,
+      gate: { id: gate.id, kind: 'budget', title: 'Allow one spawn over budget?', body: gate.payload } };
+  }
+  /** Called inside the create-agent transaction, so any later failure rolls the one-shot approval back. */
+  private consumeBudgetSpawnAuthorization(runId: string) {
+    const run = this.d.store.run(runId)!;
+    if (budgetState(reliableTokenTotal(run.usage), run.budgetTokens ?? null) !== 'exceeded') return;
+    if (!this.d.store.consumeBudgetSpawnOverride(runId)) fail('Budget approval is no longer available; retry to open a new budget gate.', 409);
+  }
+  checkBudgetWarning(runId: string) {
+    const run = this.d.store.run(runId)!;
+    const used = reliableTokenTotal(run.usage);
+    if (!['warning', 'exceeded'].includes(budgetState(used, run.budgetTokens ?? null)) || run.budgetWarned) return;
+    let warned = false;
+    this.d.store.transaction(() => {
+      if (!this.d.store.markBudgetWarned(runId)) return;
+      warned = true;
+      this.d.store.addEvent(runId, null, 'budget_warning', { used, limit: run.budgetTokens });
+      this.d.store.addMessage(runId, null, run.leadAgentId, 'system',
+        `Token budget warning: ${used}/${run.budgetTokens} reliable tokens used (80% threshold). `
+        + 'This counts summed Codex per-turn input + output tokens; Claude context snapshots are excluded.');
+    });
+    if (warned) this.deliveryService.kick();
+  }
 
 
   // ── state for the tab ─────────────────────────────────────────────
-  state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> { return this.stateService.state(...args); }
-  stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> { return this.stateService.stateVersion(...args); }
+  state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> {
+    const state = this.stateService.state(...args);
+    const globalCaps = this.providerCaps();
+    const effective = <T extends RunDTO>(run: T): T => ({ ...run,
+      providerCaps: { ...globalCaps, ...(run.providerCaps ?? {}) } });
+    state.runs = state.runs.map(effective);
+    if (state.current) state.current.run = effective(state.current.run);
+    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}`;
+    return state;
+  }
+  stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> {
+    const version = this.stateService.stateVersion(...args);
+    return version.revision ? { ...version, revision: `${version.revision}.${JSON.stringify(this.providerCaps())}` } : version;
+  }
   detail(...args: Parameters<StateService['detail']>): ReturnType<StateService['detail']> { return this.stateService.detail(...args); }
 }
