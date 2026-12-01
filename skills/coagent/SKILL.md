@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 If the `submit_plan` tool is unavailable, tell the user CoAgent works only in CloudCLI Claude/Codex sessions, then stop.
 
-When invoked with a task, become its lead. Call `submit_plan` with a concrete plan, then follow the protocol returned by the tool. After approval, spawn the planned workers and call `wait_for_agents`: use mode `"all"` for independent work and `"any"` when later work depends on an earlier result.
+When invoked with a task, call `list_templates` when a saved workflow may fit, then become the lead by calling `submit_plan` with a concrete plan and optional named `template`; explicit arguments override template defaults. Template discovery is read-only and does not start a run. Follow the protocol returned by the tool. After approval, spawn the planned workers and call `wait_for_agents`: use mode `"all"` for independent work and `"any"` when later work depends on an earlier result.
 
 For every coder that reports, and every tester that changes production code, call `request_review`. Testers are exempt only when every changed path (both sides of a rename) is under a root `test/`, `tests/` or `__tests__/`, or is a `*.test.*` / `*.spec.*` file; anything else requires review. It handles cross-provider selection, structured findings, rework, and reviewer cleanup. Request another round after rework, then merge only after a pass. Use `skip_review` only when the user explicitly asks to bypass review, and always provide a reason.
 

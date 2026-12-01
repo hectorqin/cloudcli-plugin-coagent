@@ -9,6 +9,7 @@ import { HttpCloudCli } from '../src/broker/cloudcli.js';
 import { redact, writeLog } from '../src/broker/log.js';
 import { acquireProcessLock, createHandler, secureDataPaths, startupFailureJson } from '../src/broker/server.js';
 import { Store } from '../src/broker/store.js';
+import { StateService } from '../src/broker/state.js';
 
 class StubCloudCli extends HttpCloudCli {
   saved: string[] = [];
@@ -130,6 +131,22 @@ describe('broker HTTP hardening and diagnostics', () => {
     expect(await request('GET', '/state/version?session=lead-app', { headers })).toMatchObject({
       status: 200, body: { runId: 'r-session', revision: '7.8.9.10.r-session' },
     });
+  });
+
+  it('keeps /state available when a repository template is malformed', async () => {
+    const repo = path.join(tmp, 'repo');
+    fs.mkdirSync(path.join(repo, '.coagent/templates'), { recursive: true });
+    fs.writeFileSync(path.join(repo, '.coagent/templates/bad.md'), 'broken');
+    store.createRun('r-template-error', 'lead-template-error', repo);
+    const service = new StateService({ store, cloudcli });
+    const mutable = fakeBroker as unknown as { state: (...args: Parameters<StateService['state']>) => unknown };
+    const original = mutable.state;
+    mutable.state = (...args) => service.state(...args);
+    try {
+      const result = await request('GET', '/state?run=r-template-error', { headers: { 'x-plugin-secret-apikey': 'tab-key' } });
+      expect(result.status).toBe(200);
+      expect(result.body).toMatchObject({ templates: [], templatesError: expect.stringMatching(/repo\/bad\.md/) });
+    } finally { mutable.state = original; }
   });
 
   it('accepts a legacy missing protocol header and clearly rejects an explicit mismatch', async () => {

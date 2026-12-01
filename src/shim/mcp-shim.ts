@@ -279,12 +279,18 @@ const agentId = z.string().optional()
 
 const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
   {
+    name: 'list_templates',
+    description: 'List visible plan templates, including their source and role steps, without starting a run. Repository templates override user and built-in templates.',
+    shape: {},
+  },
+  {
     name: 'submit_plan',
     description: 'Start (or continue) leading a coagent multi-agent run: submit your plan for the user to approve. '
       + 'Calling this makes the current session the LEAD and returns the lead protocol. Use it when the user asks you to '
       + 'delegate work to sub-agents / workers. The user may approve right here; otherwise end your turn and wait.',
     shape: {
-      plan: z.string().describe('Sub-tasks, the role for each (planner/coder/reviewer/tester), order, and how to verify.'),
+      template: z.string().optional().describe('Plan template name from list_templates.'),
+      plan: z.string().optional().describe('Sub-tasks, roles, order and verification. Optional when template supplies the complete plan.'),
       auto_review: z.boolean().optional().describe('Automatically review every writer after report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
       merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Run merge strategy; local is the default.'),

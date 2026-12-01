@@ -257,3 +257,13 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 待审批 gate 和暂停/错误 worker 会显示在 CoAgent tab 标题中。用户可选择启用浏览器 Notification API；开关保存在
 `localStorage`，存取失败时安全降级，通知按 run 内的 gate/agent 去重（切换 run 时重新取基线，不会补发旧状态）；“lead 等待中所有目标 worker 已完成”取自 broker 的 `wait_end` 事件（`reason: 'done'`、`allFinished`、目标 `agents`），每次 wait 至多一条。`new Notification` 抛错（如 Chrome Android 的 Illegal constructor）时静默关闭通知，不影响刷新。这个实现仍是纯插件能力。CloudCLI 目前没有插件宿主
 通知 API；上游 #1840/#1874 的跨会话待处理 prompt 工作以后可能提供更一致的宿主级入口，届时再评估迁移。
+
+## 18. Plan templates (v0.6 C12)
+
+计划模板是带严格 YAML frontmatter 的 Markdown：元数据定义名称、说明、角色步骤、自动评审轮数与合并策略，
+正文是 plan skeleton。加载优先级为 lead 仓库 `.coagent/templates/*.md`、`DATA_DIR/templates/*.md`、插件内置
+`templates/*.md`；同名取较早来源。加载器拒绝未知字段、非法类型、路径穿越和指向目录外的 symlink。
+`list_templates` 返回来源与步骤；`submit_plan(template, plan?)` 用显式参数覆盖模板默认值，把正文与补充 plan 拼接，
+并把模板名持久化到 run（v12）。`list_templates` 在 run 创建前也可只读调用；无效模板会让 planning tool 明确失败，
+但 `/state` 降级为空列表并返回 `templatesError`，因此 Tab 仍可用且会显示错误。Tab 的 run header 显示所选模板，
+并只读列出当前仓库可见模板及来源。
