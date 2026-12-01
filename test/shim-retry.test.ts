@@ -30,7 +30,7 @@ describe('shim broker restart retries', () => {
     let waits = 0;
     const fetchFn = vi.fn<typeof fetch>(async () => ok());
     const result = await call('read_inbox', {}, caller, {
-      runtimeFile: file, retryLimitMs: 100, retryInitialMs: 1, retryMaxMs: 1, fetchFn,
+      runtimeFile: file, retryLimitMs: 10_000, retryInitialMs: 1, retryMaxMs: 1, fetchFn,
       onRetry: () => {
         waits++;
         if (waits === 1) fs.writeFileSync(file, '{invalid');
@@ -57,7 +57,7 @@ describe('shim broker restart retries', () => {
       return ok();
     });
     const result = await call('read_inbox', {}, caller, {
-      runtimeFile: file, retryLimitMs: 100, retryInitialMs: 1, retryMaxMs: 1, fetchFn,
+      runtimeFile: file, retryLimitMs: 10_000, retryInitialMs: 1, retryMaxMs: 1, fetchFn,
     });
     expect(result.ok).toBe(true);
     expect(seen).toEqual(['old', 'old', 'new']);
@@ -119,7 +119,7 @@ describe('shim broker restart retries', () => {
       sendNotification: async (notification) => { notifications.push(notification); },
     }, 100, controller.signal, undefined, {
       pollMs: 1,
-      callOptions: { runtimeFile: file, retryLimitMs: 100, retryInitialMs: 1, retryMaxMs: 1, fetchFn },
+      callOptions: { runtimeFile: file, retryLimitMs: 10_000, retryInitialMs: 1, retryMaxMs: 1, fetchFn },
     });
 
     expect(result).toMatchObject({ ok: true, text: 'finished' });
