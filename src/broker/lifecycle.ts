@@ -475,6 +475,54 @@ export class LifecycleService {
     }
   }
 
+  /** Atomically closes one phase and opens the next while preserving explicitly eligible worker identities. */
+  async newPhase(runId: string, lead: AgentDTO, carryIds: string[], initialize: (newRunId: string, newLeadId: string) => void) {
+    const { store } = this.context.deps;
+    return this.context.withLeadRepo(lead, async () => {
+      const run = store.run(runId) ?? fail(`No run ${runId}`);
+      if (!this.runOpen(run.id) || run.leadAgentId !== lead.id) fail('Only the lead may continue an active run into a new phase.', 409);
+      const workers = store.agents(run.id).filter((agent) => agent.id !== lead.id);
+      const carry = [...new Set(carryIds)];
+      for (const id of carry) {
+        const worker = workers.find((item) => item.id === id) ?? fail(`No worker "${id}" in this run.`);
+        const eligible = worker.status === 'paused' || (!!worker.branch && !!worker.worktreePath && worker.status !== 'merged');
+        if (!eligible) fail(`${id} cannot be carried: only paused workers and unmerged writers with worktrees are eligible.`);
+        if (this.workerInFlight(id) && worker.status !== 'paused') fail(`${id} is still running and cannot be carried.`, 409);
+      }
+      store.assertOwner();
+      const newRunId = this.uniqueId('r', (id) => !!store.run(id));
+      const newLeadId = this.uniqueId('lead', (id) => !!store.agent(id));
+      const ended = workers.filter((worker) => !carry.includes(worker.id)).map((worker) => worker.id);
+      store.transaction(() => {
+        // Same terminal semantics as endRun, except carried workers and their queued work move to the new run.
+        for (const gate of store.gates(run.id).filter((item) => item.status === 'pending')) {
+          if (store.decideGate(gate.id, 'expired', 'phase ended')) store.addEvent(run.id, null, 'gate_decided',
+            { gate: gate.id, kind: gate.kind, subject: gate.subjectAgent, status: 'expired', reason: 'new phase' });
+        }
+        for (const review of store.reviews(run.id).filter((item) => item.status === 'pending' || item.status === 'running')) {
+          store.decideReview(review.id, 'failed', null, []);
+        }
+        for (const worker of workers) if (!carry.includes(worker.id)) store.cancelQueued(worker.id);
+        store.endRun(run.id);
+        store.createRun(newRunId, newLeadId, run.projectPath, run.mergeStrategy ?? 'local', run.id);
+        store.createAgent({ id: newLeadId, runId: newRunId, role: 'lead', provider: lead.provider,
+          providerSessionId: lead.providerSessionId, appSessionId: lead.appSessionId, cwd: lead.cwd, status: 'lead' });
+        for (const id of carry) {
+          const previous = workers.find((worker) => worker.id === id)!;
+          store.reassignAgentRun(id, newRunId);
+          store.updateAgent(id, { status: previous.status });
+        }
+        initialize(newRunId, newLeadId);
+        store.addEvent(run.id, null, 'run_ended', { nextPhase: newRunId, carried: carry, ended });
+        store.addEvent(newRunId, newLeadId, 'run_started', { provider: lead.provider, parentRunId: run.id, carried: carry });
+      });
+      this.context.runtime.waiting.delete(lead.id);
+      this.context.runtime.leases.delete(lead.id);
+      for (const id of carry) if (store.agent(id)?.status !== 'paused') this.context.deliver(id);
+      return { runId: newRunId, leadId: newLeadId, carried: carry, ended };
+    });
+  }
+
   /** Completes a stop that endRun persisted but did not finish (restart, or an endRun that died). ending_at stays. */
   finishStop(runId: string, data: Record<string, unknown>) {
     this.stopRun(runId);

@@ -298,7 +298,19 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
         .describe('Per-provider concurrent working-worker caps; omitted providers use the global default.'),
       auto_handoff_after_minutes: z.number().positive().nullable().optional().describe('Auto-handoff usage-limited paused workers after this many minutes; null/off by default.'),
       budget_tokens: z.number().int().positive().nullable().optional().describe('Soft run budget in reliably summable tokens; null disables it.'),
+      continue_from: z.string().optional().describe('End this run and create its next phase. Only that run\'s lead may call it.'),
+      carry_over: z.array(z.string()).optional().describe('Paused workers or unmerged writers with worktrees to move into the new phase.'),
     },
+  },
+  {
+    name: 'archive_run',
+    description: 'LEAD ONLY: archive an ended run, safely clean merged work, and persist its Markdown report. Defaults to the lead\'s last ended run. Pass archived:false to restore list visibility (cleanup is not undone).',
+    shape: { run_id: z.string().optional(), archived: z.boolean().optional() },
+  },
+  {
+    name: 'get_run_report',
+    description: 'LEAD ONLY: return the persisted Markdown report, or generate one on demand for an ended run. Defaults to the lead\'s last ended run.',
+    shape: { run_id: z.string().optional() },
   },
   {
     name: 'spawn_agent',

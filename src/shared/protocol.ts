@@ -6,6 +6,8 @@ export const SUPPORTED_PROVIDERS: readonly Provider[] = ['claude', 'codex'];
 export type ToolName =
   | 'list_templates'
   | 'submit_plan'
+  | 'archive_run'
+  | 'get_run_report'
   | 'spawn_agent'
   | 'send_message'
   | 'read_inbox'
@@ -138,6 +140,9 @@ export interface RunDTO {
   leadAgentId: string;
   projectPath: string;
   status: RunStatus;
+  archived?: boolean;
+  archivedAt?: string | null;
+  parentRunId?: string | null;
   /** endRun has started on this active run: nothing new may start in it. */
   ending?: boolean;
   planStatus: PlanStatus;
@@ -151,6 +156,7 @@ export interface RunDTO {
   budgetTokens?: number | null;
   budgetWarned?: boolean;
   createdAt: string;
+  endedAt?: string | null;
   /** Totals over every turn the broker ran in this run (lead and workers). */
   usage: RunUsageDTO;
 }
@@ -318,6 +324,7 @@ export interface StateDTO {
   templatesError?: string;
   /** Total run count; `runs` contains only the newest 50. */
   runsCount?: number;
+  archivedRunsCount?: number;
   /** Non-null ids mean older timeline rows can be requested with the corresponding `before_*` query. */
   history?: HistoryCursorDTO | null;
   /** Present on newer brokers; older tabs safely ignore it and newer tabs fall back when it is absent. */

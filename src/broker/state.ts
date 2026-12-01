@@ -15,7 +15,7 @@ export class StateService {
   constructor(private d: StateDeps) { }
 
   state(appSessionId: string | null, runId: string | null, beforeEvent: number | null = null, beforeMessage: number | null = null,
-    afterEvent: number | null = null, afterMessage: number | null = null): StateDTO {
+    afterEvent: number | null = null, afterMessage: number | null = null, includeArchived = false): StateDTO {
     const { store, cloudcli } = this.d;
     const me = appSessionId ? store.agentByAppSession(appSessionId) : null;
     const showRun = runId ?? me?.runId ?? null;
@@ -33,7 +33,7 @@ export class StateService {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
       current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
-      runs: store.runSummaries(), runsCount: store.runCount(),
+      runs: store.runSummaries(50, includeArchived), runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
       templates, ...(templatesError ? { templatesError } : {}),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),

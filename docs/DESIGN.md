@@ -293,3 +293,15 @@ v13 quota 列；显式 `budget_tokens`/自动交接参数优先，切换或移�
   `budget_spawn_overrides`，下一次成功创建 agent 的事务内原子消费（任何 preflight/git/transaction 失败都保留 override）；
   用户也可重新 submit_plan 提高 budget。budget 改变会清零旧 override、expire pending budget gates、重置 warning edge，
   并立即按新阈值复核。已运行 worker 永不终止。
+
+## 20. Run archive、报告与 phase chain（v0.6 C12 wave 2）
+
+- v14 给 run 增加 `archived`/`archived_at`、Markdown `report` 与 `parent_run_id`。`/state` 默认排除 archived，
+  tab 的 Show archived 显式请求；unarchive 只恢复可见性，不撤销清理。
+- archive 仅处理可证明安全的 merged worktree/branch；未合并 work 永远保留。tab 还复用宿主 project/session
+  archive API。报告从 DB 的 plan、worker structured result、review、merge/PR、usage、quota 与事件生成并持久化。
+- `submit_plan(continue_from, carry_over?)` 在 repo lock 和一个 DB transaction 内终止旧 phase、创建带 parent 的
+  新 run、创建新 lead identity、搬移合资格 worker，并打开新 plan gate。Previous phase 块汇总 merge 结果、问题、
+  follow-up、未合并分支与 paused worker。paused worker 保留 `resume_at`。普通 resubmit 保留显式 budget 与
+  auto-handoff；新 phase 默认继承 template/quota，除非显式覆盖。
+- template `budget` 与工具 `budget_tokens` 一样必须是正整数。

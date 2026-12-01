@@ -119,6 +119,7 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v11: broker ownership lease and persisted operations', 'v12: plan template selected for a run',
       'v13: provider quotas and run token budgets',
+      'v14: run archive reports and phase chains',
     ]);
     old.close();
 
@@ -153,6 +154,7 @@ describe('versioned schema migrations', () => {
       'v11: broker ownership lease and persisted operations',
       'v12: plan template selected for a run',
       'v13: provider quotas and run token budgets',
+      'v14: run archive reports and phase chains',
     ]);
     old.close();
 
@@ -183,6 +185,7 @@ describe('versioned schema migrations', () => {
       'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
       'v12: plan template selected for a run',
       'v13: provider quotas and run token budgets',
+      'v14: run archive reports and phase chains',
     ]);
     old.close();
     const store = new Store(file);
@@ -207,11 +210,27 @@ describe('versioned schema migrations', () => {
       old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
     }
     old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 12');
-    expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets']);
+    expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets', 'v14: run archive reports and phase chains']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
       budgetTokens: null, budgetWarned: false });
+    upgraded.close();
+  });
+
+  it('upgrades v13 to v14 with archive and phase defaults', () => {
+    const { file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP INDEX runs_parent');
+    for (const column of ['archived', 'archived_at', 'report', 'parent_run_id']) old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
+    old.exec('PRAGMA user_version = 13');
+    expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains']);
+    old.close();
+    const upgraded = new Store(file);
+    upgraded.createRun('phase-1', 'lead-1', '/repo');
+    upgraded.createRun('phase-2', 'lead-2', '/repo', 'local', 'phase-1');
+    expect(upgraded.run('phase-2')).toMatchObject({ parentRunId: 'phase-1', archived: false, archivedAt: null });
     upgraded.close();
   });
 

@@ -238,6 +238,38 @@ afterEach(async () => {
 });
 
 describe('hermetic CloudCLI chain', () => {
+  test('end, archive, hide, and download a persisted run report', async () => {
+    const fixture = await makeFixture(async () => undefined);
+    const run = await createRun(fixture);
+    await request(fixture, `/runs/${run}/end`, { method: 'POST', body: '{}' });
+    const archived = await request(fixture, `/runs/${run}/archive`, { method: 'POST', body: '{}' });
+    expect(archived.archived).toBe(true);
+    expect(archived.report).toContain(`# CoAgent run ${run}`);
+    expect((await state(fixture)).runs.some((item: any) => item.id === run)).toBe(false);
+    expect((await request(fixture, `/state?archived=1`)).runs.some((item: any) => item.id === run)).toBe(true);
+    expect((await request(fixture, `/runs/${run}/report`)).report).toContain('## Plan');
+  });
+
+  test('new phase carries a paused worker and its automatic resume', async () => {
+    const fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (!id?.startsWith('coder-')) return;
+      if (turn.session.turns === 1) throw new FakeTurnError("You've hit your usage limit; try again later");
+      await host.callShim(turn.session, 'report_result', { agent_id: id, summary: 'Resumed in the next phase.' });
+    });
+    const run = await createRun(fixture);
+    await request(fixture, '/config', { method: 'PUT', body: JSON.stringify({ quotaBackoffMinutes: 0.02 }) });
+    const worker = await spawnCoder(fixture);
+    await until(async () => (await state(fixture, run)).current.agents.find((a: any) => a.id === worker)?.status === 'paused', 'worker never paused');
+    const response = await leadCall(fixture, 'submit_plan', { continue_from: run, plan: 'Continue after the quota pause.', carry_over: [worker] });
+    const next = response.match(/Started ([\w-]+) from/)?.[1];
+    assert.ok(next, `could not parse next phase from ${response}`);
+    await approvePending(fixture, next, 'plan');
+    const detail = await reported(fixture, next, worker);
+    expect(detail.run.parentRunId).toBe(run);
+    expect(detail.events.some((event: any) => event.type === 'resumed' && event.agentId === worker)).toBe(true);
+  });
+
   test('a run-level provider cap rejects an over-cap spawn through the real shim and broker', async () => {
     const fixture = await makeFixture(async () => undefined);
     await leadCall(fixture, 'submit_plan', { plan: 'cap scenario', provider_caps: { claude: 0 } });

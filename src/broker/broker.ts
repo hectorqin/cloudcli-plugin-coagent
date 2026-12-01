@@ -15,6 +15,7 @@ import { LifecycleService } from './lifecycle.js';
 import { TurnService } from './turns.js';
 import { ToolRouter } from './tool-router.js';
 import { PullRequestService } from './pull-request.js';
+import { generateRunReport } from './report.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
@@ -114,6 +115,9 @@ export class Broker {
       waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
       withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), workerInFlight: (id) => this.workerInFlight(id),
       prStatus: (id) => this.mergeService.prStatus(id),
+      newPhase: (run, lead, carry, initialize) => this.lifecycleService.newPhase(run, lead, carry, initialize),
+      archiveRun: (id, archived) => this.archiveRun(id, archived),
+      runReport: (id, persist) => this.runReport(id, persist),
     });
   }
 
@@ -160,6 +164,7 @@ export class Broker {
   private processing(...args: Parameters<LifecycleService['processing']>): ReturnType<LifecycleService['processing']> { return this.lifecycleService.processing(...args); }
   private uniqueId(...args: Parameters<LifecycleService['uniqueId']>): ReturnType<LifecycleService['uniqueId']> { return this.lifecycleService.uniqueId(...args); }
   endRun(...args: Parameters<LifecycleService['endRun']>): ReturnType<LifecycleService['endRun']> { return this.lifecycleService.endRun(...args); }
+  private newPhase(...args: Parameters<LifecycleService['newPhase']>): ReturnType<LifecycleService['newPhase']> { return this.lifecycleService.newPhase(...args); }
   private finishStop(...args: Parameters<LifecycleService['finishStop']>): ReturnType<LifecycleService['finishStop']> { return this.lifecycleService.finishStop(...args); }
   private retryStalledStops(...args: Parameters<LifecycleService['retryStalledStops']>): ReturnType<LifecycleService['retryStalledStops']> { return this.lifecycleService.retryStalledStops(...args); }
   private runOpen(...args: Parameters<LifecycleService['runOpen']>): ReturnType<LifecycleService['runOpen']> { return this.lifecycleService.runOpen(...args); }
@@ -173,6 +178,28 @@ export class Broker {
   private parentSessionFor(...args: Parameters<TurnService['parentSessionFor']>): ReturnType<TurnService['parentSessionFor']> { return this.turnService.parentSessionFor(...args); }
   private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
   handleTool(req: ToolRequest): Promise<ToolResponse> { return this.toolRouter.handleTool(req); }
+
+  runReport(runId: string, persist = false): string {
+    const existing = this.d.store.runReport(runId);
+    if (existing) return existing;
+    const report = generateRunReport(this.d.store, runId);
+    if (persist) this.d.store.saveRunReport(runId, report);
+    return report;
+  }
+  async archiveRun(runId: string, archived = true) {
+    const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);
+    if (run.status !== 'ended') fail('Only an ended run can be archived.', 409);
+    if (!archived) { this.d.store.setRunArchived(run.id, false); return { archived: false, report: this.runReport(run.id) }; }
+    const lead = this.d.store.agent(run.leadAgentId)!;
+    const cleanup: string[] = [];
+    for (const worker of this.d.store.agents(run.id).filter((agent) => agent.status === 'merged' && agent.worktreePath)) {
+      cleanup.push((await this.lifecycleService.removeAgentWorktree(worker, lead)).trim());
+    }
+    const branches = await this.mergeService.deleteMergedBranches(run.id, run.leadAgentId);
+    const report = generateRunReport(this.d.store, run.id);
+    this.d.store.transaction(() => { this.d.store.saveRunReport(run.id, report); this.d.store.setRunArchived(run.id, true); });
+    return { archived: true, report, cleanup, branches };
+  }
 
   // ── settings ──────────────────────────────────────────────────────
   roleProviders(): Record<string, Provider> {

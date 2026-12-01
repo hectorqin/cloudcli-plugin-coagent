@@ -93,6 +93,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   let lastJson = '';
   let error = '';
   let selectedRun: string | null = null;
+  let showArchived = false;
   let selected: Ref | { type: 'agent'; id: string } | null = null;
   let firstPaint = true;
   let diagnosticsOpen = false;
@@ -144,6 +145,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const q = new URLSearchParams();
     if (ctx.session?.id) q.set('session', ctx.session.id);
     if (selectedRun) q.set('run', selectedRun);
+    if (showArchived) q.set('archived', '1');
     const target = selectedRun ? `run:${selectedRun}` : `session:${ctx.session?.id ?? ''}`;
     const loadedRun = selectedRun ?? state?.current?.run.id;
     if (versionChecks && target === stateTarget && loadedRun && loadedMessages.has(loadedRun)) {
@@ -351,10 +353,12 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       “plan this and delegate it to sub-agents”: it calls <code>submit_plan</code> and becomes the lead.</div>`;
     const templateList = `<h3>Templates</h3>${state!.templatesError ? `<div class="card err">${esc(state!.templatesError)}</div>` : ''}${templates.map((template) => `<div class="card"><div class="row"><b>${esc(template.name)}</b><span class="badge">${esc(template.source)}</span></div>
       <div class="sub">${esc(template.description)}</div><div class="sub">${template.steps.map((step) => esc(step.role)).join(' → ')}</div></div>`).join('')}`;
-    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
-      <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)}
+    const byId = new Map(runs.map((run) => [run.id, run]));
+    const phase = (run: typeof runs[number]) => { let n = 1; let current = run; const seen = new Set<string>(); while (current.parentRunId && !seen.has(current.id)) { seen.add(current.id); n++; const parent = byId.get(current.parentRunId); if (!parent) break; current = parent; } return n; };
+    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}<label class="sub"><input style="width:auto" type="checkbox" data-act="show-archived"${showArchived ? ' checked' : ''}> Show archived (${state!.archivedRunsCount ?? 0})</label>${runs.length ? `<h3>Runs by phase chain</h3>${runs.map((r) => `<div class="card row">
+      <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)} <span class="badge">Phase ${phase(r)}</span>${r.archived ? ' <span class="badge">archived</span>' : ''}
         <span class="badge b-${esc(r.planStatus)}">plan ${esc(r.planStatus)}</span>${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
-        <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · caps: ${esc(capText(r.providerCaps))} · auto-handoff: ${esc(r.autoHandoffAfterMinutes == null ? 'off' : `${r.autoHandoffAfterMinutes}m`)} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
+        <div class="sub">${r.parentRunId ? `parent: ${esc(r.parentRunId)} · ` : ''}${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · caps: ${esc(capText(r.providerCaps))} · auto-handoff: ${esc(r.autoHandoffAfterMinutes == null ? 'off' : `${r.autoHandoffAfterMinutes}m`)} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
         ${r.usage ? `<div class="sub">${esc(runUsageText(r.usage))}</div>` : ''}${budgetHtml(r.usage, r.budgetTokens)}</div>
       <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`).join('')}` : ''}</div>`;
   }
@@ -370,6 +374,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const folded = filtered.filter((a) => !visible.has(a.id));
     const tl = buildTimeline(d, { includeAgents: visible });
     const ended = d.run.status === 'ended';
+    const runById = new Map(state!.runs.map((item) => [item.id, item]));
+    let phaseNumber = 1, phaseCursor: typeof d.run | undefined = d.run, phaseGuard = 0;
+    while (phaseCursor.parentRunId && phaseGuard++ < 100) { phaseNumber++; phaseCursor = runById.get(phaseCursor.parentRunId); if (!phaseCursor) break; }
     const ending = runPhase(d.run) === 'ending';
     const pending = d.gates.filter((g) => g.status === 'pending');
     const isLead = state!.me === d.run.leadAgentId;
@@ -380,7 +387,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const archivable = uncleanedTargets.filter((a) => (cleanupTarget(a, d)!.kind === 'project'
       ? typeof api.archiveProject === 'function' : typeof api.archiveSession === 'function'));
     const repo = d.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo';
-    const endedActions = ended && isLead ? `${archivable.length && !cleanupResults.has('archive-all') ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
+    const endedActions = ended && isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${archivable.length && !cleanupResults.has('archive-all') ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
       ${uncleanedTargets.length && !archivable.length ? `<span class="sub">Archive worker projects/sessions from the sidebar (${esc(repo)} → worktrees)</span>` : ''}
       ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}` : '';
     const branchAction = isLead && writerCount ? `<button data-act="delete-branches"${cleanupPending.has('branches') ? ' disabled' : ''}>Delete merged branches</button>${cleanupResults.get('branches') ? `<span class="sub">${esc(cleanupResults.get('branches'))}</span>` : ''}` : '';
@@ -410,7 +417,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${ended ? `<span class="badge">ended</span>${endedActions}`
           : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
             : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
-      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b>${d.run.template ? ` · template: <b>${esc(d.run.template)}</b>` : ''} · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
+      <div class="sub" style="padding:0 16px 8px"><span class="badge">Phase ${phaseNumber}</span> Run <b>${esc(d.run.id)}</b>${d.run.parentRunId ? ` · parent: <b>${esc(d.run.parentRunId)}</b>` : ''}${d.run.template ? ` · template: <b>${esc(d.run.template)}</b>` : ''} · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
       ${templateSummary}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
@@ -695,6 +702,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     switch (ds.act) {
       case 'open-run': selectedRun = id; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true); break;
       case 'back': selectedRun = null; selected = null; notificationDeduper.reset(); void refresh(true); break;
+      case 'show-archived': showArchived = (ev.target as HTMLInputElement).checked; void refresh(true); break;
       case 'active-filter': filters.onlyActive = !filters.onlyActive; render(); break;
       case 'lane-expand':
         if (state?.current) { saveExpansion(state.current.run.id, id, true); selected = { type: 'agent', id }; render(); }
@@ -797,6 +805,21 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       }
       case 'archive-all': {
         if (state?.current) void archiveAll(state.current);
+        break;
+      }
+      case 'archive-run': {
+        const d = state?.current;
+        if (!d || state?.me !== d.run.leadAgentId) break;
+        void act(async () => { await archiveAll(d); await api.rpc('POST', `runs/${d.run.id}/archive`, {}); });
+        break;
+      }
+      case 'unarchive-run': void act(() => api.rpc('POST', `runs/${id}/unarchive`, {})); break;
+      case 'download-report': {
+        void api.rpc('GET', `runs/${id}/report`).then((result) => {
+          const report = String((result as { report?: unknown }).report ?? '');
+          const url = URL.createObjectURL(new Blob([report], { type: 'text/markdown' }));
+          const link = document.createElement('a'); link.href = url; link.download = `coagent-${id}.md`; link.click(); URL.revokeObjectURL(url);
+        }, (e) => { error = (e as Error).message; render(); });
         break;
       }
       case 'delete-branches': {
