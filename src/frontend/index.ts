@@ -824,7 +824,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       }
       case 'delete-branches': {
         const d = state?.current;
-        if (!d || state?.me !== d.run.leadAgentId || cleanupPending.has('branches')) break;
+        if (!d || !(d.run.canManage || state?.me === d.run.leadAgentId) || cleanupPending.has('branches')) break;
         cleanupPending.add('branches'); render();
         void act(async () => {
           const result = await api.rpc('POST', `runs/${d.run.id}/branches/delete-merged`, { agentId: state!.me });

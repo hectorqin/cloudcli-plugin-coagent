@@ -218,7 +218,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if ((match = p.match(/^\/runs\/([\w-]+)\/report$/)) && method === 'GET') return { report: d.broker.runReport(match[1], false) };
     if ((match = p.match(/^\/runs\/([\w-]+)\/branches\/delete-merged$/)) && method === 'POST') {
       const body = await readJson(req);
-      return d.broker.deleteMergedBranches(match[1], String(body.agentId ?? ''));
+      return d.broker.deleteMergedBranchesForActor(match[1], String(body.agentId ?? ''));
     }
     if ((match = p.match(/^\/runs\/([\w-]+)\/workspaces\/event$/)) && method === 'POST') {
       const body = await readJson(req);

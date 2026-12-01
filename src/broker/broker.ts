@@ -118,6 +118,7 @@ export class Broker {
       newPhase: (run, lead, carry, finalizeOld, initialize) => this.lifecycleService.newPhase(run, lead, carry, finalizeOld, initialize),
       archiveRun: (id, archived, by) => this.archiveRun(id, archived, by),
       runReport: (id, persist, regenerate) => this.runReport(id, persist, regenerate),
+      canManageRun: (run, agent) => this.canManageRun(run, agent),
     });
   }
 
@@ -192,6 +193,11 @@ export class Broker {
     return !!actor && !!owner && (actor.id === owner.id
       || (!!actor.providerSessionId && actor.provider === owner.provider && actor.providerSessionId === owner.providerSessionId)
       || (!!actor.appSessionId && actor.appSessionId === owner.appSessionId));
+  }
+  async deleteMergedBranchesForActor(runId: string, agentId: string) {
+    const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);
+    if (!this.canManageRun(run.id, agentId)) fail(`Only the lead of run ${run.id} or its phase chain can delete run branches.`, 403);
+    return this.mergeService.deleteMergedBranches(run.id, run.leadAgentId);
   }
   async archiveRun(runId: string, archived = true, byAgentId?: string) {
     const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);

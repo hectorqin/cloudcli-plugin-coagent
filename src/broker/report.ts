@@ -51,7 +51,6 @@ export function generateRunReport(store: Store, runId: string): string {
 
 - Created: ${run.createdAt}
 - Ended: ${run.endedAt ?? 'Not ended'}
-- Archived: ${run.archivedAt ?? (run.archived ? 'Yes' : 'No')}
 - Parent run: ${run.parentRunId ?? 'None'}
 - Template: ${run.template ?? 'None'}
 - Merge strategy: ${run.mergeStrategy ?? 'local'}

@@ -254,6 +254,8 @@ Implement the requested change.
     clock += 60_001;
     broker.tick(); await broker.settle();
     expect(store.agent(worker.id)!.status).not.toBe('paused');
+    await expect(broker.deleteMergedBranchesForActor(run.id, next.leadAgentId)).resolves.toMatchObject({ deleted: [], skipped: [] });
+    await expect(broker.deleteMergedBranchesForActor(run.id, worker.id)).rejects.toMatchObject({ code: 403 });
     const archivedParent = await call('archive_run', { run_id: run.id });
     expect(archivedParent.ok, archivedParent.text).toBe(true);
     expect(archivedParent.text).toContain(`Worker ${worker.id}`);
@@ -290,6 +292,19 @@ Implement the requested change.
     expect(result.ok).toBe(false);
     expect(result.text).toMatch(/cannot be carried/);
     expect(store.run(run.id)!.status).toBe('active');
+  });
+
+  it('does not authorize unrelated leads whose missing provider session ids compare equal', async () => {
+    const run = await startApprovedRun();
+    store.updateAgent(run.leadAgentId, { providerSessionId: null });
+    store.createRun('foreign-ended', 'foreign-lead', repo);
+    store.createAgent({ id: 'foreign-lead', runId: 'foreign-ended', role: 'lead', provider: 'claude', cwd: repo, status: 'lead' });
+    store.endRun('foreign-ended');
+    const fallbackCaller: Caller = { provider: null, providerSessionId: null, cwd: repo };
+    const args = { run_id: 'foreign-ended', agent_id: run.leadAgentId };
+    expect(await call('get_run_report', args, fallbackCaller)).toMatchObject({ ok: false, text: expect.stringMatching(/Only the lead/) });
+    expect(await call('archive_run', args, fallbackCaller)).toMatchObject({ ok: false, text: expect.stringMatching(/Only the lead/) });
+    expect(store.run('foreign-ended')!.archived).toBe(false);
   });
 
   it('rejects bad fresh template submissions before promotion and reports validation as a tool error', async () => {

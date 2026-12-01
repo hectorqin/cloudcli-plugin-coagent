@@ -40,7 +40,7 @@ const fakeBroker = {
   },
   cancelAutoResume: (id: string) => `Cancelled the auto-resume of ${id}; the lead was told.`,
   quotaBackoffMinutes: () => 30,
-  deleteMergedBranches: (runId: string, agentId: string) => {
+  deleteMergedBranchesForActor: (runId: string, agentId: string) => {
     if (agentId !== 'lead') throw new ToolError('Only the lead can delete run branches.', 403);
     return { deleted: [{ agentId: 'coder-1', branch: `coagent/${runId}/coder-1` }], skipped: [] };
   },

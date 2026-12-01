@@ -37,6 +37,7 @@ export interface ToolRouterContext extends BaseFeatureContext {
     Promise<{ runId: string; leadId: string; carried: string[]; ended: string[] }>;
   archiveRun(runId: string, archived?: boolean, byAgentId?: string): Promise<{ archived: boolean; report: string }>;
   runReport(runId: string, persist?: boolean, regenerate?: boolean): string;
+  canManageRun(runId: string, agentId: string): boolean;
 }
 
 interface PreparedPlan {
@@ -180,9 +181,8 @@ export class ToolRouter {
         const target = typeof a.run_id === 'string' && a.run_id.trim() ? a.run_id.trim()
           : run.status === 'ended' ? run.id : store.latestEndedRunForLead(lead.provider, lead.providerSessionId ?? '')?.id;
         const targetId = target ?? fail('No ended run was found for this lead.');
-        const targetRun = store.run(targetId) ?? fail(`No run ${targetId}`);
-        const targetLead = store.agent(targetRun.leadAgentId);
-        if (!targetLead || targetLead.provider !== lead.provider || targetLead.providerSessionId !== lead.providerSessionId) fail('Only the lead of that run may archive it.', 403);
+        store.run(targetId) ?? fail(`No run ${targetId}`);
+        if (!this.context.canManageRun(targetId, lead.id)) fail('Only the lead of that run or its phase chain may archive it.', 403);
         const archived = a.archived !== false;
         const result = await this.context.archiveRun(targetId, archived, lead.id);
         return `${archived ? 'Archived' : 'Unarchived'} run ${targetId}.${archived ? '\n\n' + result.report : ''}`;
@@ -194,8 +194,7 @@ export class ToolRouter {
           : run.status === 'ended' ? run.id : store.latestEndedRunForLead(lead.provider, lead.providerSessionId ?? '')?.id;
         const targetId = target ?? fail('No ended run was found for this lead.');
         const targetRun = store.run(targetId) ?? fail(`No run ${targetId}`);
-        const targetLead = store.agent(targetRun.leadAgentId);
-        if (!targetLead || targetLead.provider !== lead.provider || targetLead.providerSessionId !== lead.providerSessionId) fail('Only the lead of that run may read its report.', 403);
+        if (!this.context.canManageRun(targetId, lead.id)) fail('Only the lead of that run or its phase chain may read its report.', 403);
         if (targetRun.status !== 'ended') fail('A report can only be generated for an ended run.', 409);
         return this.context.runReport(targetId, false);
       }
