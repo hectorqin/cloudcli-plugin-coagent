@@ -657,7 +657,9 @@ export class LifecycleService {
     return `Gate #${gate.id} was ${gate.status} before the user ended run ${run.id}. ${stop}`;
   }
 
-  recordWorkspaceEvent(runId: string, agentId: string, type: 'workspace_archived' | 'workspace_deleted', kind: 'project' | 'session') {
+  recordWorkspaceEvent(runId: string, agentId: string,
+    type: 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed', kind: 'project' | 'session',
+    failure?: { target: string; action: 'archive' | 'delete'; error: string }) {
     const { store } = this.context.deps;
     const run = store.run(runId) ?? fail(`No run ${runId}`);
     const agent = store.agent(agentId) ?? fail(`No agent ${agentId}`);
@@ -673,7 +675,11 @@ export class LifecycleService {
       if (agent.branch || !allowedStatus || !agent.appSessionId || agent.appSessionId === lead.appSessionId) {
         fail('Only finished read-only worker sessions can be cleaned up.');
       }
-      store.addEvent(run.id, agent.id, type, { kind, sessionId: agent.appSessionId });
+      if (type === 'workspace_cleanup_failed') {
+        if (!failure || failure.target !== agent.appSessionId) fail('Cleanup failure target does not match the worker session.');
+        const failed = failure!;
+        store.addEvent(run.id, agent.id, type, { kind, target: failed.target, action: failed.action, error: failed.error });
+      } else store.addEvent(run.id, agent.id, type, { kind, sessionId: agent.appSessionId });
       return { ok: true };
     }
     const projectPath = canonical(agent.cwd);
@@ -686,7 +692,11 @@ export class LifecycleService {
       || !relative || relative.startsWith('..') || path.isAbsolute(relative)) {
       fail('Only merged/ended writer projects can be cleaned up.');
     }
-    store.addEvent(run.id, agent.id, type, { kind, projectPath });
+    if (type === 'workspace_cleanup_failed') {
+      if (!failure || canonical(failure.target) !== projectPath) fail('Cleanup failure target does not match the worker project.');
+      const failed = failure!;
+      store.addEvent(run.id, agent.id, type, { kind, target: projectPath, action: failed.action, error: failed.error });
+    } else store.addEvent(run.id, agent.id, type, { kind, projectPath });
     return { ok: true };
   }
 }

@@ -1,5 +1,5 @@
 /** Read-only state/detail DTO assembly, pagination cursors, and derived history facts. */
-import type { RunDetailDTO, StateDTO } from '../shared/protocol.js';
+import type { RunDetailDTO, SessionRunDTO, StateDTO } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
 import { historyFacts } from './helpers.js';
 import type { Store } from './store.js';
@@ -39,10 +39,11 @@ export class StateService {
     const current = showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null;
     if (current) current.run = { ...current.run, canManage: canManage(current.run) };
     const runs = store.runSummaries(50, includeArchived).map((candidate) => ({ ...candidate, canManage: canManage(candidate) }));
+    const sessionRuns = appSessionId ? this.sessionRuns(appSessionId) : [];
     return {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
-      current, runs, runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
+      current, runs, sessionRuns, runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
       templates, ...(templatesError ? { templatesError } : {}),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
@@ -52,7 +53,21 @@ export class StateService {
   stateVersion(appSessionId: string | null, runId: string | null) {
     const me = appSessionId ? this.d.store.agentByAppSession(appSessionId) : null;
     const showRun = runId ?? me?.runId ?? null;
-    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun) } : { runId: null, revision: null };
+    const sessionRuns = appSessionId ? this.sessionRuns(appSessionId) : [];
+    return showRun ? { runId: showRun, ...this.d.store.stateVersion(showRun), sessionRuns }
+      : { runId: null, revision: null, sessionRuns };
+  }
+
+  private sessionRuns(appSessionId: string): SessionRunDTO[] {
+    const runs = this.d.store.runsLedByAppSession(appSessionId);
+    const byId = new Map(runs.map((run) => [run.id, run]));
+    const phase = (id: string) => {
+      let value = 1, current = byId.get(id), guard = 0;
+      while (current?.parentRunId && guard++ < 100) { value++; current = byId.get(current.parentRunId); }
+      return value;
+    };
+    return runs.map(({ id, status, archived, createdAt, parentRunId, planStatus }) =>
+      ({ id, status, archived, createdAt, parentRunId, planStatus, phase: phase(id) }));
   }
 
   detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,

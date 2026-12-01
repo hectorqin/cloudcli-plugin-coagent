@@ -156,6 +156,7 @@ export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): T
       case 'resume_cancelled': row = { kind: 'node', ts: e.createdAt, lane, label: 'auto-resume cancelled', tone: 'muted', shape: 'dot', ref }; break;
       case 'workspace_archived': row = { kind: 'node', ts: e.createdAt, lane, label: 'workspace archived', tone: 'muted', shape: 'square', ref }; break;
       case 'workspace_deleted': row = { kind: 'node', ts: e.createdAt, lane, label: 'workspace deleted', tone: 'muted', shape: 'square', ref }; break;
+      case 'workspace_cleanup_failed': row = { kind: 'node', ts: e.createdAt, lane, label: `workspace ${String(e.data.action ?? 'cleanup')} failed: ${String(e.data.error ?? 'unknown error')}`, tone: 'error', shape: 'square', ref }; break;
       case 'branches_deleted': row = { kind: 'node', ts: e.createdAt, lane, label: `deleted ${Array.isArray(e.data.deleted) ? e.data.deleted.length : 0} merged branch(es)`, tone: 'muted', shape: 'square', ref }; break;
       case 'recovered': {
         const label = e.data.status === 'interrupted' ? 'interrupted (broker restart)'

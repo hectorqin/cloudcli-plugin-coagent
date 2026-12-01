@@ -733,6 +733,13 @@ export class Store {
     const gates = count("SELECT run_id AS k, COUNT(*) AS n FROM gates WHERE status = 'pending' GROUP BY run_id");
     return this.runs(limit, includeArchived).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
   }
+  /** Every run led by one CloudCLI app session, including archived runs, newest first. */
+  runsLedByAppSession(appSessionId: string): RunDTO[] {
+    const usage = this.runUsages();
+    return (this.db.prepare(`SELECT r.* FROM runs r JOIN agents a ON a.id=r.lead_agent_id
+      WHERE a.app_session_id=? ORDER BY r.created_at DESC, r.rowid DESC`).all(appSessionId) as Row[])
+      .map((row) => this.toRun(row, usage));
+  }
   runCount(includeArchived = true): number { return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM runs${includeArchived ? '' : ' WHERE archived=0'}`).get() as Row).n); }
   archivedRunCount(): number { return Number((this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE archived=1').get() as Row).n); }
   /** Lead agent ids of every run (cheap: no usage). */
@@ -1200,7 +1207,7 @@ export class Store {
   /** Small complete-history subset used to derive stable UI facts outside the paged timeline. */
   factEvents(runId: string): EventDTO[] {
     return (this.db.prepare(`SELECT * FROM events WHERE run_id = ? AND type IN
-      ('workspace_archived','workspace_deleted','wait_start','wait_end') ORDER BY id`).all(runId) as Row[]).map((r) => ({
+      ('workspace_archived','workspace_deleted','workspace_cleanup_failed','wait_start','wait_end') ORDER BY id`).all(runId) as Row[]).map((r) => ({
       id: Number(r.id), runId: String(r.run_id), agentId: s(r.agent_id), type: String(r.type) as EventType,
       data: JSON.parse(String(r.data)) as Record<string, unknown>, createdAt: String(r.created_at),
     }));

@@ -222,8 +222,14 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     }
     if ((match = p.match(/^\/runs\/([\w-]+)\/workspaces\/event$/)) && method === 'POST') {
       const body = await readJson(req);
-      if (body.type !== 'workspace_archived' && body.type !== 'workspace_deleted') throw new HttpError(400, 'invalid workspace event type');
+      if (body.type !== 'workspace_archived' && body.type !== 'workspace_deleted' && body.type !== 'workspace_cleanup_failed') throw new HttpError(400, 'invalid workspace event type');
       if (body.kind !== 'project' && body.kind !== 'session') throw new HttpError(400, 'invalid workspace event kind');
+      if (body.type === 'workspace_cleanup_failed') {
+        if ((body.action !== 'archive' && body.action !== 'delete') || typeof body.target !== 'string' || !body.target
+          || typeof body.error !== 'string' || !body.error) throw new HttpError(400, 'invalid workspace cleanup failure');
+        return d.broker.recordWorkspaceEvent(match[1], String(body.agentId ?? ''), body.type, body.kind,
+          { target: body.target, action: body.action, error: body.error.slice(0, 2_000) });
+      }
       return d.broker.recordWorkspaceEvent(match[1], String(body.agentId ?? ''), body.type, body.kind);
     }
     throw new HttpError(404, 'not found');

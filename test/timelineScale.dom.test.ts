@@ -28,6 +28,45 @@ const api = (rpc: (method: string, path: string) => Promise<unknown>) => ({
 afterEach(() => { unmount(); document.body.innerHTML = ''; localStorage.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('large timeline controls', () => {
+  it('renders a session run switcher, switches through open-run, and always exposes All runs', async () => {
+    const current = detail();
+    current.run.id = 'r-new';
+    current.agents = current.agents.map((a) => ({ ...a, runId: 'r-new' }));
+    const old = detail();
+    old.run = { ...old.run, id: 'r-old', status: 'ended', archived: true };
+    old.agents = old.agents.map((a) => ({ ...a, runId: 'r-old' }));
+    const sessionRuns = [
+      { id: 'r-new', status: 'active' as const, archived: false, createdAt: '2026-02-02', parentRunId: null, planStatus: 'approved' as const, phase: 2 },
+      { id: 'r-old', status: 'ended' as const, archived: true, createdAt: '2026-01-01', parentRunId: null, planStatus: 'approved' as const, phase: 1 },
+    ];
+    const list = { ...state(current), current: null, runs: [{ ...current.run, agentCount: 1, pendingGates: 0 }] };
+    const paths: string[] = [];
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      paths.push(path);
+      const query = new URLSearchParams(path.split('?')[1]);
+      if (query.get('run') === 'r-old') return { ...state(old), sessionRuns };
+      if (!query.has('session') && !query.has('run')) return list;
+      return { ...state(current), sessionRuns };
+    }));
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"][data-id="r-old"]')).not.toBeNull());
+    expect(container.textContent).toContain('r-old · Phase 1 · ended · archived');
+    expect(container.querySelector('[data-act="back"]')).not.toBeNull();
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"][data-id="r-old"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('Run r-old'));
+    container.querySelector<HTMLButtonElement>('[data-act="back"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('Runs by phase chain'));
+    expect(paths.some((path) => path === 'state?')).toBe(true);
+  });
+
+  it('keeps working with an old broker that omits sessionRuns', async () => {
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async () => state()));
+    await vi.waitFor(() => expect(container.textContent).toContain('Run r'));
+    expect(container.querySelector('[data-act="back"]')?.textContent).toBe('All runs');
+    expect(container.textContent).not.toContain('Session runs:');
+  });
+
   it('folds finished lanes, expands on click, and restores the per-run choice', async () => {
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async () => state()));

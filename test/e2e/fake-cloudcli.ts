@@ -194,7 +194,8 @@ export class FakeCloudCli {
     session.processing = true;
     session.turns++;
     const message = String(input.message);
-    const foundAgent = message.match(/agent id:\s*([\w-]+)/i)?.[1];
+    const foundAgent = message.match(/^# coagent [\w-]+·([\w-]+)/)?.[1]
+      ?? message.match(/agent id:\s*([\w-]+)/i)?.[1];
     if (foundAgent) session.agentId = foundAgent;
     const turn = { session, message, request: input };
     this.turns.push(turn);

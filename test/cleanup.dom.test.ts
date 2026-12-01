@@ -171,6 +171,7 @@ describe('workspace cleanup controls', () => {
       container.querySelector<HTMLButtonElement>('[data-clean="archive"]')!.click();
       await vi.waitFor(() => expect(container.textContent).toContain(`Error: ${message}`));
       expect(container.querySelector('[data-clean="archive"]')).not.toBeNull();
+      expect(container.querySelector('[data-clean="archive"]')?.textContent).toBe('Retry');
       view.destroy();
       container.remove();
     }
@@ -326,5 +327,56 @@ describe('workspace cleanup controls', () => {
     expect(archiveSession).toHaveBeenCalledWith(reviewer.appSessionId);
     expect(archiveProject).toHaveBeenCalledTimes(1);
     expect(archiveSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists cleanup failures, shows their reason and Retry, and keeps archive-all available', async () => {
+    const ended = structuredClone(state);
+    ended.current!.run.status = 'ended';
+    let attempts = 0;
+    const archiveProject = vi.fn(async () => ++attempts === 1
+      ? ({ ok: false as const, error: 'archive API unavailable' }) : ({ ok: true as const }));
+    const archiveSession = vi.fn(async () => ({ ok: true as const }));
+    const rpc = vi.fn(async (_method: string, path: string) => path.startsWith('state') ? ended : { ok: true });
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc, archiveProject, archiveSession });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="archive-all"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="archive-all"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('failed: coder-1'));
+    expect(container.querySelector('[data-act="archive-all"]')).not.toBeNull();
+    expect(container.textContent).toContain('archive API unavailable');
+    expect(container.querySelector('[data-act="archive"][data-id="coder-1"]')?.textContent).toBe('Retry');
+    expect(rpc).toHaveBeenCalledWith('POST', 'runs/r/workspaces/event', {
+      agentId: 'coder-1', type: 'workspace_cleanup_failed', kind: 'project', target: writer.cwd,
+      action: 'archive', error: 'archive API unavailable',
+    });
+    container.querySelector<HTMLButtonElement>('[data-act="archive"][data-id="coder-1"]')!.click();
+    await vi.waitFor(() => expect(archiveProject).toHaveBeenCalledTimes(2));
+  });
+
+  it('restores a persisted failure in the ended actions, agent drawer, and merge card', async () => {
+    const failed = structuredClone(state);
+    failed.current!.run.status = 'ended';
+    failed.current!.facts = { cleanup: {}, cleanupFailures: {
+      'coder-1:project': { kind: 'project', target: writer.cwd, action: 'archive', error: '<host offline>' },
+    }, waitWindows: [] };
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc: vi.fn(async () => failed), archiveProject: vi.fn(async () => ({ ok: true as const })) });
+    await vi.waitFor(() => expect(container.textContent).toContain('<host offline>'));
+    expect(container.innerHTML).not.toContain('<host offline>');
+    expect(container.querySelector('[data-act="archive"][data-id="coder-1"]')?.textContent).toBe('Retry');
+    container.querySelector<HTMLElement>('[data-type="agent"][data-id="coder-1"]')!.click();
+    expect(container.querySelector('.drawer [data-act="archive"]')?.textContent).toBe('Retry');
+    container.querySelector<HTMLElement>('[data-type="gate"][data-id="8"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(container.querySelector('.drawer [data-act="archive"]')?.textContent).toBe('Retry');
+
+    const card = document.createElement('div'); document.body.append(card);
+    const cardView = renderTool(card, { ...context, sessionId: 'persisted-failure-card' }, {
+      rpc: vi.fn(async () => failed), openSession: vi.fn(), archiveProject: vi.fn(async () => ({ ok: true as const })),
+    });
+    await vi.waitFor(() => expect(card.querySelector('[data-clean="archive"]')?.textContent).toBe('Retry'));
+    expect(card.textContent).toContain('Error: <host offline>');
+    cardView.destroy();
   });
 });

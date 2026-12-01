@@ -2,6 +2,7 @@ import type { AgentDTO, RunDetailDTO } from '../shared/protocol.js';
 
 export type CleanupTarget = { kind: 'project' | 'session'; value: string };
 export type WorkspaceCleanupStatus = 'archived' | 'deleted';
+export type WorkspaceCleanupFailure = { kind: 'project' | 'session'; target: string; action: 'archive' | 'delete'; error: string };
 
 /** Browser-side POSIX normalization; CloudCLI project paths are absolute filesystem paths. */
 function normalizedPath(value: string): string {
@@ -50,5 +51,23 @@ export function recordedCleanupStatus(agent: AgentDTO, run: RunDetailDTO): Works
   const events = run.events.filter((event) => event.agentId === agent.id && event.data.kind === target.kind);
   if (events.some((event) => event.type === 'workspace_deleted')) return 'deleted';
   return events.some((event) => event.type === 'workspace_archived') ? 'archived' : null;
+}
+
+/** Latest failed cleanup for this target, unless a later success cleared it. */
+export function recordedCleanupFailure(agent: AgentDTO, run: RunDetailDTO): WorkspaceCleanupFailure | null {
+  const target = cleanupTarget(agent, run);
+  if (!target) return null;
+  const fact = run.facts?.cleanupFailures?.[`${agent.id}:${target.kind}`];
+  if (fact && fact.target === target.value) return fact;
+  let failure: WorkspaceCleanupFailure | null = null;
+  for (const event of run.events) {
+    if (event.agentId !== agent.id || event.data.kind !== target.kind) continue;
+    if (event.type === 'workspace_archived' || event.type === 'workspace_deleted') failure = null;
+    else if (event.type === 'workspace_cleanup_failed' && event.data.target === target.value
+      && (event.data.action === 'archive' || event.data.action === 'delete') && typeof event.data.error === 'string') {
+      failure = { kind: target.kind, target: target.value, action: event.data.action, error: event.data.error };
+    }
+  }
+  return failure;
 }
 

@@ -1,4 +1,4 @@
-# coagent worker — role: {{role}}, agent id: {{agent_id}}
+# coagent {{run_id}}·{{agent_id}} ({{role}})
 
 You are a worker in coagent run {{run_id}}, coordinated by the lead agent `{{lead_id}}`.
 You have coagent MCP tools. Always pass `agent_id: "{{agent_id}}"` when a tool accepts it.
