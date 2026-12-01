@@ -207,7 +207,7 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 - **已知限制（上下文可能偏高）**：SDK 不带逐条 assistant usage 时，CloudCLI 退回 `extractCumulativeTokenBudget`（整轮账单，含所有请求与子 agent），线上无法区分，此时 “ctx” 可能是实际占用的数倍。coagent 无法可靠修正，UI 在提示中标注为近似值。
 - **用户中止**：已被接受的 turn 被用户在 CloudCLI 中止时（`complete.aborted` / `status.aborted`），send 返回 `aborted`，turn 记 `aborted`，投递关闭不重试，worker 置 idle 并以 system 消息告知 lead（不按失败处理）。
 - **查询开销**：`/state` 的 run 列表与当前 run 的 agent 用量都用分组查询批量计算，查询数不随历史增长。迁移项以 `MIGRATIONS`（含 `TURNS_MIGRATION`）导出，`pendingMigrations(db)` 只读判断是否需要迁移。
-- **Schema 版本（v0.6）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata；v11 保存 broker lease 与 persisted operations；v12 保存 provider caps、auto-handoff、soft token budget 与 paused timestamp。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
+- **Schema 版本（v0.6）**：`PRAGMA user_version` 记录已应用的最后一步；`MIGRATIONS` 是只追加的版本列表，每步与 user_version 更新在同一事务里，失败整体回滚。无 ledger 的旧库（user_version 0）按表/列形状推断为 v1–v6。仅当版本要前进时才做迁移前备份；**同版本的漂移修复（缺索引/列，按各步 `repair` 片段幂等补齐）不再备份**。user_version 大于本插件支持的版本时拒绝启动（“database is from a newer coagent … upgrade the plugin”），也不跑修复。v8/v9 分别为 result details/reviews；v10 保存 merge strategy 与 PR publication/status metadata；v11 保存 broker lease 与 persisted operations；v12 保存所选 plan template；v13 保存 provider caps、auto-handoff、soft token budget 与 paused timestamp。热点索引由 `test/migrations.test.ts` 对 store.ts 的真实语句做 EXPLAIN QUERY PLAN 校验；`node scripts/bench-state.mjs` 测 10k 消息 / 2k 事件下 /state 读取耗时（不在测试套件内）。诊断输出含 `schema.version` / `latestVersion`。
 - 只覆盖 broker 跑的 turn；用户在 UI 里直接与 lead 的对话不经过 broker，不计入。
 
 ## 14. 合并后的清理（2026-11-26，Q38–Q40）
@@ -258,7 +258,18 @@ tab 改为泳道时序图：每个 agent 一条泳道（最左为 You），时�
 `localStorage`，存取失败时安全降级，通知按 run 内的 gate/agent 去重（切换 run 时重新取基线，不会补发旧状态）；“lead 等待中所有目标 worker 已完成”取自 broker 的 `wait_end` 事件（`reason: 'done'`、`allFinished`、目标 `agents`），每次 wait 至多一条。`new Notification` 抛错（如 Chrome Android 的 Illegal constructor）时静默关闭通知，不影响刷新。这个实现仍是纯插件能力。CloudCLI 目前没有插件宿主
 通知 API；上游 #1840/#1874 的跨会话待处理 prompt 工作以后可能提供更一致的宿主级入口，届时再评估迁移。
 
-## 18. Provider 并发与 run soft budget（v0.6 C12）
+## 18. Plan templates (v0.6 C12)
+
+计划模板是带严格 YAML frontmatter 的 Markdown：元数据定义名称、说明、角色步骤、自动评审轮数与合并策略，
+正文是 plan skeleton。加载优先级为 lead 仓库 `.coagent/templates/*.md`、`DATA_DIR/templates/*.md`、插件内置
+`templates/*.md`；同名取较早来源。加载器拒绝未知字段、非法类型、路径穿越和指向目录外的 symlink。
+`list_templates` 返回来源与步骤；`submit_plan(template, plan?)` 用显式参数覆盖模板默认值，把正文与补充 plan 拼接，
+并把模板名持久化到 run（v12）。模板的 `budget` 和 `auto_handoff_after_minutes` 默认值直接写入 run 的
+v13 quota 列；显式 `budget_tokens`/自动交接参数优先，切换或移除模板时，新模板未定义的值会清空。
+`list_templates` 在 run 创建前也可只读调用；无效模板会让 planning tool 明确失败，但 `/state` 降级为空列表并返回
+`templatesError`，因此 Tab 仍可用且会显示错误。Tab 的 run header 显示所选模板，并只读列出当前仓库可见模板及来源。
+
+## 19. Provider 并发与 run soft budget（v0.6 C12）
 
 - `submit_plan` 可保存 `provider_caps {claude?,codex?}`、`auto_handoff_after_minutes`、`budget_tokens`；未设 cap
   时沿用全局 kv `providerCaps`（手工启动 broker 也可用 `COAGENT_PROVIDER_CAPS` JSON），再未设即无限制。

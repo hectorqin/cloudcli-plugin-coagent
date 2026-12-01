@@ -346,9 +346,12 @@ export function mount(container: HTMLElement, api: PluginAPI) {
 
   function runsView(errHtml: string): string {
     const runs = state!.runs;
+    const templates = state!.templates ?? [];
     const intro = `<div class="card sub">This session is not part of a coagent run. Ask any Claude or Codex session to
       “plan this and delegate it to sub-agents”: it calls <code>submit_plan</code> and becomes the lead.</div>`;
-    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
+    const templateList = `<h3>Templates</h3>${state!.templatesError ? `<div class="card err">${esc(state!.templatesError)}</div>` : ''}${templates.map((template) => `<div class="card"><div class="row"><b>${esc(template.name)}</b><span class="badge">${esc(template.source)}</span></div>
+      <div class="sub">${esc(template.description)}</div><div class="sub">${template.steps.map((step) => esc(step.role)).join(' → ')}</div></div>`).join('')}`;
+    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}${runs.length ? `<h3>Runs</h3>${runs.map((r) => `<div class="card row">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)}
         <span class="badge b-${esc(r.planStatus)}">plan ${esc(r.planStatus)}</span>${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
         <div class="sub">${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · caps: ${esc(capText(r.providerCaps))} · auto-handoff: ${esc(r.autoHandoffAfterMinutes == null ? 'off' : `${r.autoHandoffAfterMinutes}m`)} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
@@ -387,6 +390,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       return target?.kind === 'project' ? typeof api.archiveProject === 'function' : !!target && typeof api.archiveSession === 'function';
     });
     const stoppedWorkers = d.agents.filter((a) => a.id !== d.run.leadAgentId && !['reported', 'merged', 'ended'].includes(a.status));
+    const templateSummary = `<details style="padding:0 16px 8px"><summary>Templates (${state!.templates?.length ?? 0})</summary>${state!.templatesError ? `<div class="err">${esc(state!.templatesError)}</div>` : ''}${(state!.templates ?? [])
+      .map((template) => `<div class="sub"><b>${esc(template.name)}</b> · ${esc(template.source)} · ${esc(template.description)}</div>`).join('')}</details>`;
     const pausedWorkers = stoppedWorkers.some((a) => a.status === 'paused');
     const stoppedWorkerList = stoppedWorkers.length ? `<div data-ending-workers>
       <div class="err"><b>Ending the run stops these workers${pausedWorkers ? '; paused workers will NOT auto-resume' : ''}.</b></div>
@@ -405,7 +410,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${ended ? `<span class="badge">ended</span>${endedActions}`
           : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
             : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
-      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b> · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
+      <div class="sub" style="padding:0 16px 8px">Run <b>${esc(d.run.id)}</b>${d.run.template ? ` · template: <b>${esc(d.run.template)}</b>` : ''} · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
+      ${templateSummary}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
         ? `plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `budget-exceeded spawn (#${g.id})` : `merge ${esc(g.subjectAgent)} (#${g.id})`}</b></span>

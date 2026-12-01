@@ -91,7 +91,7 @@ describe('versioned schema migrations', () => {
     expect(MIGRATIONS.every((m) => m.description.length > 5)).toBe(true);
   });
 
-  it('upgrades v10 through v12 and preserves C10 data', () => {
+  it('upgrades v10 through v13 and preserves C10 data', () => {
     const { dir, file } = tempFile();
     new Store(file).close();
     const old = new DatabaseSync(file);
@@ -106,8 +106,10 @@ describe('versioned schema migrations', () => {
       VALUES('r-pr','merge','lead-pr','coder-pr','publish','pending','pull_request','t')`).run();
     old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
       VALUES('coder-pr','origin','https://example.test/pr/42',42,'reviewed-sha','main','OPEN','[]')`).run();
-    expect(pendingMigrations(old)).toEqual(['v11: broker ownership lease and persisted operations',
-      'v12: provider quotas and run token budgets']);
+    expect(pendingMigrations(old)).toEqual([
+      'v11: broker ownership lease and persisted operations', 'v12: plan template selected for a run',
+      'v13: provider quotas and run token budgets',
+    ]);
     old.close();
 
     new Store(file).close();
@@ -139,7 +141,8 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v9: structured worker review rounds', 'v10: pull request merge strategy',
       'v11: broker ownership lease and persisted operations',
-      'v12: provider quotas and run token budgets',
+      'v12: plan template selected for a run',
+      'v13: provider quotas and run token budgets',
     ]);
     old.close();
 
@@ -168,7 +171,8 @@ describe('versioned schema migrations', () => {
     old.exec('PRAGMA user_version = 9');
     expect(pendingMigrations(old)).toEqual([
       'v10: pull request merge strategy', 'v11: broker ownership lease and persisted operations',
-      'v12: provider quotas and run token budgets',
+      'v12: plan template selected for a run',
+      'v13: provider quotas and run token budgets',
     ]);
     old.close();
     const store = new Store(file);
@@ -182,19 +186,22 @@ describe('versioned schema migrations', () => {
     db.close();
   });
 
-  it('upgrades v11 with persisted quota and budget defaults', () => {
+  it('upgrades v12 to v13 with quota defaults and preserves the selected template', () => {
     const { file } = tempFile();
-    new Store(file).close();
+    const current = new Store(file);
+    current.createRun('r', 'lead', '/repo');
+    current.setTemplate('r', 'bugfix');
+    current.close();
     const old = new DatabaseSync(file);
     for (const column of ['provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides']) {
       old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
     }
-    old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 11');
-    expect(pendingMigrations(old)).toEqual(['v12: provider quotas and run token budgets']);
+    old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 12');
+    expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets']);
     old.close();
     const upgraded = new Store(file);
-    upgraded.createRun('r', 'lead', '/repo');
-    expect(upgraded.run('r')).toMatchObject({ providerCaps: {}, autoHandoffAfterMinutes: null, budgetTokens: null, budgetWarned: false });
+    expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
+      budgetTokens: null, budgetWarned: false });
     upgraded.close();
   });
 

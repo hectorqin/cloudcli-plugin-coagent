@@ -221,24 +221,30 @@ export class Broker {
     return run.providerCaps?.[provider] ?? this.providerCaps()[provider] ?? null;
   }
   providerInUse(runId: string, provider: Provider, except?: string): AgentDTO[] {
-    return this.d.store.agents(runId).filter((a) => a.role !== 'lead' && a.provider === provider
-      && a.id !== except
-      && (a.busy || this.runtime.detached.has(a.id) || a.status === 'starting' || a.status === 'running'));
+    return this.providerWorkersMatching(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.detached.has(agent.id) || agent.status === 'starting' || agent.status === 'running');
+  }
+  private providerWorkersMatching(runId: string, provider: Provider, except: string | undefined,
+    active: (agent: AgentDTO) => boolean): AgentDTO[] {
+    return this.d.store.agents(runId).filter((agent) => agent.role !== 'lead' && agent.provider === provider
+      && agent.id !== except && active(agent));
+  }
+  private providerCapMessage(runId: string, provider: Provider, except: string | undefined,
+    active: (agent: AgentDTO) => boolean, unit: string): string | null {
+    const cap = this.effectiveProviderCap(runId, provider);
+    const used = this.providerWorkersMatching(runId, provider, except, active);
+    return cap !== null && used.length >= cap
+      ? `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`
+      : null;
   }
   providerCapError(runId: string, provider: Provider, except?: string): string | null {
-    const cap = this.effectiveProviderCap(runId, provider);
-    const used = this.providerInUse(runId, provider, except);
-    return cap !== null && used.length >= cap
-      ? `${provider} concurrency cap reached (${used.length}/${cap} working). Wait for a ${provider} worker to finish or use the other provider; paused workers do not count.`
-      : null;
+    return this.providerCapMessage(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.detached.has(agent.id) || agent.status === 'starting' || agent.status === 'running', 'working');
   }
   providerTurnCapError(runId: string, provider: Provider, except?: string): string | null {
-    const cap = this.effectiveProviderCap(runId, provider);
-    const used = this.d.store.agents(runId).filter((a) => a.role !== 'lead' && a.provider === provider && a.id !== except
-      && (a.busy || this.runtime.dispatches.has(a.id) || this.runtime.detached.has(a.id) || a.status === 'running'));
-    return cap !== null && used.length >= cap
-      ? `${provider} concurrency cap reached (${used.length}/${cap} turns working). Wait for a ${provider} turn to finish or use the other provider.`
-      : null;
+    return this.providerCapMessage(runId, provider, except,
+      (agent) => !!agent.busy || this.runtime.dispatches.has(agent.id) || this.runtime.detached.has(agent.id) || agent.status === 'running',
+      'turns working');
   }
   private budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null {
     const run = this.d.store.run(runId)!;

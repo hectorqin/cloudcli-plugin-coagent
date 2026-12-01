@@ -3,6 +3,7 @@ import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategy
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError } from './helpers.js';
 import { formatUtc } from './quota.js';
+import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
 export interface ToolRouterContext extends BaseFeatureContext {
@@ -33,6 +34,17 @@ export interface ToolRouterContext extends BaseFeatureContext {
   prStatus(workerId: string): Promise<PullRequestDTO>;
 }
 
+interface PreparedPlan {
+  template: PlanTemplate | null;
+  plan: string;
+  strategy: MergeStrategyName | undefined;
+  autoReview: boolean | undefined;
+  maxRounds: number;
+  providerCaps: Partial<Record<Provider, number>> | undefined;
+  autoHandoffAfterMinutes: number | null;
+  budgetTokens: number | null;
+}
+
 export class ToolRouter {
   constructor(private context: ToolRouterContext) { }
 
@@ -50,6 +62,14 @@ export class ToolRouter {
     const { store } = this.context.deps;
     let me = this.identify(req);
     let preface = '';
+    let preparedPlan: PreparedPlan | null = null;
+    if (!me && req.tool === 'list_templates') {
+      return this.formatTemplates(this.templates(this.callerRepo(req)));
+    }
+    if (!me && req.tool === 'submit_plan') {
+      // Validate everything before promote(): a typo must not create a run with no plan gate.
+      preparedPlan = this.preparePlan(req.args, this.callerRepo(req));
+    }
     if (!me && (req.tool === 'submit_plan' || req.tool === 'spawn_agent')) {
       me = this.promote(req);
       const run = store.run(me.runId)!;
@@ -71,47 +91,38 @@ export class ToolRouter {
     }
 
     switch (req.tool) {
+      case 'list_templates': {
+        requireLead();
+        return this.formatTemplates(this.templates(lead.cwd));
+      }
+
       case 'submit_plan': {
         requireLead();
-        const plan = str(a.plan, 'plan');
-        if (a.merge_strategy !== undefined) {
-          const strategy = a.merge_strategy as MergeStrategyName;
-          if (strategy !== 'local' && strategy !== 'pull_request') fail('merge_strategy must be local or pull_request.');
-          store.setMergeStrategy(run.id, strategy);
-        }
-        if (a.auto_review === true) store.setJson(`autoReview:${run.id}`, {
-          enabled: true, maxRounds: positiveInt(a.max_rounds, 3, 'max_rounds'),
-        });
-        const caps: Partial<Record<Provider, number>> = {};
-        if (a.provider_caps !== undefined) {
-          if (!a.provider_caps || typeof a.provider_caps !== 'object' || Array.isArray(a.provider_caps)) fail('provider_caps must be an object.');
-          for (const [p, v] of Object.entries(a.provider_caps as Record<string, unknown>)) {
-            if (!SUPPORTED_PROVIDERS.includes(p as Provider) || typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-              fail('provider_caps entries must be claude/codex non-negative integers.');
-            }
-            caps[p as Provider] = Number(v);
+        const prepared = preparedPlan ?? this.preparePlan(a, lead.cwd);
+        let expiredBudgetGates: number[] = [];
+        let id = 0;
+        store.transaction(() => {
+          if (prepared.strategy !== undefined) store.setMergeStrategy(run.id, prepared.strategy);
+          store.setTemplate(run.id, prepared.template?.name ?? null);
+          expiredBudgetGates = store.setRunQuotaPolicy(run.id, prepared.providerCaps ?? run.providerCaps ?? {},
+            prepared.autoHandoffAfterMinutes, prepared.budgetTokens, agent.id);
+          if (prepared.autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
+            enabled: prepared.autoReview, maxRounds: prepared.maxRounds,
+          });
+          const prev = store.pendingGate(run.id, 'plan', null);
+          if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
+            store.addEvent(run.id, agent.id, 'gate_decided', { gate: prev.id, kind: 'plan', status: 'rejected', comment: 'superseded by a newer plan' });
           }
-        }
-        const autoHandoff = a.auto_handoff_after_minutes === undefined ? run.autoHandoffAfterMinutes ?? null
-          : a.auto_handoff_after_minutes === null ? null : positiveNumber(a.auto_handoff_after_minutes, 'auto_handoff_after_minutes');
-        const budget = a.budget_tokens === undefined ? run.budgetTokens ?? null
-          : a.budget_tokens === null ? null : positiveInt(a.budget_tokens, 0, 'budget_tokens');
-        const expiredBudgetGates = store.setRunQuotaPolicy(run.id, a.provider_caps === undefined ? run.providerCaps ?? {} : caps, autoHandoff, budget);
-        for (const gate of expiredBudgetGates) store.addEvent(run.id, agent.id, 'gate_decided', {
-          gate, kind: 'budget', status: 'expired', reason: 'budget changed',
+          id = store.addGate(run.id, 'plan', agent.id, null, prepared.plan);
+          store.setPlanStatus(run.id, 'pending');
+          store.addEvent(run.id, agent.id, 'gate_opened', { gate: id, kind: 'plan' });
         });
         this.context.checkBudgetWarning(run.id);
-        const prev = store.pendingGate(run.id, 'plan', null);
-        if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
-          store.addEvent(run.id, agent.id, 'gate_decided', { gate: prev.id, kind: 'plan', status: 'rejected', comment: 'superseded by a newer plan' });
-        }
-        const id = store.addGate(run.id, 'plan', agent.id, null, plan);
-        store.setPlanStatus(run.id, 'pending');
-        store.addEvent(run.id, agent.id, 'gate_opened', { gate: id, kind: 'plan' });
         return {
-          text: `${preface}Plan submitted as gate #${id}. The user reviews it in the CoAgent tab. `
+          text: `${preface}Plan submitted as gate #${id}${prepared.template ? ` using template ${prepared.template.name}` : ''}.`
+            + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because the budget changed.` : ''} The user reviews it in the CoAgent tab. `
             + 'END YOUR TURN NOW; the decision will arrive as a new message.',
-          gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: plan },
+          gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: prepared.plan },
         };
       }
 
@@ -455,6 +466,68 @@ export class ToolRouter {
       }
     }
     return fail(`Unknown tool ${req.tool}`);
+  }
+
+  private callerRepo(req: ToolRequest): string {
+    const { provider, providerSessionId, cwd } = req.caller;
+    const session = provider && providerSessionId ? this.context.deps.cloudcli.sessionByProviderId(providerSessionId) : null;
+    return session?.projectPath || cwd || fail('Cannot determine the project path for plan templates. Open this session in a project first.');
+  }
+
+  private templates(repo: string): PlanTemplate[] {
+    try { return loadTemplates(repo); }
+    catch (error) { return fail((error as Error).message); }
+  }
+
+  private formatTemplates(templates: PlanTemplate[]): string {
+    return templates.length ? templates.map((template) => `- ${template.name} [${template.source}]: ${template.description}\n`
+      + `  steps: ${template.steps.map((step) => `${step.role}${step.provider ? ` (${step.provider})` : ''}${step.note ? ` — ${step.note}` : ''}`).join(' → ')}`).join('\n')
+      : 'No plan templates are available.';
+  }
+
+  private preparePlan(args: Record<string, unknown>, repo: string): PreparedPlan {
+    const templateName = args.template === undefined ? null : str(args.template, 'template');
+    const template = templateName === null ? null : this.templates(repo).find((item) => item.name === templateName)
+      ?? fail(`Unknown plan template "${templateName}". Call list_templates to see the available templates.`);
+    const leadPlan = args.plan === undefined ? null : str(args.plan, 'plan');
+    if (!template && !leadPlan) fail('submit_plan requires plan, template, or both.');
+    const explicitAutoReview = args.auto_review;
+    if (explicitAutoReview !== undefined && typeof explicitAutoReview !== 'boolean') fail('"auto_review" must be true or false');
+    const strategy = (args.merge_strategy ?? template?.mergeStrategy) as MergeStrategyName | undefined;
+    if (strategy !== undefined && strategy !== 'local' && strategy !== 'pull_request') {
+      fail('merge_strategy must be local or pull_request.');
+    }
+    const autoReview = typeof explicitAutoReview === 'boolean' ? explicitAutoReview : template?.autoReview;
+    const maxRounds = positiveInt(args.max_rounds, template?.maxRounds ?? 3, 'max_rounds');
+    let providerCaps: Partial<Record<Provider, number>> | undefined;
+    if (args.provider_caps !== undefined) {
+      if (!args.provider_caps || typeof args.provider_caps !== 'object' || Array.isArray(args.provider_caps)) {
+        fail('provider_caps must be an object.');
+      }
+      providerCaps = {};
+      for (const [provider, value] of Object.entries(args.provider_caps as Record<string, unknown>)) {
+        if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
+          fail('provider_caps entries must be claude/codex non-negative integers.');
+        }
+        providerCaps[provider as Provider] = Number(value);
+      }
+    }
+    const autoHandoffAfterMinutes = args.auto_handoff_after_minutes === undefined
+      ? template?.autoHandoffAfterMinutes ?? null
+      : args.auto_handoff_after_minutes === null ? null
+        : positiveNumber(args.auto_handoff_after_minutes, 'auto_handoff_after_minutes');
+    const budgetTokens = args.budget_tokens === undefined ? template?.budget ?? null
+      : args.budget_tokens === null ? null : positiveInt(args.budget_tokens, 0, 'budget_tokens');
+    return {
+      template,
+      plan: [template?.body, leadPlan].filter((value): value is string => !!value).join('\n\n'),
+      strategy,
+      autoReview,
+      maxRounds,
+      providerCaps,
+      autoHandoffAfterMinutes,
+      budgetTokens,
+    };
   }
 
   /**
