@@ -5,6 +5,44 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-01
+
+### Added
+
+- Plan templates. Templates are Markdown files with frontmatter, found in three places: the repo's
+  `.coagent/templates/`, the user's `<data dir>/templates/`, and three built-ins (`standard-pipeline`, `feature-pair`,
+  `bugfix`). A repo template overrides a user template, which overrides a built-in of the same name.
+  `list_templates` works before a run exists. `submit_plan(template)` applies the template's defaults for steps,
+  `auto_review`, `max_rounds`, `merge_strategy`, budget and auto-handoff; explicit arguments win. A malformed template
+  file is reported in the tab and does not break it.
+- Quota policy (no dollars):
+  - Per-provider concurrency caps, set globally (`providerCaps` / `COAGENT_PROVIDER_CAPS`) or per run
+    (`submit_plan(provider_caps)`). Caps limit both admission (spawn, handoff, reviewer) and turn delivery. Paused
+    workers do not count toward a cap.
+  - Optional `auto_handoff_after_minutes` hands a worker paused on a usage limit to the other provider. It is off by
+    default, never uses a budget approval, and reports failures once, with backoff.
+  - A run-level soft token budget (`budget_tokens`) counts only reliably reported tokens. It warns once at 80%. At
+    100%, each new spawn or handoff needs a one-shot user approval; running workers are never stopped.
+- Run archive and reports. An ended run can be archived from the tab or with `archive_run`. Archiving finishes the
+  safe cleanup under the repository lock, hides the run unless **Show archived** is on, and stores a Markdown report
+  (plan, workers, results, review rounds, merges/PRs, usage, quota events, open issues). Download the report from the
+  tab or fetch it with `get_run_report`. Unarchive restores visibility only.
+- New phases. `submit_plan(continue_from, carry_over)` ends the current run and opens a linked child run in one step.
+  The new plan starts with a "Previous phase" context block. Carried workers, including paused ones, keep their
+  sessions, worktrees and auto-resume; the response lists which workers were carried and which were ended. The tab
+  groups runs by phase chain.
+
+### Changed
+
+- PR strategy:
+  - An open PR can be updated to a newly reviewed head after rework, with a fast-forward push and an idempotent retry.
+  - A closed PR leads to a new PR. A merged PR blocks only while the reviewed head is still the merged head.
+  - Head drift is recorded, and the error gives a recovery path that works.
+- Merge gates record the lead's branch and expire if it changes, for both strategies.
+- Resubmitting a plan keeps an explicit budget and auto-handoff setting unless a template change or explicit argument
+  replaces them.
+- Schema v14: v12 adds templates, v13 adds quota and budget, v14 adds archive, reports and phases.
+
 ## [0.5.0] - 2026-11-30
 
 ### Added

@@ -316,3 +316,16 @@
     - spawn 失败时租约错误的上报方式。
     - 临时触发器 owner 写死。
   - B9 和 C10 已完成；C12 移到 v0.6。
+- **v0.6.0 发布（2026-12-01，run `r-c864d8`）：C12 完成。**
+  - 第一波三项并行：
+    - **计划模板**：仓库级 > 用户级 > 内置三种来源，提供 `list_templates` 和 `submit_plan(template)`。
+    - **额度策略**：provider 并发上限同时管准入和投递；暂停后可选自动 handoff，默认等待；run 级软 token 预算，80% 告警，100% 后每次 spawn 需一次审批。
+    - **v0.5 PR 遗留**：返工后能更新已开的 PR；处理 PR 被关闭、合并或 head 偏离的各种状态，不再卡死；gate 记录 base 分支。
+  - 第二波：run 归档和 Markdown 报告；`submit_plan(continue_from, carry_over)` 开启关联的新阶段，可以把 worker（包括暂停中的）带过去。
+  - schema 现为 v14，PROTOCOL_VERSION 仍为 1。
+  - 全部由 Codex 实现、Claude 跨 provider 审查：PR 遗留审了 6 轮，额度审了 4 轮，其余 2–3 轮。期间 Codex 额度耗尽一次，按约定等待自动恢复，没有 handoff。
+  - 遗留低优先级项：
+    - 偏离标记应改为独立列。
+    - gh 缺少 headRefOid 时偏离标记会丢。
+    - canManage 判断逻辑重复。
+    - 模板切换后 autoReview 和 merge_strategy 会沿用旧值。
