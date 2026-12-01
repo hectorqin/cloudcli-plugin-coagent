@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from '../src/frontend/index.js';
 import { renderTool, type ToolContext, type ToolHost } from '../src/frontend/toolCards.js';
+import { recordedCleanupFailure } from '../src/frontend/workspaceCleanup.js';
 import type { AgentDTO, StateDTO } from '../src/shared/protocol.js';
 
 const usage = { turns: 0, totalMs: null, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null };
@@ -28,6 +29,24 @@ const context: ToolContext = {
 afterEach(() => { unmount(); document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('workspace cleanup controls', () => {
+  it('trusts complete facts and keeps deletion terminal in the old-broker event fallback', () => {
+    const deletedThenFailed = structuredClone(state.current!);
+    deletedThenFailed.events.push(
+      { id: 2, runId: 'r', agentId: writer.id, type: 'workspace_deleted', data: { kind: 'project' }, createdAt: '' },
+      { id: 3, runId: 'r', agentId: writer.id, type: 'workspace_cleanup_failed',
+        data: { kind: 'project', target: writer.cwd, action: 'delete', error: 'stale callback' }, createdAt: '' },
+    );
+    deletedThenFailed.facts = { cleanup: { [`${writer.id}:project`]: 'deleted' }, cleanupFailures: {}, waitWindows: [] };
+    expect(recordedCleanupFailure(writer, deletedThenFailed)).toBeNull();
+    delete deletedThenFailed.facts;
+    expect(recordedCleanupFailure(writer, deletedThenFailed)).toBeNull();
+
+    deletedThenFailed.facts = { cleanup: {}, cleanupFailures: {
+      [`${writer.id}:project`]: { kind: 'project', target: '/projects/repo-worktrees/tmp/../coder-1', action: 'archive', error: 'x' },
+    }, waitWindows: [] };
+    expect(recordedCleanupFailure(writer, deletedThenFailed)?.error).toBe('x');
+  });
+
   it('merge cards feature-detect host cleanup, show the vanilla-host hint, and invoke archive without blocking', async () => {
     const bare = document.createElement('div');
     document.body.append(bare);

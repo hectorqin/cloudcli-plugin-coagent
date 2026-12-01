@@ -670,6 +670,8 @@ export class LifecycleService {
       try { return fs.realpathSync(resolved); } catch { return resolved; }
     };
     if (agent.id === run.leadAgentId) fail('The lead project and session cannot be cleaned up.');
+    // Deletion is terminal. A stale host callback must not resurrect a cleanup failure after it succeeded.
+    if (type === 'workspace_cleanup_failed' && store.workspaceDeleted(run.id, agent.id, kind)) return { ok: true };
     if (kind === 'session') {
       const allowedStatus = run.status === 'ended' || ['reported', 'idle', 'ended'].includes(agent.status);
       if (agent.branch || !allowedStatus || !agent.appSessionId || agent.appSessionId === lead.appSessionId) {

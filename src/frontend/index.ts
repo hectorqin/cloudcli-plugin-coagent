@@ -37,6 +37,8 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1,
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const capText = (caps: Partial<Record<'claude' | 'codex', number>> | undefined) =>
   `claude ${caps?.claude ?? '∞'}, codex ${caps?.codex ?? '∞'}`;
+const sessionRunsSignature = (runs: StateDTO['sessionRuns']) => runs ? JSON.stringify(runs.map((run) =>
+  [run.id, run.status, run.archived === true, run.planStatus, run.parentRunId ?? null, run.phase])) : null;
 
 const CSS = `
 .ca{--bg:#fff;--fg:#1f2328;--muted:#656d76;--line:#d0d7de;--card:#f6f8fa;--accent:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700;
@@ -158,11 +160,14 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       if (!force && versionChecks && loadedRun && state?.revision) {
         try {
           const versionQuery = new URLSearchParams();
+          if (ctx.session?.id && !allRuns) versionQuery.set('session', ctx.session.id);
           if (selectedRun) versionQuery.set('run', selectedRun);
-          else if (ctx.session?.id && !allRuns) versionQuery.set('session', ctx.session.id);
-          else versionQuery.set('run', loadedRun);
-          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown };
-          if (version.runId === state.current?.run.id && typeof version.revision === 'string' && version.revision === state.revision) {
+          else if (!ctx.session?.id || allRuns) versionQuery.set('run', loadedRun);
+          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown; sessionRuns?: StateDTO['sessionRuns'] };
+          const sessionRunsUnchanged = version.sessionRuns === undefined
+            || sessionRunsSignature(version.sessionRuns) === sessionRunsSignature(state.sessionRuns);
+          if (version.runId === state.current?.run.id && typeof version.revision === 'string'
+            && version.revision === state.revision && sessionRunsUnchanged) {
             if (error) { error = ''; render(); }
             return;
           }
@@ -661,8 +666,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const status = recorded === 'deleted' || result === 'Deleted' ? 'deleted'
       : recorded === 'archived' || result === 'Archived' ? 'archived' : null;
     const disabled = cleanupPending.has(a.id) ? ' disabled' : '';
-    const feedback = result && result !== 'Archived' && result !== 'Deleted' ? result
-      : status === 'deleted' ? 'Deleted' : status === 'archived' ? 'Archived' : '';
+    const feedback = status === 'deleted' ? 'Deleted'
+      : result && result !== 'Archived' && result !== 'Deleted' ? result : status === 'archived' ? 'Archived' : '';
     const retry = failureAction && retrySupported && status !== 'deleted'
       ? `<button class="${failureAction === 'delete' ? 'danger' : 'primary'}" data-act="${failureAction === 'delete' ? 'delete-project' : 'archive'}" data-id="${esc(a.id)}"${disabled}>Retry</button>` : '';
     return `<div class="row" style="margin-top:8px">${retry || (archive && !status ? `<button class="primary" data-act="archive" data-id="${esc(a.id)}"${disabled}>Archive worker session</button>` : '')}

@@ -237,9 +237,9 @@ function cleanupHtml(worker: AgentDTO | undefined, run: RunDetailDTO | null, cle
     ${!retry && del && status !== 'deleted' ? `<button class="danger" data-clean="delete" data-agent="${esc(worker.id)}"${disabled}>Delete</button>` : ''}`;
   const hint = !status && !archive && !del ? `<span class="m">Archive it from the sidebar${target.kind === 'project'
     ? ` (the project is under ${esc(run.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo')} → worktrees)` : ''}</span>` : '';
-  const result = state?.result && state.result !== 'Archived' && state.result !== 'Deleted' ? state.result
-    : failure ? `Error: ${failure.error}`
-    : status === 'deleted' ? 'Deleted' : status === 'archived' ? 'Archived' : '';
+  const result = status === 'deleted' ? 'Deleted'
+    : state?.result && state.result !== 'Archived' && state.result !== 'Deleted' ? state.result
+      : failure ? `Error: ${failure.error}` : status === 'archived' ? 'Archived' : '';
   return `<div class="cat-a"><div class="row">${controls}${hint}${result ? `<span class="m">${esc(result)}</span>` : ''}</div></div>`;
 }
 

@@ -1042,6 +1042,9 @@ describe('merge gate', () => {
       cleanupFailures: { [`${w.id}:project`]: { action: 'delete', error: 'delete failed' } },
     });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_deleted', 'project')).toEqual({ ok: true });
+    expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_cleanup_failed', 'project', {
+      target: w.cwd, action: 'delete', error: 'stale callback',
+    })).toEqual({ ok: true });
     store.updateAgent(w.id, { status: 'ended' });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_deleted', 'project')).toEqual({ ok: true });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_archived', 'project')).toEqual({ ok: true });

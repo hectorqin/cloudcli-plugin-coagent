@@ -734,11 +734,14 @@ export class Store {
     return this.runs(limit, includeArchived).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
   }
   /** Every run led by one CloudCLI app session, including archived runs, newest first. */
-  runsLedByAppSession(appSessionId: string): RunDTO[] {
-    const usage = this.runUsages();
-    return (this.db.prepare(`SELECT r.* FROM runs r JOIN agents a ON a.id=r.lead_agent_id
+  runsLedByAppSession(appSessionId: string): Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus'>[] {
+    return (this.db.prepare(`SELECT r.id,r.status,r.archived,r.created_at,r.parent_run_id,r.plan_status
+      FROM runs r JOIN agents a ON a.id=r.lead_agent_id
       WHERE a.app_session_id=? ORDER BY r.created_at DESC, r.rowid DESC`).all(appSessionId) as Row[])
-      .map((row) => this.toRun(row, usage));
+      .map((row) => ({
+        id: String(row.id), status: String(row.status) as RunDTO['status'], archived: Number(row.archived ?? 0) === 1,
+        createdAt: String(row.created_at), parentRunId: s(row.parent_run_id), planStatus: String(row.plan_status) as PlanStatus,
+      }));
   }
   runCount(includeArchived = true): number { return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM runs${includeArchived ? '' : ' WHERE archived=0'}`).get() as Row).n); }
   archivedRunCount(): number { return Number((this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE archived=1').get() as Row).n); }
@@ -1186,6 +1189,10 @@ export class Store {
   addEvent(runId: string, agentId: string | null, type: EventType, data: Record<string, unknown> = {}) {
     this.db.prepare('INSERT INTO events (run_id, agent_id, type, data, created_at) VALUES (?,?,?,?,?)')
       .run(runId, agentId, type, JSON.stringify(data), this.ts());
+  }
+  workspaceDeleted(runId: string, agentId: string, kind: 'project' | 'session'): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE run_id=? AND agent_id=? AND type='workspace_deleted'
+      AND json_extract(data, '$.kind')=? LIMIT 1`).get(runId, agentId, kind);
   }
   events(runId: string, limit = 200, before?: number | null): EventDTO[] {
     if (before === 0) return [];
