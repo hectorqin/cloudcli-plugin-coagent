@@ -657,7 +657,9 @@ export class LifecycleService {
     return `Gate #${gate.id} was ${gate.status} before the user ended run ${run.id}. ${stop}`;
   }
 
-  recordWorkspaceEvent(runId: string, agentId: string, type: 'workspace_archived' | 'workspace_deleted', kind: 'project' | 'session') {
+  recordWorkspaceEvent(runId: string, agentId: string,
+    type: 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed', kind: 'project' | 'session',
+    failure?: { target: string; action: 'archive' | 'delete'; error: string }) {
     const { store } = this.context.deps;
     const run = store.run(runId) ?? fail(`No run ${runId}`);
     const agent = store.agent(agentId) ?? fail(`No agent ${agentId}`);
@@ -668,12 +670,18 @@ export class LifecycleService {
       try { return fs.realpathSync(resolved); } catch { return resolved; }
     };
     if (agent.id === run.leadAgentId) fail('The lead project and session cannot be cleaned up.');
+    // Deletion is terminal. A stale host callback must not resurrect a cleanup failure after it succeeded.
+    if (type === 'workspace_cleanup_failed' && store.workspaceDeleted(run.id, agent.id, kind)) return { ok: true };
     if (kind === 'session') {
       const allowedStatus = run.status === 'ended' || ['reported', 'idle', 'ended'].includes(agent.status);
       if (agent.branch || !allowedStatus || !agent.appSessionId || agent.appSessionId === lead.appSessionId) {
         fail('Only finished read-only worker sessions can be cleaned up.');
       }
-      store.addEvent(run.id, agent.id, type, { kind, sessionId: agent.appSessionId });
+      if (type === 'workspace_cleanup_failed') {
+        if (!failure || failure.target !== agent.appSessionId) fail('Cleanup failure target does not match the worker session.');
+        const failed = failure!;
+        store.addEvent(run.id, agent.id, type, { kind, target: failed.target, action: failed.action, error: failed.error });
+      } else store.addEvent(run.id, agent.id, type, { kind, sessionId: agent.appSessionId });
       return { ok: true };
     }
     const projectPath = canonical(agent.cwd);
@@ -686,7 +694,11 @@ export class LifecycleService {
       || !relative || relative.startsWith('..') || path.isAbsolute(relative)) {
       fail('Only merged/ended writer projects can be cleaned up.');
     }
-    store.addEvent(run.id, agent.id, type, { kind, projectPath });
+    if (type === 'workspace_cleanup_failed') {
+      if (!failure || canonical(failure.target) !== projectPath) fail('Cleanup failure target does not match the worker project.');
+      const failed = failure!;
+      store.addEvent(run.id, agent.id, type, { kind, target: projectPath, action: failed.action, error: failed.error });
+    } else store.addEvent(run.id, agent.id, type, { kind, projectPath });
     return { ok: true };
   }
 }

@@ -221,7 +221,11 @@ describe('broker HTTP hardening and diagnostics', () => {
     const headers = { 'x-plugin-secret-apikey': 'tab-key' };
     expect((await request('POST', url, { headers, body: '{"agentId":"coder-1","type":"other"}' })).status).toBe(400);
     expect((await request('POST', url, { headers, body: '{"agentId":"coder-1","type":"workspace_deleted","kind":"other"}' })).status).toBe(400);
+    expect((await request('POST', url, { headers, body: '{"agentId":"coder-1","type":"workspace_cleanup_failed","kind":"project"}' })).status).toBe(400);
     expect(await request('POST', url, { headers, body: '{"agentId":"coder-1","type":"workspace_deleted","kind":"project"}' }))
+      .toMatchObject({ status: 200, body: { ok: true } });
+    expect(await request('POST', url, { headers, body: JSON.stringify({ agentId: 'coder-1', type: 'workspace_cleanup_failed',
+      kind: 'project', target: '/worktree', action: 'archive', error: 'host offline' }) }))
       .toMatchObject({ status: 200, body: { ok: true } });
   });
 

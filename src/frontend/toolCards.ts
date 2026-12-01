@@ -5,7 +5,7 @@
 import type { AgentDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { mountDiff } from './diffView.js';
 import { CTX_CAVEAT, cardUsageText } from './usage.js';
-import { cleanupTarget, recordedCleanupStatus } from './workspaceCleanup.js';
+import { cleanupTarget, recordedCleanupFailure, recordedCleanupStatus } from './workspaceCleanup.js';
 import { utcClock } from './clock.js';
 
 export interface ToolContext {
@@ -210,7 +210,7 @@ export function agentsFor(ctx: ToolContext, run: RunDetailDTO | null): AgentDTO[
   return [];
 }
 
-interface CleanupState { pending: boolean; result: string }
+interface CleanupState { pending: boolean; result: string; action?: 'archive' | 'delete' }
 interface ResumeState { pending: boolean; result: string }
 interface CleanupView {
   archiveProject: boolean; deleteProject: boolean; archiveSession: boolean; deleteSession: boolean;
@@ -225,15 +225,21 @@ function cleanupHtml(worker: AgentDTO | undefined, run: RunDetailDTO | null, cle
   const del = target.kind === 'project' ? cleanup.deleteProject : cleanup.deleteSession;
   const state = cleanup.state?.(worker.id);
   const recorded = recordedCleanupStatus(worker, run);
+  const failure = recordedCleanupFailure(worker, run);
+  const failureAction = failure?.action ?? (state?.result.startsWith('Error:') ? state.action : undefined);
+  const retrySupported = failureAction === 'archive' ? archive : failureAction === 'delete' ? del : false;
   const status = recorded === 'deleted' || state?.result === 'Deleted' ? 'deleted'
     : recorded === 'archived' || state?.result === 'Archived' ? 'archived' : null;
   const disabled = state?.pending ? ' disabled' : '';
-  const controls = `${archive && !status ? `<button class="primary" data-clean="archive" data-agent="${esc(worker.id)}"${disabled}>Archive worker session</button>` : ''}
-    ${del && status !== 'deleted' ? `<button class="danger" data-clean="delete" data-agent="${esc(worker.id)}"${disabled}>Delete</button>` : ''}`;
+  const retry = failureAction && retrySupported && status !== 'deleted'
+    ? `<button class="${failureAction === 'delete' ? 'danger' : 'primary'}" data-clean="${failureAction}" data-agent="${esc(worker.id)}"${disabled}>Retry</button>` : '';
+  const controls = `${retry || (archive && !status ? `<button class="primary" data-clean="archive" data-agent="${esc(worker.id)}"${disabled}>Archive worker session</button>` : '')}
+    ${!retry && del && status !== 'deleted' ? `<button class="danger" data-clean="delete" data-agent="${esc(worker.id)}"${disabled}>Delete</button>` : ''}`;
   const hint = !status && !archive && !del ? `<span class="m">Archive it from the sidebar${target.kind === 'project'
     ? ` (the project is under ${esc(run.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo')} → worktrees)` : ''}</span>` : '';
-  const result = state?.result && state.result !== 'Archived' && state.result !== 'Deleted' ? state.result
-    : status === 'deleted' ? 'Deleted' : status === 'archived' ? 'Archived' : '';
+  const result = status === 'deleted' ? 'Deleted'
+    : state?.result && state.result !== 'Archived' && state.result !== 'Deleted' ? state.result
+      : failure ? `Error: ${failure.error}` : status === 'archived' ? 'Archived' : '';
   return `<div class="cat-a"><div class="row">${controls}${hint}${result ? `<span class="m">${esc(result)}</span>` : ''}</div></div>`;
 }
 
@@ -374,20 +380,30 @@ export function renderTool(container: HTMLElement, initial: ToolContext, host: T
     const action = clean.dataset.clean as 'archive' | 'delete';
     if (action === 'delete' && !confirm(`Delete worker ${target.kind} ${worker.id} (${target.value})? Its sessions and transcripts will be permanently removed.`)) return;
     cleanup.pending = true;
+    cleanup.action = action;
     cleanups.set(worker.id, cleanup);
     draw();
+    const recordFailure = (message: string) => host.rpc('POST', `runs/${state!.current!.run.id}/workspaces/event`, {
+      agentId: worker.id, type: 'workspace_cleanup_failed', kind: target.kind, target: target.value, action, error: message,
+    });
     void Promise.resolve().then(() => action === 'archive'
       ? target.kind === 'project' ? host.archiveProject!(target.value) : host.archiveSession!(target.value)
       : target.kind === 'project' ? host.deleteProject!(target.value) : host.deleteSession!(target.value)).then((result) => {
       if (result && typeof result === 'object' && 'ok' in result && !(result as { ok: boolean }).ok) {
-        cleanup.result = `Error: ${String((result as { error?: unknown }).error ?? 'cleanup failed')}`;
+        const message = String((result as { error?: unknown }).error ?? 'cleanup failed');
+        cleanup.result = `Error: ${message}`;
+        return recordFailure(message).catch(() => undefined);
       } else {
         cleanup.result = action === 'archive' ? 'Archived' : 'Deleted';
         void Promise.resolve().then(() => host.rpc('POST', `runs/${state!.current!.run.id}/workspaces/event`, {
           agentId: worker.id, type: action === 'archive' ? 'workspace_archived' : 'workspace_deleted', kind: target.kind,
         })).catch(() => undefined);
       }
-    }, (e) => { cleanup.result = `Error: ${(e as Error).message}`; }).finally(() => { cleanup.pending = false; draw(); });
+    }, (e) => {
+      const message = (e as Error).message;
+      cleanup.result = `Error: ${message}`;
+      return recordFailure(message).catch(() => undefined);
+    }).finally(() => { cleanup.pending = false; draw(); });
   });
   root.addEventListener('toggle', (ev) => {
     const el = ev.target as HTMLDetailsElement;

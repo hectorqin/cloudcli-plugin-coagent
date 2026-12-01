@@ -71,12 +71,21 @@ export function describeEvent(e: Record<string, unknown>): string | null {
 
 export function historyFacts(events: EventDTO[], leadId: string): NonNullable<RunDetailDTO['facts']> {
   const cleanup: Record<string, 'archived' | 'deleted'> = {};
+  const cleanupFailures: NonNullable<RunDetailDTO['facts']>['cleanupFailures'] = {};
   const waitWindows: NonNullable<RunDetailDTO['facts']>['waitWindows'] = [];
   for (const event of events) {
     if ((event.type === 'workspace_archived' || event.type === 'workspace_deleted') && event.agentId) {
       const kind = typeof event.data.kind === 'string' ? event.data.kind : '';
       const key = `${event.agentId}:${kind}`;
       if (event.type === 'workspace_deleted' || cleanup[key] !== 'deleted') cleanup[key] = event.type === 'workspace_deleted' ? 'deleted' : 'archived';
+      delete cleanupFailures[key];
+    } else if (event.type === 'workspace_cleanup_failed' && event.agentId) {
+      const { kind, target, action, error } = event.data;
+      if ((kind === 'project' || kind === 'session') && typeof target === 'string'
+        && (action === 'archive' || action === 'delete') && typeof error === 'string') {
+        const key = `${event.agentId}:${kind}`;
+        if (cleanup[key] !== 'deleted') cleanupFailures[key] = { kind, target, action, error };
+      }
     } else if (event.agentId === leadId && event.type === 'wait_start') {
       waitWindows.push({ agents: Array.isArray(event.data.agents) ? event.data.agents.map(String) : [], end: null });
     } else if (event.agentId === leadId && event.type === 'wait_end') {
@@ -84,7 +93,7 @@ export function historyFacts(events: EventDTO[], leadId: string): NonNullable<Ru
       if (open) { open.end = event.id; open.reason = typeof event.data.reason === 'string' ? event.data.reason : undefined; open.allFinished = event.data.allFinished === true; }
     }
   }
-  return { cleanup, waitWindows };
+  return { cleanup, cleanupFailures, waitWindows };
 }
 
 export function groupBy<T>(xs: T[], key: (x: T) => string): Map<string, T[]> {

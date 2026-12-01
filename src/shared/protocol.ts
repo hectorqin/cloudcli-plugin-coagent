@@ -271,7 +271,7 @@ export type EventType =
   | 'run_started' | 'run_ended' | 'spawned' | 'turn_start' | 'turn_end' | 'gate_opened' | 'gate_decided' | 'merge'
   | 'wait_start' | 'wait_end' | 'recovered' | 'agent_ended'
   | 'agent_reopened'
-  | 'workspace_archived' | 'workspace_deleted' | 'branches_deleted'
+  | 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed' | 'branches_deleted'
   | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning';
 
 /** Timeline facts that are not messages. `agentId` is the lane the event belongs to (null = the user). */
@@ -294,6 +294,7 @@ export interface RunDetailDTO {
   /** Facts derived from complete history, so paged timeline rows cannot break controls or notifications. */
   facts?: {
     cleanup: Record<string, 'archived' | 'deleted'>;
+    cleanupFailures?: Record<string, { kind: 'project' | 'session'; target: string; action: 'archive' | 'delete'; error: string }>;
     waitWindows: { agents: string[]; end: number | null; reason?: string; allFinished?: boolean }[];
   };
 }
@@ -311,7 +312,14 @@ export interface StateVersionDTO {
   messageId: number;
   gateId: number;
   reviewId: number;
+  /** Runs led by the current app session, newest first. Absent on older brokers. */
+  sessionRuns?: SessionRunDTO[];
 }
+
+export type SessionRunDTO = Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus'> & {
+  /** One-based phase within the run's parent chain. */
+  phase: number;
+};
 
 /** Response of GET /state for the tab. */
 export interface StateDTO {
@@ -320,6 +328,8 @@ export interface StateDTO {
   me: string | null;
   current: RunDetailDTO | null;
   runs: (RunDTO & { agentCount: number; pendingGates: number })[];
+  /** Every run led by this app session, newest first, including archived runs. Absent on older brokers. */
+  sessionRuns?: SessionRunDTO[];
   /** Templates visible to the selected/current lead repository, in override order. */
   templates?: TemplateDTO[];
   /** A malformed or unreadable template never breaks state; the tab displays this source-scoped validation error. */

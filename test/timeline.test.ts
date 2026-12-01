@@ -95,6 +95,14 @@ describe('buildTimeline', () => {
     });
   });
 
+  it('shows persistent workspace cleanup failures on the worker lane', () => {
+    const d = detail();
+    d.events.push({ id: 8, runId: 'r', agentId: 'coder-1', type: 'workspace_cleanup_failed',
+      data: { kind: 'project', target: '/x-worktrees/coder-1', action: 'archive', error: 'host offline' }, createdAt: t(8) });
+    expect(buildTimeline(d).rows.find((row) => row.kind === 'node' && row.label === 'workspace archive failed: host offline'))
+      .toMatchObject({ lane: 2, tone: 'error' });
+  });
+
   it('filters both lanes and their messages/events before layout', () => {
     const d = detail();
     d.agents.push(agent('reviewer-x', 'reviewer'));

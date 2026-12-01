@@ -2,6 +2,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { mount, unmount } from '../src/frontend/index.js';
 import { renderTool, type ToolContext, type ToolHost } from '../src/frontend/toolCards.js';
+import { recordedCleanupFailure } from '../src/frontend/workspaceCleanup.js';
 import type { AgentDTO, StateDTO } from '../src/shared/protocol.js';
 
 const usage = { turns: 0, totalMs: null, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null };
@@ -28,6 +29,24 @@ const context: ToolContext = {
 afterEach(() => { unmount(); document.body.innerHTML = ''; vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 describe('workspace cleanup controls', () => {
+  it('trusts complete facts and keeps deletion terminal in the old-broker event fallback', () => {
+    const deletedThenFailed = structuredClone(state.current!);
+    deletedThenFailed.events.push(
+      { id: 2, runId: 'r', agentId: writer.id, type: 'workspace_deleted', data: { kind: 'project' }, createdAt: '' },
+      { id: 3, runId: 'r', agentId: writer.id, type: 'workspace_cleanup_failed',
+        data: { kind: 'project', target: writer.cwd, action: 'delete', error: 'stale callback' }, createdAt: '' },
+    );
+    deletedThenFailed.facts = { cleanup: { [`${writer.id}:project`]: 'deleted' }, cleanupFailures: {}, waitWindows: [] };
+    expect(recordedCleanupFailure(writer, deletedThenFailed)).toBeNull();
+    delete deletedThenFailed.facts;
+    expect(recordedCleanupFailure(writer, deletedThenFailed)).toBeNull();
+
+    deletedThenFailed.facts = { cleanup: {}, cleanupFailures: {
+      [`${writer.id}:project`]: { kind: 'project', target: '/projects/repo-worktrees/tmp/../coder-1', action: 'archive', error: 'x' },
+    }, waitWindows: [] };
+    expect(recordedCleanupFailure(writer, deletedThenFailed)?.error).toBe('x');
+  });
+
   it('merge cards feature-detect host cleanup, show the vanilla-host hint, and invoke archive without blocking', async () => {
     const bare = document.createElement('div');
     document.body.append(bare);
@@ -171,6 +190,7 @@ describe('workspace cleanup controls', () => {
       container.querySelector<HTMLButtonElement>('[data-clean="archive"]')!.click();
       await vi.waitFor(() => expect(container.textContent).toContain(`Error: ${message}`));
       expect(container.querySelector('[data-clean="archive"]')).not.toBeNull();
+      expect(container.querySelector('[data-clean="archive"]')?.textContent).toBe('Retry');
       view.destroy();
       container.remove();
     }
@@ -326,5 +346,56 @@ describe('workspace cleanup controls', () => {
     expect(archiveSession).toHaveBeenCalledWith(reviewer.appSessionId);
     expect(archiveProject).toHaveBeenCalledTimes(1);
     expect(archiveSession).toHaveBeenCalledTimes(1);
+  });
+
+  it('persists cleanup failures, shows their reason and Retry, and keeps archive-all available', async () => {
+    const ended = structuredClone(state);
+    ended.current!.run.status = 'ended';
+    let attempts = 0;
+    const archiveProject = vi.fn(async () => ++attempts === 1
+      ? ({ ok: false as const, error: 'archive API unavailable' }) : ({ ok: true as const }));
+    const archiveSession = vi.fn(async () => ({ ok: true as const }));
+    const rpc = vi.fn(async (_method: string, path: string) => path.startsWith('state') ? ended : { ok: true });
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc, archiveProject, archiveSession });
+    await vi.waitFor(() => expect(container.querySelector('[data-act="archive-all"]')).not.toBeNull());
+    container.querySelector<HTMLButtonElement>('[data-act="archive-all"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('failed: coder-1'));
+    expect(container.querySelector('[data-act="archive-all"]')).not.toBeNull();
+    expect(container.textContent).toContain('archive API unavailable');
+    expect(container.querySelector('[data-act="archive"][data-id="coder-1"]')?.textContent).toBe('Retry');
+    expect(rpc).toHaveBeenCalledWith('POST', 'runs/r/workspaces/event', {
+      agentId: 'coder-1', type: 'workspace_cleanup_failed', kind: 'project', target: writer.cwd,
+      action: 'archive', error: 'archive API unavailable',
+    });
+    container.querySelector<HTMLButtonElement>('[data-act="archive"][data-id="coder-1"]')!.click();
+    await vi.waitFor(() => expect(archiveProject).toHaveBeenCalledTimes(2));
+  });
+
+  it('restores a persisted failure in the ended actions, agent drawer, and merge card', async () => {
+    const failed = structuredClone(state);
+    failed.current!.run.status = 'ended';
+    failed.current!.facts = { cleanup: {}, cleanupFailures: {
+      'coder-1:project': { kind: 'project', target: writer.cwd, action: 'archive', error: '<host offline>' },
+    }, waitWindows: [] };
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, { context: { theme: 'light', project: null, session: { id: 'lead-session', title: '' } },
+      onContextChange: () => () => {}, rpc: vi.fn(async () => failed), archiveProject: vi.fn(async () => ({ ok: true as const })) });
+    await vi.waitFor(() => expect(container.textContent).toContain('<host offline>'));
+    expect(container.innerHTML).not.toContain('<host offline>');
+    expect(container.querySelector('[data-act="archive"][data-id="coder-1"]')?.textContent).toBe('Retry');
+    container.querySelector<HTMLElement>('[data-type="agent"][data-id="coder-1"]')!.click();
+    expect(container.querySelector('.drawer [data-act="archive"]')?.textContent).toBe('Retry');
+    container.querySelector<HTMLElement>('[data-type="gate"][data-id="8"]')!.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+    expect(container.querySelector('.drawer [data-act="archive"]')?.textContent).toBe('Retry');
+
+    const card = document.createElement('div'); document.body.append(card);
+    const cardView = renderTool(card, { ...context, sessionId: 'persisted-failure-card' }, {
+      rpc: vi.fn(async () => failed), openSession: vi.fn(), archiveProject: vi.fn(async () => ({ ok: true as const })),
+    });
+    await vi.waitFor(() => expect(card.querySelector('[data-clean="archive"]')?.textContent).toBe('Retry'));
+    expect(card.textContent).toContain('Error: <host offline>');
+    cardView.destroy();
   });
 });

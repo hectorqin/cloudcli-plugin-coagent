@@ -341,6 +341,21 @@ Implement the requested change.
     expect(state.templatesError).toMatch(/^Invalid plan template repo\/bad\.md:/);
   });
 
+  it('returns every run led by the app session newest first, including archived phases', async () => {
+    const old = await startApprovedRun();
+    await broker.endRun(old.id, false);
+    await call('archive_run', { run_id: old.id });
+    const newer = await startApprovedRun();
+    const state = broker.state('lead-app', null);
+    expect(state.current?.run.id).toBe(newer.id);
+    expect(state.sessionRuns).toEqual([
+      expect.objectContaining({ id: newer.id, status: 'active', archived: false, phase: 1 }),
+      expect.objectContaining({ id: old.id, status: 'ended', archived: true, phase: 1 }),
+    ]);
+    expect(broker.stateVersion('lead-app', null).sessionRuns?.map((run) => run.id)).toEqual([newer.id, old.id]);
+    expect(broker.state(null, newer.id).sessionRuns).toEqual([]);
+  });
+
   it('refuses to promote a session CloudCLI does not know', async () => {
     const r = await call('submit_plan', { plan: 'p' }, { provider: 'claude', providerSessionId: 'stranger', cwd: '/x' });
     expect(r.ok).toBe(false);
@@ -422,7 +437,7 @@ describe('workers', () => {
     expect(fs.existsSync(path.join(w.worktreePath!, 'README.md'))).toBe(true);
     const first = cc.calls.find((c) => c.projectPath === w.worktreePath)!;
     expect(first.sessionId ?? null).toBeNull();
-    expect(first.message).toContain(`agent id: ${w.id}`);
+    expect(first.message.split('\n')[0]).toBe(`# coagent ${w.runId}·${w.id} (coder)`);
     expect(first.message).toContain('add hello.txt');
     expect(first.message).toContain('COMMIT your work');
     expect(store.agent(w.id)).toMatchObject({ status: 'idle', appSessionId: expect.stringMatching(/^app-/) });
@@ -1013,10 +1028,27 @@ describe('merge gate', () => {
     const w = await spawn('coder');
     expect(() => broker.recordWorkspaceEvent(run.id, w.id, 'workspace_archived', 'project')).toThrow(/Only merged\/ended writer/);
     store.updateAgent(w.id, { status: 'merged' });
+    expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_cleanup_failed', 'project', {
+      target: w.cwd, action: 'archive', error: 'host offline',
+    })).toEqual({ ok: true });
+    expect(broker.state('lead-app', run.id).current?.facts?.cleanupFailures?.[`${w.id}:project`])
+      .toEqual({ kind: 'project', target: w.cwd, action: 'archive', error: 'host offline' });
+    expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_archived', 'project')).toEqual({ ok: true });
+    expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_cleanup_failed', 'project', {
+      target: w.cwd, action: 'delete', error: 'delete failed',
+    })).toEqual({ ok: true });
+    expect(broker.state('lead-app', run.id).current?.facts).toMatchObject({
+      cleanup: { [`${w.id}:project`]: 'archived' },
+      cleanupFailures: { [`${w.id}:project`]: { action: 'delete', error: 'delete failed' } },
+    });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_deleted', 'project')).toEqual({ ok: true });
+    expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_cleanup_failed', 'project', {
+      target: w.cwd, action: 'delete', error: 'stale callback',
+    })).toEqual({ ok: true });
     store.updateAgent(w.id, { status: 'ended' });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_deleted', 'project')).toEqual({ ok: true });
     expect(broker.recordWorkspaceEvent(run.id, w.id, 'workspace_archived', 'project')).toEqual({ ok: true });
+    expect(broker.state('lead-app', run.id).current?.facts).toMatchObject({ cleanup: { [`${w.id}:project`]: 'deleted' }, cleanupFailures: {} });
     store.updateAgent(w.id, { status: 'merged' });
     (store as unknown as { db: DatabaseSync }).db.prepare('UPDATE agents SET cwd = ? WHERE id = ?').run(repo, w.id);
     expect(() => broker.recordWorkspaceEvent(run.id, w.id, 'workspace_archived', 'project')).toThrow(/Only merged\/ended writer/);
@@ -1489,7 +1521,7 @@ describe('crash recovery', () => {
     const res = await restart().recover();
     await broker.settle();
     expect(res.interrupted).toEqual([]);
-    const first = cc.calls.find((c) => c.message.includes('agent id: coder-aaaaaa'))!;
+    const first = cc.calls.find((c) => c.message.includes(`${run.id}·coder-aaaaaa`))!;
     expect(first.message).toContain('plan it');
     expect(store.agent('coder-aaaaaa')!.status).toBe('idle');
   });

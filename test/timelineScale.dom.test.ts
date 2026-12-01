@@ -28,6 +28,81 @@ const api = (rpc: (method: string, path: string) => Promise<unknown>) => ({
 afterEach(() => { unmount(); document.body.innerHTML = ''; localStorage.clear(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
 describe('large timeline controls', () => {
+  it('renders a session run switcher, switches through open-run, and always exposes All runs', async () => {
+    const current = detail();
+    current.run.id = 'r-new';
+    current.agents = current.agents.map((a) => ({ ...a, runId: 'r-new' }));
+    const old = detail();
+    old.run = { ...old.run, id: 'r-old', status: 'ended', archived: true };
+    old.agents = old.agents.map((a) => ({ ...a, runId: 'r-old' }));
+    const sessionRuns = [
+      { id: 'r-new', status: 'active' as const, archived: false, createdAt: '2026-02-02', parentRunId: null, planStatus: 'approved' as const, phase: 2 },
+      { id: 'r-old', status: 'ended' as const, archived: true, createdAt: '2026-01-01', parentRunId: null, planStatus: 'approved' as const, phase: 1 },
+    ];
+    const list = { ...state(current), current: null, runs: [{ ...current.run, agentCount: 1, pendingGates: 0 }] };
+    const paths: string[] = [];
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      paths.push(path);
+      const query = new URLSearchParams(path.split('?')[1]);
+      if (query.get('run') === 'r-old') return { ...state(old), sessionRuns };
+      if (!query.has('session') && !query.has('run')) return list;
+      return { ...state(current), sessionRuns };
+    }));
+    await vi.waitFor(() => expect(container.querySelector('[data-act="open-run"][data-id="r-old"]')).not.toBeNull());
+    expect(container.textContent).toContain('r-old · Phase 1 · ended · archived');
+    expect(container.querySelector('[data-act="back"]')).not.toBeNull();
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"][data-id="r-old"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('Run r-old'));
+    container.querySelector<HTMLButtonElement>('[data-act="back"]')!.click();
+    await vi.waitFor(() => expect(container.textContent).toContain('Runs by phase chain'));
+    expect(paths.some((path) => path === 'state?')).toBe(true);
+  });
+
+  it('keeps working with an old broker that omits sessionRuns', async () => {
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async () => state()));
+    await vi.waitFor(() => expect(container.textContent).toContain('Run r'));
+    expect(container.querySelector('[data-act="back"]')?.textContent).toBe('All runs');
+    expect(container.textContent).not.toContain('Session runs:');
+  });
+
+  it('refreshes a manually selected run when its session run list changes', async () => {
+    vi.useFakeTimers();
+    const newest = detail(); newest.run.id = 'r-new';
+    const selected = detail(); selected.run = { ...selected.run, id: 'r-old', status: 'ended' };
+    const initialRuns = [
+      { id: 'r-new', status: 'active' as const, archived: false, createdAt: '2', parentRunId: null, planStatus: 'approved' as const, phase: 1 },
+      { id: 'r-old', status: 'ended' as const, archived: false, createdAt: '1', parentRunId: null, planStatus: 'approved' as const, phase: 1 },
+    ];
+    const changedRuns = [
+      { id: 'r-child', status: 'active' as const, archived: false, createdAt: '3', parentRunId: 'r-new', planStatus: 'pending' as const, phase: 2 },
+      initialRuns[0], { ...initialRuns[1], archived: true },
+    ];
+    let selectedFetches = 0;
+    const paths: string[] = [];
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => {
+      paths.push(path);
+      if (path.startsWith('state/version')) return { runId: 'r-old', revision: 'same', sessionRuns: changedRuns };
+      if (new URLSearchParams(path.split('?')[1]).get('run') === 'r-old') {
+        selectedFetches++;
+        return { ...state(selected, 'same'), sessionRuns: selectedFetches > 1 ? changedRuns : initialRuns };
+      }
+      return { ...state(newest, 'same'), sessionRuns: initialRuns };
+    }));
+    await vi.advanceTimersByTimeAsync(0);
+    container.querySelector<HTMLButtonElement>('[data-act="open-run"][data-id="r-old"]')!.click();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(selectedFetches).toBe(1);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(paths.find((path) => path.startsWith('state/version'))).toContain('session=lead-app');
+    expect(paths.find((path) => path.startsWith('state/version'))).toContain('run=r-old');
+    expect(selectedFetches).toBe(2);
+    expect(container.textContent).toContain('r-child · Phase 2 · active');
+    expect(container.textContent).toContain('r-old · Phase 1 · ended · archived');
+  });
+
   it('folds finished lanes, expands on click, and restores the per-run choice', async () => {
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async () => state()));

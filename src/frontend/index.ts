@@ -4,7 +4,7 @@ import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageHtml, runUsageText } from './usage.js';
 import { controlsLocked, runPhase, runPhaseBadge } from './runPhase.js';
-import { cleanupTarget, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
+import { cleanupTarget, recordedCleanupFailure, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
 import { utcClock } from './clock.js';
 import { loadNotificationOptIn, notificationCounts, NotificationDeduper, safeStorage, saveNotificationOptIn } from './notifications.js';
 
@@ -37,6 +37,8 @@ const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1,
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 const capText = (caps: Partial<Record<'claude' | 'codex', number>> | undefined) =>
   `claude ${caps?.claude ?? '∞'}, codex ${caps?.codex ?? '∞'}`;
+const sessionRunsSignature = (runs: StateDTO['sessionRuns']) => runs ? JSON.stringify(runs.map((run) =>
+  [run.id, run.status, run.archived === true, run.planStatus, run.parentRunId ?? null, run.phase])) : null;
 
 const CSS = `
 .ca{--bg:#fff;--fg:#1f2328;--muted:#656d76;--line:#d0d7de;--card:#f6f8fa;--accent:#0969da;--ok:#1a7f37;--bad:#cf222e;--warn:#9a6700;
@@ -93,6 +95,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   let lastJson = '';
   let error = '';
   let selectedRun: string | null = null;
+  let allRuns = false;
   let showArchived = false;
   let selected: Ref | { type: 'agent'; id: string } | null = null;
   let firstPaint = true;
@@ -100,6 +103,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   let diagnostics: unknown = null;
   const drafts = new Map<string, string>();
   const cleanupResults = new Map<string, string>();
+  const cleanupFailureActions = new Map<string, 'archive' | 'delete'>();
   const cleanupPending = new Set<string>();
   const fullResults = new Map<string, string>();
   const loadedMessages = new Map<string, Map<number, MessageDTO>>();
@@ -143,10 +147,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   async function refresh(force = false) {
     const ctx = api.context;
     const q = new URLSearchParams();
-    if (ctx.session?.id) q.set('session', ctx.session.id);
+    if (ctx.session?.id && !allRuns) q.set('session', ctx.session.id);
     if (selectedRun) q.set('run', selectedRun);
     if (showArchived) q.set('archived', '1');
-    const target = selectedRun ? `run:${selectedRun}` : `session:${ctx.session?.id ?? ''}`;
+    const target = selectedRun ? `run:${selectedRun}` : allRuns ? 'all-runs' : `session:${ctx.session?.id ?? ''}`;
     const loadedRun = selectedRun ?? state?.current?.run.id;
     if (versionChecks && target === stateTarget && loadedRun && loadedMessages.has(loadedRun)) {
       q.set('after_message', String(Math.max(...loadedMessages.get(loadedRun)!.keys(), 0)));
@@ -156,11 +160,14 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       if (!force && versionChecks && loadedRun && state?.revision) {
         try {
           const versionQuery = new URLSearchParams();
+          if (ctx.session?.id && !allRuns) versionQuery.set('session', ctx.session.id);
           if (selectedRun) versionQuery.set('run', selectedRun);
-          else if (ctx.session?.id) versionQuery.set('session', ctx.session.id);
-          else versionQuery.set('run', loadedRun);
-          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown };
-          if (version.runId === state.current?.run.id && typeof version.revision === 'string' && version.revision === state.revision) {
+          else if (!ctx.session?.id || allRuns) versionQuery.set('run', loadedRun);
+          const version = await api.rpc('GET', `state/version?${versionQuery}`) as { runId?: unknown; revision?: unknown; sessionRuns?: StateDTO['sessionRuns'] };
+          const sessionRunsUnchanged = version.sessionRuns === undefined
+            || sessionRunsSignature(version.sessionRuns) === sessionRunsSignature(state.sessionRuns);
+          if (version.runId === state.current?.run.id && typeof version.revision === 'string'
+            && version.revision === state.revision && sessionRunsUnchanged) {
             if (error) { error = ''; render(); }
             return;
           }
@@ -381,15 +388,30 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const pending = d.gates.filter((g) => g.status === 'pending');
     const isLead = d.run.canManage === true || state!.me === d.run.leadAgentId;
     const targets = d.agents.filter((a) => cleanupTarget(a, d));
-    const uncleanedTargets = targets.filter((a) => !recordedCleanupStatus(a, d));
+    const uncleanedTargets = targets.filter((a) => !recordedCleanupStatus(a, d)
+      && !['Archived', 'Deleted'].includes(cleanupResults.get(a.id) ?? ''));
     const writers = d.agents.filter((a) => safeWorkerProject(a, d));
     const writerCount = writers.length;
     const archivable = uncleanedTargets.filter((a) => (cleanupTarget(a, d)!.kind === 'project'
       ? typeof api.archiveProject === 'function' : typeof api.archiveSession === 'function'));
+    const failedCleanups = targets.flatMap((agent) => {
+      const failure = recordedCleanupFailure(agent, d);
+      if (failure) return [{ agent, failure }];
+      const result = cleanupResults.get(agent.id), action = cleanupFailureActions.get(agent.id), target = cleanupTarget(agent, d);
+      return result?.startsWith('Error:') && action && target
+        ? [{ agent, failure: { kind: target.kind, target: target.value, action, error: result.slice('Error:'.length).trim() } }] : [];
+    });
     const repo = d.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo';
-    const endedActions = ended ? `<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}${archivable.length && !cleanupResults.has('archive-all') ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
+    const endedActions = ended ? `<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}${archivable.length ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
       ${uncleanedTargets.length && !archivable.length ? `<span class="sub">Archive worker projects/sessions from the sidebar (${esc(repo)} → worktrees)</span>` : ''}
-      ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}` : ''}` : '';
+      ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}
+      ${failedCleanups.map(({ agent, failure }) => {
+        const supported = failure.action === 'archive'
+          ? failure.kind === 'project' ? !!api.archiveProject : !!api.archiveSession
+          : failure.kind === 'project' ? !!api.deleteProject : !!api.deleteSession;
+        return `<span class="sub err">${esc(agent.id)}: ${esc(failure.error)}</span>${supported
+          ? `<button data-act="${failure.action === 'delete' ? 'delete-project' : 'archive'}" data-id="${esc(agent.id)}">Retry</button>` : ''}`;
+      }).join('')}` : ''}` : '';
     const branchAction = isLead && writerCount ? `<button data-act="delete-branches"${cleanupPending.has('branches') ? ' disabled' : ''}>Delete merged branches</button>${cleanupResults.get('branches') ? `<span class="sub">${esc(cleanupResults.get('branches'))}</span>` : ''}` : '';
     const afterEnd = { ...d, run: { ...d.run, status: 'ended' as const } };
     const endArchivable = afterEnd.agents.some((a) => {
@@ -413,11 +435,15 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${endArchivable ? '<label><input style="width:auto" type="checkbox" data-end-option="archive"> Archive all worker sessions</label>' : ''}
       ${writerCount ? '<label><input style="width:auto" type="checkbox" data-end-option="branches"> Delete merged branches (safe only)</label>' : ''}
       <div class="row" style="margin-top:8px"><button class="danger" data-act="confirm-end" data-id="${esc(d.run.id)}">End run</button><button data-act="cancel-end">Cancel</button></div></div>` : '';
-    const top = `<div class="top">${header(`${selectedRun ? '<button data-act="back">All runs</button>' : ''}
+    const sessionRuns = state!.sessionRuns ?? [];
+    const runSwitcher = sessionRuns.length > 1 ? `<div class="row" style="padding:0 16px 8px"><span class="sub">Session runs:</span>${sessionRuns.map((run) =>
+      `<button data-act="open-run" data-id="${esc(run.id)}"${run.id === d.run.id ? ' disabled' : ''}>${esc(run.id)} · Phase ${esc(run.phase)} · ${esc(run.status)}${run.archived ? ' · archived' : ''}</button>`).join('')}</div>` : '';
+    const top = `<div class="top">${header(`<button data-act="back">All runs</button>
         ${ended ? `<span class="badge">ended</span>${endedActions}`
           : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
             : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
       <div class="sub" style="padding:0 16px 8px"><span class="badge">Phase ${phaseNumber}</span> Run <b>${esc(d.run.id)}</b>${d.run.parentRunId ? ` · parent: <b>${esc(d.run.parentRunId)}</b>` : ''}${d.run.template ? ` · template: <b>${esc(d.run.template)}</b>` : ''} · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
+      ${runSwitcher}
       ${templateSummary}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
@@ -634,15 +660,27 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const repo = state?.current?.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo';
     const result = cleanupResults.get(a.id);
     const recorded = state?.current ? recordedCleanupStatus(a, state.current) : null;
+    const failure = state?.current ? recordedCleanupFailure(a, state.current) : null;
+    const failureAction = failure?.action ?? cleanupFailureActions.get(a.id);
+    const retrySupported = failureAction === 'archive' ? archive : failureAction === 'delete' ? del : false;
     const status = recorded === 'deleted' || result === 'Deleted' ? 'deleted'
       : recorded === 'archived' || result === 'Archived' ? 'archived' : null;
     const disabled = cleanupPending.has(a.id) ? ' disabled' : '';
-    const feedback = result && result !== 'Archived' && result !== 'Deleted' ? result
-      : status === 'deleted' ? 'Deleted' : status === 'archived' ? 'Archived' : '';
-    return `<div class="row" style="margin-top:8px">${archive && !status ? `<button class="primary" data-act="archive" data-id="${esc(a.id)}"${disabled}>Archive worker session</button>` : ''}
-      ${del && status !== 'deleted' ? `<button class="danger" data-act="delete-project" data-id="${esc(a.id)}"${disabled}>Delete</button>` : ''}
+    const feedback = status === 'deleted' ? 'Deleted'
+      : result && result !== 'Archived' && result !== 'Deleted' ? result : status === 'archived' ? 'Archived' : '';
+    const retry = failureAction && retrySupported && status !== 'deleted'
+      ? `<button class="${failureAction === 'delete' ? 'danger' : 'primary'}" data-act="${failureAction === 'delete' ? 'delete-project' : 'archive'}" data-id="${esc(a.id)}"${disabled}>Retry</button>` : '';
+    return `<div class="row" style="margin-top:8px">${retry || (archive && !status ? `<button class="primary" data-act="archive" data-id="${esc(a.id)}"${disabled}>Archive worker session</button>` : '')}
+      ${!retry && del && status !== 'deleted' ? `<button class="danger" data-act="delete-project" data-id="${esc(a.id)}"${disabled}>Delete</button>` : ''}
       ${!status && !archive && !del ? `<span class="sub">Archive it from the sidebar${target.kind === 'project' ? ` (the project is under ${esc(repo)} → worktrees)` : ''}</span>` : ''}
-      ${feedback ? `<span class="sub ${feedback.startsWith('Error:') ? 'err' : ''}">${esc(feedback)}</span>` : ''}</div>`;
+      ${feedback || failure ? `<span class="sub ${feedback.startsWith('Error:') || failure ? 'err' : ''}">${esc(feedback || `Error: ${failure!.error}`)}</span>` : ''}</div>`;
+  }
+
+  async function recordCleanupFailure(a: AgentDTO, target: { kind: 'project' | 'session'; value: string },
+    action: 'archive' | 'delete', message: string) {
+    await api.rpc('POST', `runs/${a.runId}/workspaces/event`, {
+      agentId: a.id, type: 'workspace_cleanup_failed', kind: target.kind, target: target.value, action, error: message,
+    });
   }
 
   async function cleanWorkspace(a: AgentDTO, action: 'archive' | 'delete', detail = state?.current): Promise<boolean> {
@@ -656,16 +694,26 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ? target.kind === 'project' ? api.archiveProject!(target.value) : api.archiveSession!(target.value)
         : target.kind === 'project' ? api.deleteProject!(target.value) : api.deleteSession!(target.value));
       if (result && typeof result === 'object' && 'ok' in result && !(result as { ok: boolean }).ok) {
-        cleanupResults.set(a.id, `Error: ${String((result as { error?: unknown }).error ?? 'cleanup failed')}`);
+        const message = String((result as { error?: unknown }).error ?? 'cleanup failed');
+        cleanupResults.set(a.id, `Error: ${message}`);
+        cleanupFailureActions.set(a.id, action);
+        try { await recordCleanupFailure(a, target, action, message); } catch { /* keep the host failure retryable */ }
         return false;
       } else {
         cleanupResults.set(a.id, action === 'archive' ? 'Archived' : 'Deleted');
+        cleanupFailureActions.delete(a.id);
         void Promise.resolve().then(() => api.rpc('POST', `runs/${a.runId}/workspaces/event`, {
           agentId: a.id, type: action === 'archive' ? 'workspace_archived' : 'workspace_deleted', kind: target.kind,
         })).catch(() => undefined);
         return true;
       }
-    } catch (e) { cleanupResults.set(a.id, `Error: ${(e as Error).message}`); return false; }
+    } catch (e) {
+      const message = (e as Error).message;
+      cleanupResults.set(a.id, `Error: ${message}`);
+      cleanupFailureActions.set(a.id, action);
+      try { await recordCleanupFailure(a, target, action, message); } catch { /* keep the actionable host error visible */ }
+      return false;
+    }
     finally { cleanupPending.delete(a.id); render(); }
   }
 
@@ -681,7 +729,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     });
     const outcomes = await Promise.all(targets.map((a) => cleanWorkspace(a, 'archive', d)));
     const ok = outcomes.filter(Boolean).length;
-    cleanupResults.set('archive-all', `Archive all: ${ok} archived${targets.length - ok ? `; ${targets.length - ok} failed` : ''}.`);
+    const failed = targets.filter((_, index) => !outcomes[index]).map((agent) => agent.id);
+    cleanupResults.set('archive-all', `Archive all: ${ok} archived${failed.length ? `; failed: ${failed.join(', ')}` : ''}.`);
     cleanupPending.delete('archive-all');
     render();
   }
@@ -700,8 +749,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const ds = (el as HTMLElement).dataset;
     const id = ds.id ?? '';
     switch (ds.act) {
-      case 'open-run': selectedRun = id; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true); break;
-      case 'back': selectedRun = null; selected = null; notificationDeduper.reset(); void refresh(true); break;
+      case 'open-run': selectedRun = id; allRuns = false; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true); break;
+      case 'back': selectedRun = null; allRuns = true; selected = null; notificationDeduper.reset(); void refresh(true); break;
       case 'show-archived': showArchived = (ev.target as HTMLInputElement).checked; void refresh(true); break;
       case 'active-filter': filters.onlyActive = !filters.onlyActive; render(); break;
       case 'lane-expand':
@@ -792,7 +841,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       }
       case 'archive': {
         const a = state?.current?.agents.find((x) => x.id === id);
-        if (a?.branch && a.status === 'merged' && api.archiveProject) void cleanWorkspace(a, 'archive');
+        const target = a && state?.current ? cleanupTarget(a, state.current) : null;
+        const supported = target?.kind === 'project' ? !!api.archiveProject : target?.kind === 'session' ? !!api.archiveSession : false;
+        if (a && target && supported) void cleanWorkspace(a, 'archive');
         break;
       }
       case 'delete-project': {
@@ -917,7 +968,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const onResize = () => render();
   window.addEventListener('resize', onResize);
   const unsub = api.onContextChange(() => {
-    applyTheme(); selectedRun = null; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true);
+    applyTheme(); selectedRun = null; allRuns = false; selected = null; firstPaint = true; notificationDeduper.reset(); void refresh(true);
   });
   const poll = () => {
     if (document.visibilityState === 'hidden') {
