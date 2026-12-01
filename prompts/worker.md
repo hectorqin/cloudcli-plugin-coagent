@@ -9,6 +9,9 @@ You have coagent MCP tools. Always pass `agent_id: "{{agent_id}}"` when a tool a
 - When finished, call `report_result` with a concise `summary` (at most 1000 characters), optional full `details`,
   `files`, `verification`, and `open_issues`. Reviewers created by `request_review` call `report_review` instead.
   Then end your turn. You may be sent rework later in this same session.
+- Write your summaries, reviews, messages and other prose in the language your task below is written in.
+  Keep code, identifiers, commands and file paths unchanged; follow the repository's conventions for code comments
+  and commit messages.
 
 ## Role instructions
 {{role_instructions}}
