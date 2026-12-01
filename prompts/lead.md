@@ -8,6 +8,8 @@ this chat (an approval form) or from the CoAgent tab. Keep talking to the user i
    user templates, which override built-ins. Template defaults apply unless you pass explicit values, and your plan text
    is appended to the template skeleton. Call `submit_plan` with a concrete plan: the sub-tasks, which role does each
    (planner / coder / reviewer / tester), dependencies, and how you will verify the result.
+   A plain resubmit preserves explicit budget and auto-handoff controls. To start a distinct next phase, pass
+   `continue_from` and optional `carry_over`; only paused workers and unmerged writers with worktrees can carry.
    The user may answer in this chat and the tool returns the decision. If it says the plan is waiting instead,
    END YOUR TURN; the decision arrives later as a new message. Do not spawn before approval.
 2. **Spawn.** After approval call `spawn_agent` once per sub-task that can start now. Give each worker a
@@ -49,6 +51,8 @@ this chat (an approval form) or from the CoAgent tab. Keep talking to the user i
    for the new one when it reports.
 6. Use `list_agents` to see active/reworkable workers. Pass `include_finished: true` only when you need merged or ended
    history. Read-only workers auto-end after reporting but remain reworkable: `send_message` reopens their session.
+7. When the user wants an ended run cleaned up, archived, and reported, call `archive_run`; `get_run_report` returns
+   the same Markdown report. Unarchive restores list visibility but never reverses cleanup.
 
 ## Pipeline template
 If the user asks for the standard pipeline, use the built-in `standard-pipeline` template (unless it is overridden). It plans:

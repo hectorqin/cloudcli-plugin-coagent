@@ -253,6 +253,13 @@ const QUOTA_BUDGET_FRAGMENT: SchemaFragment = {
   },
 };
 const PAUSED_AT_FRAGMENT: SchemaFragment = { table: 'agents', columns: { paused_at: 'TEXT' } };
+const RUN_ARCHIVE_FRAGMENT: SchemaFragment = {
+  table: 'runs',
+  columns: {
+    archived: 'INTEGER NOT NULL DEFAULT 0', archived_at: 'TEXT', report: 'TEXT', parent_run_id: 'TEXT REFERENCES runs(id)',
+  },
+  indexes: { runs_parent: 'CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent_run_id)' },
+};
 
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
@@ -361,7 +368,7 @@ function installLeaseGuards(db: DatabaseSync, owner: string) {
  *   repair list follow from `repair` automatically.
  * - Add the shape to test/migrations.test.ts (upgrade from N-1, idempotent, backup only on the version change).
  * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10), v11 = lease/operations (B9),
- *   v12 = selected plan template (C12), v13 = provider quotas and token budgets (C12).
+ *   v12 = selected plan template (C12), v13 = provider quotas and token budgets (C12), v14 = archive and phase chains.
  *   Parallel branches must renumber
  *   their appended step when rebasing if another migration lands first.
  */
@@ -383,6 +390,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
     } },
   fragmentStep(12, 'plan template selected for a run', [RUN_TEMPLATE_FRAGMENT], 'runs'),
   fragmentStep(13, 'provider quotas and run token budgets', [QUOTA_BUDGET_FRAGMENT, PAUSED_AT_FRAGMENT], 'runs'),
+  fragmentStep(14, 'run archive reports and phase chains', [RUN_ARCHIVE_FRAGMENT], 'runs'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -588,7 +596,8 @@ export class Store {
   diagnostics(now = Date.now()) {
     const expected: Record<string, string[]> = {
       runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy',
-        'template', 'provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides'],
+        'template', 'provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides',
+        'archived', 'archived_at', 'report', 'parent_run_id'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
         'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
@@ -703,31 +712,40 @@ export class Store {
   completeOperation(id: string) { this.transaction(() => { this.db.prepare('DELETE FROM operations WHERE id=?').run(id); }); }
 
   // ── runs ──────────────────────────────────────────────────────────
-  createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local') {
-    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, merge_strategy, created_at) VALUES (?,?,?,?,?)')
-      .run(id, leadAgentId, projectPath, mergeStrategy, this.ts());
+  createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local', parentRunId: string | null = null) {
+    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, merge_strategy, parent_run_id, created_at) VALUES (?,?,?,?,?,?)')
+      .run(id, leadAgentId, projectPath, mergeStrategy, parentRunId, this.ts());
   }
   run(id: string): RunDTO | null {
     const r = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as Row | undefined;
     return r ? this.toRun(r) : null;
   }
-  runs(limit?: number): RunDTO[] {
+  runs(limit?: number, includeArchived = true): RunDTO[] {
     const usage = this.runUsages();
-    const sql = `SELECT * FROM runs ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`;
+    const sql = `SELECT * FROM runs${includeArchived ? '' : ' WHERE archived=0'} ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`;
     const rows = (limit === undefined ? this.db.prepare(sql).all() : this.db.prepare(sql).all(limit)) as Row[];
     return rows.map((r) => this.toRun(r, usage));
   }
   /** The run list for the tab: counts come from grouped queries, so the cost does not grow per run. */
-  runSummaries(limit = 50): (RunDTO & { agentCount: number; pendingGates: number })[] {
+  runSummaries(limit = 50, includeArchived = false): (RunDTO & { agentCount: number; pendingGates: number })[] {
     const count = (sql: string) => new Map((this.db.prepare(sql).all() as Row[]).map((r) => [String(r.k), Number(r.n)]));
     const agents = count('SELECT run_id AS k, COUNT(*) AS n FROM agents GROUP BY run_id');
     const gates = count("SELECT run_id AS k, COUNT(*) AS n FROM gates WHERE status = 'pending' GROUP BY run_id");
-    return this.runs(limit).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
+    return this.runs(limit, includeArchived).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
   }
-  runCount(): number { return Number((this.db.prepare('SELECT COUNT(*) AS n FROM runs').get() as Row).n); }
+  runCount(includeArchived = true): number { return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM runs${includeArchived ? '' : ' WHERE archived=0'}`).get() as Row).n); }
+  archivedRunCount(): number { return Number((this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE archived=1').get() as Row).n); }
   /** Lead agent ids of every run (cheap: no usage). */
   leadIds(): Set<string> {
     return new Set((this.db.prepare('SELECT lead_agent_id AS id FROM runs').all() as Row[]).map((r) => String(r.id)));
+  }
+  /** Lead session identity keyed by run, fetched in one query for state-list authorization hints. */
+  leadSessionIdentities(): Map<string, { id: string; provider: Provider; providerSessionId: string | null; appSessionId: string | null }> {
+    return new Map((this.db.prepare(`SELECT r.id AS run_id,a.id,a.provider,a.provider_session_id,a.app_session_id
+      FROM runs r JOIN agents a ON a.id=r.lead_agent_id`).all() as Row[]).map((row) => [String(row.run_id), {
+      id: String(row.id), provider: String(row.provider) as Provider, providerSessionId: s(row.provider_session_id),
+      appSessionId: s(row.app_session_id),
+    }]));
   }
   setPlanStatus(runId: string, st: PlanStatus) {
     this.db.prepare('UPDATE runs SET plan_status = ? WHERE id = ?').run(st, runId);
@@ -773,6 +791,26 @@ export class Store {
   setTemplate(runId: string, template: string | null) {
     this.db.prepare('UPDATE runs SET template = ? WHERE id = ?').run(template, runId);
   }
+  setRunArchived(runId: string, archived: boolean) {
+    this.db.prepare('UPDATE runs SET archived=?, archived_at=? WHERE id=?').run(Number(archived), archived ? this.ts() : null, runId);
+  }
+  runReport(runId: string): string | null {
+    return s((this.db.prepare('SELECT report FROM runs WHERE id=?').get(runId) as Row | undefined)?.report);
+  }
+  saveRunReport(runId: string, report: string) { this.db.prepare('UPDATE runs SET report=? WHERE id=?').run(report, runId); }
+  latestEndedRunForLead(provider: Provider, providerSessionId: string): RunDTO | null {
+    const row = this.db.prepare(`SELECT r.* FROM runs r JOIN agents a ON a.id=r.lead_agent_id
+      WHERE a.provider=? AND a.provider_session_id=? AND r.status='ended' ORDER BY r.ended_at DESC, r.created_at DESC LIMIT 1`)
+      .get(provider, providerSessionId) as Row | undefined;
+    return row ? this.toRun(row) : null;
+  }
+  latestPlan(runId: string): string | null {
+    return s((this.db.prepare("SELECT payload FROM gates WHERE run_id=? AND kind='plan' ORDER BY id DESC LIMIT 1").get(runId) as Row | undefined)?.payload);
+  }
+  reassignAgentRun(agentId: string, runId: string) {
+    this.db.prepare('UPDATE agents SET run_id=? WHERE id=?').run(runId, agentId);
+    this.db.prepare("UPDATE messages SET run_id=? WHERE to_agent=? AND delivery_state IN ('queued','dispatching')").run(runId, agentId);
+  }
   /** Persists the intent to end an active run (no-op otherwise). From now on nothing may start a turn in it. */
   markEnding(runId: string) {
     this.db.prepare("UPDATE runs SET ending_at = COALESCE(ending_at, ?) WHERE id = ? AND status = 'active'").run(this.ts(), runId);
@@ -790,9 +828,15 @@ export class Store {
   hasEvent(runId: string, type: EventType): boolean {
     return !!this.db.prepare('SELECT 1 FROM events WHERE run_id = ? AND type = ? LIMIT 1').get(runId, type);
   }
-  endRun(runId: string) {
+  endRun(runId: string, preserveAgents: string[] = []) {
     this.db.prepare("UPDATE runs SET status = 'ended', ended_at = ? WHERE id = ?").run(this.ts(), runId);
-    this.db.prepare("UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged')").run(runId);
+    if (!preserveAgents.length) {
+      this.db.prepare("UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged')").run(runId);
+    } else {
+      const placeholders = preserveAgents.map(() => '?').join(',');
+      this.db.prepare(`UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged') AND id NOT IN (${placeholders})`)
+        .run(runId, ...preserveAgents);
+    }
   }
 
   // ── agents ────────────────────────────────────────────────────────
@@ -1295,6 +1339,8 @@ export class Store {
     return {
       id: String(r.id), leadAgentId: String(r.lead_agent_id), projectPath: String(r.project_path),
       status: String(r.status) as RunDTO['status'], planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
+      archived: Number(r.archived ?? 0) === 1, archivedAt: s(r.archived_at), parentRunId: s(r.parent_run_id),
+      endedAt: s(r.ended_at),
       mergeStrategy: r.merge_strategy === 'pull_request' ? 'pull_request' : 'local',
       providerCaps: parseProviderCaps(r.provider_caps),
       autoHandoffAfterMinutes: n(r.auto_handoff_after_minutes), budgetTokens: n(r.budget_tokens),

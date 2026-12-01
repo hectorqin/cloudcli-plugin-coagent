@@ -23,7 +23,7 @@ them, and merges their branches. The user approves the plan and every merge in t
 - **Tab** (`dist/index.js`) shows the run the current session belongs to (or all runs): agents, messages, and
   pending plan/merge approvals.
 
-Tools: `list_templates`, `submit_plan`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
+Tools: `list_templates`, `submit_plan`, `archive_run`, `get_run_report`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
 `report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
 summary in ordinary delivery; `get_result` fetches full details on demand. With a Claude lead, plan and merge approvals
 appear as a form in the lead's chat (MCP elicitation), and
@@ -36,9 +36,19 @@ users can add `<data-dir>/templates/*.md`, and a lead repository can add `.coage
 override user templates, which override same-named built-ins. Use `list_templates`, then pass `template` to
 `submit_plan`; explicit review/round/merge arguments override its defaults and optional plan text is appended to its body.
 Template `budget` and `auto_handoff_after_minutes` defaults populate the corresponding run controls; explicit submit
-arguments win, and changing/removing a template clears defaults not supplied by the new template.
+arguments win. A plain resubmit keeps the selected template and explicit budget/auto-handoff settings; supplying a new
+template or explicit controls overrides them.
 Template discovery does not start a run. Invalid templates are rejected by planning tools; the tab remains usable and
 shows the validation error. Inline YAML comments are not part of the supported frontmatter subset; quote strings containing `#`.
+
+Use `submit_plan(continue_from: run_id, carry_over: [...])` to end the current phase and atomically open its child
+phase. The plan gets a generated Previous phase context block and inherits template/quota settings. Only paused workers
+and unmerged writers with worktrees may be carried; their sessions, worktrees, branches, and auto-resume are preserved.
+
+Ended runs can be archived from the tab or with `archive_run`. Archiving stores a downloadable Markdown report and
+cleans only safe merged worktrees/branches; host-supported worker-session archival runs from the tab. Archived runs are
+hidden unless **Show archived** is enabled. Unarchive restores visibility only. `get_run_report` also generates an
+ended run's report on demand.
 
 Merge strategy defaults to `local`: approval merges the exact reviewed snapshot into the lead's checked-out branch.
 Pass `merge_strategy: "pull_request"` to `submit_plan` to make it the run default, or to `request_merge` for one request.

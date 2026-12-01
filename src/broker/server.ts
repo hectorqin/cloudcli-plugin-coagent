@@ -146,7 +146,8 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if (p === '/setup' && method === 'POST') { await d.cloudcli.saveApiKey(String((await readJson(req)).apiKey ?? '')); return { ok: true }; }
     if (p === '/state' && method === 'GET') return d.broker.state(url.searchParams.get('session'), url.searchParams.get('run'),
       cursorInt(url.searchParams.get('before_event')), cursorInt(url.searchParams.get('before_message')),
-      cursorInt(url.searchParams.get('after_event')), cursorInt(url.searchParams.get('after_message')));
+      cursorInt(url.searchParams.get('after_event')), cursorInt(url.searchParams.get('after_message')),
+      url.searchParams.get('archived') === '1');
     if (p === '/state/version' && method === 'GET') {
       const run = url.searchParams.get('run'), session = url.searchParams.get('session');
       if (!run && !session) throw new HttpError(400, 'run or session is required');
@@ -208,9 +209,16 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if ((match = p.match(/^\/runs\/([\w-]+)\/end$/)) && method === 'POST') {
       const body = await readJson(req); return { ok: true, ...(await d.broker.endRun(match[1], body.removeWorktrees === true)) };
     }
+    if ((match = p.match(/^\/runs\/([\w-]+)\/archive$/)) && method === 'POST') {
+      const body = await readJson(req); return d.broker.archiveRun(match[1], true, String(body.agentId ?? ''));
+    }
+    if ((match = p.match(/^\/runs\/([\w-]+)\/unarchive$/)) && method === 'POST') {
+      const body = await readJson(req); return d.broker.archiveRun(match[1], false, String(body.agentId ?? ''));
+    }
+    if ((match = p.match(/^\/runs\/([\w-]+)\/report$/)) && method === 'GET') return { report: d.broker.runReport(match[1], false) };
     if ((match = p.match(/^\/runs\/([\w-]+)\/branches\/delete-merged$/)) && method === 'POST') {
       const body = await readJson(req);
-      return d.broker.deleteMergedBranches(match[1], String(body.agentId ?? ''));
+      return d.broker.deleteMergedBranchesForActor(match[1], String(body.agentId ?? ''));
     }
     if ((match = p.match(/^\/runs\/([\w-]+)\/workspaces\/event$/)) && method === 'POST') {
       const body = await readJson(req);

@@ -38,6 +38,7 @@ describe('plan templates', () => {
     ['invalid provider', markdown('bad').replace('provider: claude', 'provider: other'), /provider must be claude or codex/],
     ['duplicate steps', markdown('bad').replace('auto_review:', 'steps:\n  - role: tester\nauto_review:'), /duplicate field steps/],
     ['inline comments', markdown('bad').replace('description: bad', 'description: bad # comment'), /inline YAML comments are not supported/],
+    ['fractional budget', markdown('bad', 'bad', 'budget: 1.5\n'), /budget must be a positive integer/],
   ])('rejects %s with a clear error', (_label, input, expected) => {
     expect(() => parseTemplate(input as string, 'fixture.md')).toThrow(expected as RegExp);
   });

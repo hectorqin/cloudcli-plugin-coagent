@@ -15,6 +15,7 @@ import { LifecycleService } from './lifecycle.js';
 import { TurnService } from './turns.js';
 import { ToolRouter } from './tool-router.js';
 import { PullRequestService } from './pull-request.js';
+import { generateRunReport } from './report.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
@@ -114,6 +115,10 @@ export class Broker {
       waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
       withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), workerInFlight: (id) => this.workerInFlight(id),
       prStatus: (id) => this.mergeService.prStatus(id),
+      newPhase: (run, lead, carry, finalizeOld, initialize) => this.lifecycleService.newPhase(run, lead, carry, finalizeOld, initialize),
+      archiveRun: (id, archived, by) => this.archiveRun(id, archived, by),
+      runReport: (id, persist, regenerate) => this.runReport(id, persist, regenerate),
+      canManageRun: (run, agent) => this.canManageRun(run, agent),
     });
   }
 
@@ -160,6 +165,7 @@ export class Broker {
   private processing(...args: Parameters<LifecycleService['processing']>): ReturnType<LifecycleService['processing']> { return this.lifecycleService.processing(...args); }
   private uniqueId(...args: Parameters<LifecycleService['uniqueId']>): ReturnType<LifecycleService['uniqueId']> { return this.lifecycleService.uniqueId(...args); }
   endRun(...args: Parameters<LifecycleService['endRun']>): ReturnType<LifecycleService['endRun']> { return this.lifecycleService.endRun(...args); }
+  private newPhase(...args: Parameters<LifecycleService['newPhase']>): ReturnType<LifecycleService['newPhase']> { return this.lifecycleService.newPhase(...args); }
   private finishStop(...args: Parameters<LifecycleService['finishStop']>): ReturnType<LifecycleService['finishStop']> { return this.lifecycleService.finishStop(...args); }
   private retryStalledStops(...args: Parameters<LifecycleService['retryStalledStops']>): ReturnType<LifecycleService['retryStalledStops']> { return this.lifecycleService.retryStalledStops(...args); }
   private runOpen(...args: Parameters<LifecycleService['runOpen']>): ReturnType<LifecycleService['runOpen']> { return this.lifecycleService.runOpen(...args); }
@@ -173,6 +179,47 @@ export class Broker {
   private parentSessionFor(...args: Parameters<TurnService['parentSessionFor']>): ReturnType<TurnService['parentSessionFor']> { return this.turnService.parentSessionFor(...args); }
   private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
   handleTool(req: ToolRequest): Promise<ToolResponse> { return this.toolRouter.handleTool(req); }
+
+  runReport(runId: string, persist = false, regenerate = false): string {
+    const existing = this.d.store.runReport(runId);
+    if (existing && !regenerate) return existing;
+    const report = generateRunReport(this.d.store, runId);
+    if (persist) this.d.store.saveRunReport(runId, report);
+    return report;
+  }
+  canManageRun(runId: string, agentId: string): boolean {
+    const run = this.d.store.run(runId), actor = this.d.store.agent(agentId);
+    const owner = run && this.d.store.agent(run.leadAgentId);
+    return !!actor && !!owner && (actor.id === owner.id
+      || (!!actor.providerSessionId && actor.provider === owner.provider && actor.providerSessionId === owner.providerSessionId)
+      || (!!actor.appSessionId && actor.appSessionId === owner.appSessionId));
+  }
+  async deleteMergedBranchesForActor(runId: string, agentId: string) {
+    const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);
+    if (!this.canManageRun(run.id, agentId)) fail(`Only the lead of run ${run.id} or its phase chain can delete run branches.`, 403);
+    return this.mergeService.deleteMergedBranches(run.id, run.leadAgentId);
+  }
+  async archiveRun(runId: string, archived = true, byAgentId?: string) {
+    const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);
+    if (!byAgentId || !this.canManageRun(run.id, byAgentId)) fail(`Only the lead of run ${run.id} or its phase chain can archive it.`, 403);
+    if (run.status !== 'ended') fail('Only an ended run can be archived.', 409);
+    if (!archived) { this.d.store.setRunArchived(run.id, false); return { archived: false, report: this.runReport(run.id) }; }
+    const lead = this.d.store.agent(run.leadAgentId)!;
+    const cleanup: string[] = [];
+    await this.withLeadRepo(lead, async () => {
+      for (const snapshot of this.d.store.agents(run.id).filter((agent) => agent.status === 'merged' && agent.worktreePath)) {
+        const worker = this.d.store.agent(snapshot.id);
+        if (!worker || worker.status !== 'merged' || worker.worktreePath !== snapshot.worktreePath) continue;
+        cleanup.push((await this.lifecycleService.removeAgentWorktree(worker, lead)).trim());
+      }
+    });
+    const branches = await this.mergeService.deleteMergedBranches(run.id, run.leadAgentId);
+    // A phase transition freezes the parent report before carried agents move to the child run. Preserve that
+    // complete membership snapshot; ordinary ended runs are generated here on first archive.
+    const report = this.runReport(run.id, false);
+    this.d.store.transaction(() => { this.d.store.saveRunReport(run.id, report); this.d.store.setRunArchived(run.id, true); });
+    return { archived: true, report, cleanup, branches };
+  }
 
   // ── settings ──────────────────────────────────────────────────────
   roleProviders(): Record<string, Provider> {

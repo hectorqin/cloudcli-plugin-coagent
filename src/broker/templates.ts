@@ -122,7 +122,7 @@ export function parseTemplate(markdown: string, origin = '<template>'): PlanTemp
   const maxRounds = positiveNumber(scalars.get('max_rounds')!, origin, 'max_rounds', true);
   const mergeStrategy = stringValue(scalars.get('merge_strategy')!, origin, 'merge_strategy') as MergeStrategyName;
   if (mergeStrategy !== 'local' && mergeStrategy !== 'pull_request') error(origin, 'merge_strategy must be local or pull_request');
-  const budget = scalars.has('budget') ? positiveNumber(scalars.get('budget')!, origin, 'budget', false) : undefined;
+  const budget = scalars.has('budget') ? positiveNumber(scalars.get('budget')!, origin, 'budget', true) : undefined;
   const autoHandoffAfterMinutes = scalars.has('auto_handoff_after_minutes')
     ? positiveNumber(scalars.get('auto_handoff_after_minutes')!, origin, 'auto_handoff_after_minutes', false) : undefined;
   return {

@@ -32,6 +32,12 @@ export interface ToolRouterContext extends BaseFeatureContext {
   withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T>;
   workerInFlight(agentId: string): boolean;
   prStatus(workerId: string): Promise<PullRequestDTO>;
+  newPhase(runId: string, lead: AgentDTO, carryIds: string[], finalizeOld: () => void,
+    initialize: (newRunId: string, newLeadId: string) => void):
+    Promise<{ runId: string; leadId: string; carried: string[]; ended: string[] }>;
+  archiveRun(runId: string, archived?: boolean, byAgentId?: string): Promise<{ archived: boolean; report: string }>;
+  runReport(runId: string, persist?: boolean, regenerate?: boolean): string;
+  canManageRun(runId: string, agentId: string): boolean;
 }
 
 interface PreparedPlan {
@@ -70,6 +76,10 @@ export class ToolRouter {
       // Validate everything before promote(): a typo must not create a run with no plan gate.
       preparedPlan = this.preparePlan(req.args, this.callerRepo(req));
     }
+    if (!me && (req.tool === 'archive_run' || req.tool === 'get_run_report')) {
+      const { provider, providerSessionId } = req.caller;
+      me = provider && providerSessionId ? store.latestAgentByProviderSession(provider, providerSessionId) : null;
+    }
     if (!me && (req.tool === 'submit_plan' || req.tool === 'spawn_agent')) {
       me = this.promote(req);
       const run = store.run(me.runId)!;
@@ -86,7 +96,7 @@ export class ToolRouter {
     const isLead = agent.id === lead.id;
     const requireLead = () => { if (!isLead) fail(`Only the lead (${lead.id}) can call ${req.tool}.`); };
     const a = req.args;
-    if (GONE.has(agent.status) && req.tool !== 'list_agents') {
+    if (GONE.has(agent.status) && !['list_agents', 'archive_run', 'get_run_report'].includes(req.tool)) {
       fail(`You (${agent.id}) are ${agent.status} and no longer take part in run ${run.id}. Stop working and END YOUR TURN.`);
     }
 
@@ -99,13 +109,53 @@ export class ToolRouter {
       case 'submit_plan': {
         requireLead();
         const prepared = preparedPlan ?? this.preparePlan(a, lead.cwd);
+        const changingTemplate = a.template !== undefined;
+        const quota = {
+          caps: prepared.providerCaps ?? run.providerCaps ?? {},
+          handoff: a.auto_handoff_after_minutes === undefined && !changingTemplate
+            ? run.autoHandoffAfterMinutes ?? null : prepared.autoHandoffAfterMinutes,
+          budget: a.budget_tokens === undefined && !changingTemplate ? run.budgetTokens ?? null : prepared.budgetTokens,
+        };
+        if (a.continue_from !== undefined) {
+          const previous = str(a.continue_from, 'continue_from');
+          if (previous !== run.id) fail(`continue_from must name the run led by this session (${run.id}).`);
+          const carry = a.carry_over === undefined ? [] : Array.isArray(a.carry_over) && a.carry_over.every((id) => typeof id === 'string')
+            ? a.carry_over.map(String) : fail('carry_over must be an array of worker ids.');
+          const workers = store.agents(run.id).filter((worker) => worker.id !== lead.id);
+          const merged = workers.filter((worker) => worker.status === 'merged' && worker.result)
+            .map((worker) => `- ${worker.id}: ${worker.result}`).join('\n') || '- None';
+          const issues = workers.filter((worker) => worker.resultOpenIssues).map((worker) => `- ${worker.id}: ${worker.resultOpenIssues}`).join('\n') || '- None';
+          const followups = store.reviews(run.id).filter((review) => review.status === 'blocked').flatMap((review) =>
+            review.findings.map((finding) => `- ${review.subjectWorker}: ${finding.fix}`)).join('\n') || '- None';
+          const unmerged = workers.filter((worker) => worker.branch && worker.worktreePath && worker.status !== 'merged')
+            .map((worker) => `- ${worker.id}: ${worker.branch} (${worker.worktreePath})`).join('\n') || '- None';
+          const paused = workers.filter((worker) => worker.status === 'paused')
+            .map((worker) => `- ${worker.id}: auto-resume ${worker.resumeAt ?? 'unscheduled'}`).join('\n') || '- None';
+          const context = `> Previous phase (${run.id})\n>\n> Merged results:\n${merged}\n>\n> Open issues:\n${issues}\n>\n> Follow-ups:\n${followups}\n>\n> Unmerged writer branches:\n${unmerged}\n>\n> Paused workers:\n${paused}`;
+          const plan = `${context}\n\n${prepared.plan}`;
+          let gateId = 0;
+          const result = await this.context.newPhase(run.id, lead, carry, () => {
+            store.saveRunReport(run.id, this.context.runReport(run.id, false, true));
+          }, (newRunId, newLeadId) => {
+            store.setMergeStrategy(newRunId, prepared.strategy ?? run.mergeStrategy ?? 'local');
+            store.setTemplate(newRunId, prepared.template?.name ?? run.template ?? null);
+            store.setRunQuotaPolicy(newRunId, quota.caps, quota.handoff, quota.budget, newLeadId);
+            const inherited = store.getJson<{ enabled: boolean; maxRounds: number }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
+            store.setJson(`autoReview:${newRunId}`, prepared.autoReview === undefined ? inherited
+              : { enabled: prepared.autoReview, maxRounds: prepared.maxRounds });
+            gateId = store.addGate(newRunId, 'plan', newLeadId, null, plan);
+            store.setPlanStatus(newRunId, 'pending');
+            store.addEvent(newRunId, newLeadId, 'gate_opened', { gate: gateId, kind: 'plan' });
+          });
+          return { text: `Started ${result.runId} from ${run.id}. Carried: ${result.carried.join(', ') || 'none'}. Ended: ${result.ended.join(', ') || 'none'}. Plan gate #${gateId} awaits approval. END YOUR TURN NOW.`,
+            gate: { id: gateId, kind: 'plan', title: `Approve phase plan from ${result.leadId}?`, body: plan } };
+        }
         let expiredBudgetGates: number[] = [];
         let id = 0;
         store.transaction(() => {
           if (prepared.strategy !== undefined) store.setMergeStrategy(run.id, prepared.strategy);
-          store.setTemplate(run.id, prepared.template?.name ?? null);
-          expiredBudgetGates = store.setRunQuotaPolicy(run.id, prepared.providerCaps ?? run.providerCaps ?? {},
-            prepared.autoHandoffAfterMinutes, prepared.budgetTokens, agent.id);
+          store.setTemplate(run.id, changingTemplate ? prepared.template?.name ?? null : run.template ?? null);
+          expiredBudgetGates = store.setRunQuotaPolicy(run.id, quota.caps, quota.handoff, quota.budget, agent.id);
           if (prepared.autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
             enabled: prepared.autoReview, maxRounds: prepared.maxRounds,
           });
@@ -124,6 +174,29 @@ export class ToolRouter {
             + 'END YOUR TURN NOW; the decision will arrive as a new message.',
           gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: prepared.plan },
         };
+      }
+
+      case 'archive_run': {
+        requireLead();
+        const target = typeof a.run_id === 'string' && a.run_id.trim() ? a.run_id.trim()
+          : run.status === 'ended' ? run.id : store.latestEndedRunForLead(lead.provider, lead.providerSessionId ?? '')?.id;
+        const targetId = target ?? fail('No ended run was found for this lead.');
+        store.run(targetId) ?? fail(`No run ${targetId}`);
+        if (!this.context.canManageRun(targetId, lead.id)) fail('Only the lead of that run or its phase chain may archive it.', 403);
+        const archived = a.archived !== false;
+        const result = await this.context.archiveRun(targetId, archived, lead.id);
+        return `${archived ? 'Archived' : 'Unarchived'} run ${targetId}.${archived ? '\n\n' + result.report : ''}`;
+      }
+
+      case 'get_run_report': {
+        requireLead();
+        const target = typeof a.run_id === 'string' && a.run_id.trim() ? a.run_id.trim()
+          : run.status === 'ended' ? run.id : store.latestEndedRunForLead(lead.provider, lead.providerSessionId ?? '')?.id;
+        const targetId = target ?? fail('No ended run was found for this lead.');
+        const targetRun = store.run(targetId) ?? fail(`No run ${targetId}`);
+        if (!this.context.canManageRun(targetId, lead.id)) fail('Only the lead of that run or its phase chain may read its report.', 403);
+        if (targetRun.status !== 'ended') fail('A report can only be generated for an ended run.', 409);
+        return this.context.runReport(targetId, false);
       }
 
       case 'spawn_agent': {

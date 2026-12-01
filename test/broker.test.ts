@@ -193,7 +193,7 @@ describe('identity and promotion', () => {
     expect(store.gates(store.runs()[0].id)[0].payload).toMatch(/Implement the feature with a coder/);
   });
 
-  it('applies template quota defaults, lets explicit submit fields win, and clears omitted defaults', async () => {
+  it('applies template quota defaults, lets explicit submit fields win, and preserves them on a plain resubmit', async () => {
     const dir = path.join(repo, '.coagent/templates');
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'budgeted.md'), `---
@@ -217,7 +217,94 @@ Implement the requested change.
     expect(store.run(run.id)).toMatchObject({ template: 'budgeted', budgetTokens: 900, autoHandoffAfterMinutes: 3 });
 
     await call('submit_plan', { plan: 'No template defaults.' });
-    expect(store.run(run.id)).toMatchObject({ template: null, budgetTokens: null, autoHandoffAfterMinutes: null });
+    expect(store.run(run.id)).toMatchObject({ template: 'budgeted', budgetTokens: 900, autoHandoffAfterMinutes: 3 });
+  });
+
+  it('archives and unarchives ended runs, filters state, and returns a persisted Markdown report', async () => {
+    const run = await startApprovedRun();
+    await broker.endRun(run.id, false);
+    await expect(broker.archiveRun(run.id, true, 'not-the-lead')).rejects.toMatchObject({ code: 403 });
+    const archived = await call('archive_run', { run_id: run.id });
+    expect(archived.ok, archived.text).toBe(true);
+    expect(archived.text).toContain(`# CoAgent run ${run.id}`);
+    expect(store.run(run.id)).toMatchObject({ archived: true });
+    expect(store.runReport(run.id)).toContain('## Plan');
+    expect(broker.state(null, null).runs).toEqual([]);
+    expect(broker.state(null, null, null, null, null, null, true).runs.map((item) => item.id)).toContain(run.id);
+    expect((await call('get_run_report', { run_id: run.id })).text).toContain('Reliable token total');
+    expect((await call('archive_run', { run_id: run.id, archived: false })).ok).toBe(true);
+    expect(store.run(run.id)!.archived).toBe(false);
+  });
+
+  it('starts a new phase with inherited controls and carries a paused worker with its resume schedule', async () => {
+    const run = await startApprovedRun();
+    store.setRunQuotaPolicy(run.id, { claude: 2 }, 17, 1234);
+    const worker = await spawn('coder');
+    const resumeAt = new Date(clock + 60_000).toISOString();
+    store.pauseAgent(worker.id, resumeAt, 'usage limit', true, 'limited');
+    const result = await call('submit_plan', { continue_from: run.id, plan: 'Continue the work.', carry_over: [worker.id] });
+    expect(result.ok, result.text).toBe(true);
+    expect(result.text).toMatch(new RegExp(`Carried: ${worker.id}`));
+    const next = store.runs().find((item) => item.parentRunId === run.id)!;
+    expect(next).toMatchObject({ parentRunId: run.id, budgetTokens: 1234, autoHandoffAfterMinutes: 17 });
+    expect(store.agent(worker.id)).toMatchObject({ runId: next.id, status: 'paused', resumeAt });
+    expect(store.run(run.id)!.status).toBe('ended');
+    expect(store.gates(next.id).find((gate) => gate.kind === 'plan')!.payload).toMatch(/Previous phase[\s\S]*Paused workers/);
+    expect(broker.state('lead-app', run.id).current!.run.canManage).toBe(true);
+    clock += 60_001;
+    broker.tick(); await broker.settle();
+    expect(store.agent(worker.id)!.status).not.toBe('paused');
+    await expect(broker.deleteMergedBranchesForActor(run.id, next.leadAgentId)).resolves.toMatchObject({ deleted: [], skipped: [] });
+    await expect(broker.deleteMergedBranchesForActor(run.id, worker.id)).rejects.toMatchObject({ code: 403 });
+    const archivedParent = await call('archive_run', { run_id: run.id });
+    expect(archivedParent.ok, archivedParent.text).toBe(true);
+    expect(archivedParent.text).toContain(`Worker ${worker.id}`);
+  });
+
+  it('starts a new phase without carry-over and ends every old worker', async () => {
+    const run = await startApprovedRun();
+    const worker = await spawn('planner');
+    const result = await call('submit_plan', { continue_from: run.id, plan: 'Next phase.' });
+    expect(result.ok, result.text).toBe(true);
+    expect(result.text).toMatch(new RegExp(`Ended: ${worker.id}`));
+    expect(store.agent(worker.id)!.status).toBe('ended');
+    expect(store.runReport(run.id)).toMatch(new RegExp(`Worker ${worker.id}[\\s\\S]*Status: ended[\\s\\S]*Lifecycle[\\s\\S]*run_ended`));
+  });
+
+  it('leaves the current phase unchanged when carry-over validation fails', async () => {
+    const run = await startApprovedRun();
+    const worker = await spawn('planner');
+    const before = store.runs().length;
+    const result = await call('submit_plan', { continue_from: run.id, plan: 'Must not start.', carry_over: [worker.id] });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/cannot be carried/);
+    expect(store.run(run.id)!.status).toBe('active');
+    expect(store.runs()).toHaveLength(before);
+    expect(store.agent(worker.id)!.runId).toBe(run.id);
+  });
+
+  it('rejects carrying an ended writer even when its worktree is retained', async () => {
+    const run = await startApprovedRun();
+    const worker = await spawn('coder');
+    await broker.endAgent(worker.id, false, run.leadAgentId);
+    expect(store.agent(worker.id)).toMatchObject({ status: 'ended', worktreePath: worker.worktreePath });
+    const result = await call('submit_plan', { continue_from: run.id, plan: 'Must not carry ended work.', carry_over: [worker.id] });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/cannot be carried/);
+    expect(store.run(run.id)!.status).toBe('active');
+  });
+
+  it('does not authorize unrelated leads whose missing provider session ids compare equal', async () => {
+    const run = await startApprovedRun();
+    store.updateAgent(run.leadAgentId, { providerSessionId: null });
+    store.createRun('foreign-ended', 'foreign-lead', repo);
+    store.createAgent({ id: 'foreign-lead', runId: 'foreign-ended', role: 'lead', provider: 'claude', cwd: repo, status: 'lead' });
+    store.endRun('foreign-ended');
+    const fallbackCaller: Caller = { provider: null, providerSessionId: null, cwd: repo };
+    const args = { run_id: 'foreign-ended', agent_id: run.leadAgentId };
+    expect(await call('get_run_report', args, fallbackCaller)).toMatchObject({ ok: false, text: expect.stringMatching(/Only the lead/) });
+    expect(await call('archive_run', args, fallbackCaller)).toMatchObject({ ok: false, text: expect.stringMatching(/Only the lead/) });
+    expect(store.run('foreign-ended')!.archived).toBe(false);
   });
 
   it('rejects bad fresh template submissions before promotion and reports validation as a tool error', async () => {

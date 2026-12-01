@@ -1,0 +1,60 @@
+// Vitest Snapshot v1, https://vitest.dev/guide/snapshot.html
+
+exports[`run report > renders persisted run facts as stable Markdown 1`] = `
+"# CoAgent run r-one
+
+## Run
+
+- Created: 2026-12-01T00:00:00.000Z
+- Ended: 2026-12-01T00:00:00.000Z
+- Parent run: None
+- Template: None
+- Merge strategy: pull_request
+- Provider caps: {"codex":1}
+- Auto-handoff: 30 minutes
+- Token budget: 5000
+- Reliable token total: 0 (input unknown; output unknown)
+- Total usage: 0 turns; unknown ms
+
+## Plan
+
+Build archive support.
+
+## Worker coder-one
+
+- Role: coder
+- Provider: codex
+- Status: ended
+- Result: Implemented archive.
+- Files:
+  - src/archive.ts
+- Verification: npm test
+- Open issues: Document retention.
+- Usage: 0 turns; unknown ms; input unknown; output unknown
+- Pull request: None
+
+### Review rounds
+
+- Round 1: passed; reviewer claude
+
+## Lifecycle
+
+- None
+
+## Merges
+
+- 2026-12-01T00:00:00.000Z: merge — {"commit":"deadbeef"}
+
+## Budget, caps, pauses and handoffs
+
+- None
+
+## Aggregated open issues
+
+- coder-one: Document retention.
+
+## Follow-ups
+
+- None
+"
+`;
