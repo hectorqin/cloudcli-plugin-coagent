@@ -739,6 +739,14 @@ export class Store {
   leadIds(): Set<string> {
     return new Set((this.db.prepare('SELECT lead_agent_id AS id FROM runs').all() as Row[]).map((r) => String(r.id)));
   }
+  /** Lead session identity keyed by run, fetched in one query for state-list authorization hints. */
+  leadSessionIdentities(): Map<string, { id: string; provider: Provider; providerSessionId: string | null; appSessionId: string | null }> {
+    return new Map((this.db.prepare(`SELECT r.id AS run_id,a.id,a.provider,a.provider_session_id,a.app_session_id
+      FROM runs r JOIN agents a ON a.id=r.lead_agent_id`).all() as Row[]).map((row) => [String(row.run_id), {
+      id: String(row.id), provider: String(row.provider) as Provider, providerSessionId: s(row.provider_session_id),
+      appSessionId: s(row.app_session_id),
+    }]));
+  }
   setPlanStatus(runId: string, st: PlanStatus) {
     this.db.prepare('UPDATE runs SET plan_status = ? WHERE id = ?').run(st, runId);
   }
@@ -820,9 +828,15 @@ export class Store {
   hasEvent(runId: string, type: EventType): boolean {
     return !!this.db.prepare('SELECT 1 FROM events WHERE run_id = ? AND type = ? LIMIT 1').get(runId, type);
   }
-  endRun(runId: string) {
+  endRun(runId: string, preserveAgents: string[] = []) {
     this.db.prepare("UPDATE runs SET status = 'ended', ended_at = ? WHERE id = ?").run(this.ts(), runId);
-    this.db.prepare("UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged')").run(runId);
+    if (!preserveAgents.length) {
+      this.db.prepare("UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged')").run(runId);
+    } else {
+      const placeholders = preserveAgents.map(() => '?').join(',');
+      this.db.prepare(`UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged') AND id NOT IN (${placeholders})`)
+        .run(runId, ...preserveAgents);
+    }
   }
 
   // ── agents ────────────────────────────────────────────────────────

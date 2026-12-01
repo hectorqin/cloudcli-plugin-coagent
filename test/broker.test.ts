@@ -223,6 +223,7 @@ Implement the requested change.
   it('archives and unarchives ended runs, filters state, and returns a persisted Markdown report', async () => {
     const run = await startApprovedRun();
     await broker.endRun(run.id, false);
+    await expect(broker.archiveRun(run.id, true, 'not-the-lead')).rejects.toMatchObject({ code: 403 });
     const archived = await call('archive_run', { run_id: run.id });
     expect(archived.ok, archived.text).toBe(true);
     expect(archived.text).toContain(`# CoAgent run ${run.id}`);
@@ -249,9 +250,13 @@ Implement the requested change.
     expect(store.agent(worker.id)).toMatchObject({ runId: next.id, status: 'paused', resumeAt });
     expect(store.run(run.id)!.status).toBe('ended');
     expect(store.gates(next.id).find((gate) => gate.kind === 'plan')!.payload).toMatch(/Previous phase[\s\S]*Paused workers/);
+    expect(broker.state('lead-app', run.id).current!.run.canManage).toBe(true);
     clock += 60_001;
     broker.tick(); await broker.settle();
     expect(store.agent(worker.id)!.status).not.toBe('paused');
+    const archivedParent = await call('archive_run', { run_id: run.id });
+    expect(archivedParent.ok, archivedParent.text).toBe(true);
+    expect(archivedParent.text).toContain(`Worker ${worker.id}`);
   });
 
   it('starts a new phase without carry-over and ends every old worker', async () => {
@@ -261,6 +266,7 @@ Implement the requested change.
     expect(result.ok, result.text).toBe(true);
     expect(result.text).toMatch(new RegExp(`Ended: ${worker.id}`));
     expect(store.agent(worker.id)!.status).toBe('ended');
+    expect(store.runReport(run.id)).toMatch(new RegExp(`Worker ${worker.id}[\\s\\S]*Status: ended[\\s\\S]*Lifecycle[\\s\\S]*run_ended`));
   });
 
   it('leaves the current phase unchanged when carry-over validation fails', async () => {
@@ -273,6 +279,17 @@ Implement the requested change.
     expect(store.run(run.id)!.status).toBe('active');
     expect(store.runs()).toHaveLength(before);
     expect(store.agent(worker.id)!.runId).toBe(run.id);
+  });
+
+  it('rejects carrying an ended writer even when its worktree is retained', async () => {
+    const run = await startApprovedRun();
+    const worker = await spawn('coder');
+    await broker.endAgent(worker.id, false, run.leadAgentId);
+    expect(store.agent(worker.id)).toMatchObject({ status: 'ended', worktreePath: worker.worktreePath });
+    const result = await call('submit_plan', { continue_from: run.id, plan: 'Must not carry ended work.', carry_over: [worker.id] });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/cannot be carried/);
+    expect(store.run(run.id)!.status).toBe('active');
   });
 
   it('rejects bad fresh template submissions before promotion and reports validation as a tool error', async () => {

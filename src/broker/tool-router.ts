@@ -32,10 +32,11 @@ export interface ToolRouterContext extends BaseFeatureContext {
   withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T>;
   workerInFlight(agentId: string): boolean;
   prStatus(workerId: string): Promise<PullRequestDTO>;
-  newPhase(runId: string, lead: AgentDTO, carryIds: string[], initialize: (newRunId: string, newLeadId: string) => void):
+  newPhase(runId: string, lead: AgentDTO, carryIds: string[], finalizeOld: () => void,
+    initialize: (newRunId: string, newLeadId: string) => void):
     Promise<{ runId: string; leadId: string; carried: string[]; ended: string[] }>;
-  archiveRun(runId: string, archived?: boolean): Promise<{ archived: boolean; report: string }>;
-  runReport(runId: string, persist?: boolean): string;
+  archiveRun(runId: string, archived?: boolean, byAgentId?: string): Promise<{ archived: boolean; report: string }>;
+  runReport(runId: string, persist?: boolean, regenerate?: boolean): string;
 }
 
 interface PreparedPlan {
@@ -131,11 +132,10 @@ export class ToolRouter {
             .map((worker) => `- ${worker.id}: auto-resume ${worker.resumeAt ?? 'unscheduled'}`).join('\n') || '- None';
           const context = `> Previous phase (${run.id})\n>\n> Merged results:\n${merged}\n>\n> Open issues:\n${issues}\n>\n> Follow-ups:\n${followups}\n>\n> Unmerged writer branches:\n${unmerged}\n>\n> Paused workers:\n${paused}`;
           const plan = `${context}\n\n${prepared.plan}`;
-          const previousReport = this.context.runReport(run.id, false);
           let gateId = 0;
-          const result = await this.context.newPhase(run.id, lead, carry, (newRunId, newLeadId) => {
-            const endedAt = store.run(run.id)?.endedAt ?? 'Unknown';
-            store.saveRunReport(run.id, previousReport.replace('- Ended: Not ended', `- Ended: ${endedAt}`));
+          const result = await this.context.newPhase(run.id, lead, carry, () => {
+            store.saveRunReport(run.id, this.context.runReport(run.id, false, true));
+          }, (newRunId, newLeadId) => {
             store.setMergeStrategy(newRunId, prepared.strategy ?? run.mergeStrategy ?? 'local');
             store.setTemplate(newRunId, prepared.template?.name ?? run.template ?? null);
             store.setRunQuotaPolicy(newRunId, quota.caps, quota.handoff, quota.budget, newLeadId);
@@ -184,7 +184,7 @@ export class ToolRouter {
         const targetLead = store.agent(targetRun.leadAgentId);
         if (!targetLead || targetLead.provider !== lead.provider || targetLead.providerSessionId !== lead.providerSessionId) fail('Only the lead of that run may archive it.', 403);
         const archived = a.archived !== false;
-        const result = await this.context.archiveRun(targetId, archived);
+        const result = await this.context.archiveRun(targetId, archived, lead.id);
         return `${archived ? 'Archived' : 'Unarchived'} run ${targetId}.${archived ? '\n\n' + result.report : ''}`;
       }
 

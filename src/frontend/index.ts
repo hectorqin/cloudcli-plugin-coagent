@@ -379,7 +379,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     while (phaseCursor.parentRunId && phaseGuard++ < 100) { phaseNumber++; phaseCursor = runById.get(phaseCursor.parentRunId); if (!phaseCursor) break; }
     const ending = runPhase(d.run) === 'ending';
     const pending = d.gates.filter((g) => g.status === 'pending');
-    const isLead = state!.me === d.run.leadAgentId;
+    const isLead = d.run.canManage === true || state!.me === d.run.leadAgentId;
     const targets = d.agents.filter((a) => cleanupTarget(a, d));
     const uncleanedTargets = targets.filter((a) => !recordedCleanupStatus(a, d));
     const writers = d.agents.filter((a) => safeWorkerProject(a, d));
@@ -387,9 +387,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const archivable = uncleanedTargets.filter((a) => (cleanupTarget(a, d)!.kind === 'project'
       ? typeof api.archiveProject === 'function' : typeof api.archiveSession === 'function'));
     const repo = d.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo';
-    const endedActions = ended && isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${archivable.length && !cleanupResults.has('archive-all') ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
+    const endedActions = ended ? `<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}${archivable.length && !cleanupResults.has('archive-all') ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
       ${uncleanedTargets.length && !archivable.length ? `<span class="sub">Archive worker projects/sessions from the sidebar (${esc(repo)} → worktrees)</span>` : ''}
-      ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}` : '';
+      ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}` : ''}` : '';
     const branchAction = isLead && writerCount ? `<button data-act="delete-branches"${cleanupPending.has('branches') ? ' disabled' : ''}>Delete merged branches</button>${cleanupResults.get('branches') ? `<span class="sub">${esc(cleanupResults.get('branches'))}</span>` : ''}` : '';
     const afterEnd = { ...d, run: { ...d.run, status: 'ended' as const } };
     const endArchivable = afterEnd.agents.some((a) => {
@@ -809,11 +809,11 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       }
       case 'archive-run': {
         const d = state?.current;
-        if (!d || state?.me !== d.run.leadAgentId) break;
-        void act(async () => { await archiveAll(d); await api.rpc('POST', `runs/${d.run.id}/archive`, {}); });
+        if (!d || !(d.run.canManage || state?.me === d.run.leadAgentId)) break;
+        void act(async () => { await archiveAll(d); await api.rpc('POST', `runs/${d.run.id}/archive`, { agentId: state!.me }); });
         break;
       }
-      case 'unarchive-run': void act(() => api.rpc('POST', `runs/${id}/unarchive`, {})); break;
+      case 'unarchive-run': if (state?.current && (state.current.run.canManage || state.me === state.current.run.leadAgentId)) void act(() => api.rpc('POST', `runs/${id}/unarchive`, { agentId: state!.me })); break;
       case 'download-report': {
         void api.rpc('GET', `runs/${id}/report`).then((result) => {
           const report = String((result as { report?: unknown }).report ?? '');

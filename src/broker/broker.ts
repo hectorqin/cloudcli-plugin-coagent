@@ -115,9 +115,9 @@ export class Broker {
       waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
       withLeadRepo: (lead, fn) => this.withLeadRepo(lead, fn), workerInFlight: (id) => this.workerInFlight(id),
       prStatus: (id) => this.mergeService.prStatus(id),
-      newPhase: (run, lead, carry, initialize) => this.lifecycleService.newPhase(run, lead, carry, initialize),
-      archiveRun: (id, archived) => this.archiveRun(id, archived),
-      runReport: (id, persist) => this.runReport(id, persist),
+      newPhase: (run, lead, carry, finalizeOld, initialize) => this.lifecycleService.newPhase(run, lead, carry, finalizeOld, initialize),
+      archiveRun: (id, archived, by) => this.archiveRun(id, archived, by),
+      runReport: (id, persist, regenerate) => this.runReport(id, persist, regenerate),
     });
   }
 
@@ -179,24 +179,38 @@ export class Broker {
   private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
   handleTool(req: ToolRequest): Promise<ToolResponse> { return this.toolRouter.handleTool(req); }
 
-  runReport(runId: string, persist = false): string {
+  runReport(runId: string, persist = false, regenerate = false): string {
     const existing = this.d.store.runReport(runId);
-    if (existing) return existing;
+    if (existing && !regenerate) return existing;
     const report = generateRunReport(this.d.store, runId);
     if (persist) this.d.store.saveRunReport(runId, report);
     return report;
   }
-  async archiveRun(runId: string, archived = true) {
+  canManageRun(runId: string, agentId: string): boolean {
+    const run = this.d.store.run(runId), actor = this.d.store.agent(agentId);
+    const owner = run && this.d.store.agent(run.leadAgentId);
+    return !!actor && !!owner && (actor.id === owner.id
+      || (!!actor.providerSessionId && actor.provider === owner.provider && actor.providerSessionId === owner.providerSessionId)
+      || (!!actor.appSessionId && actor.appSessionId === owner.appSessionId));
+  }
+  async archiveRun(runId: string, archived = true, byAgentId?: string) {
     const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);
+    if (!byAgentId || !this.canManageRun(run.id, byAgentId)) fail(`Only the lead of run ${run.id} or its phase chain can archive it.`, 403);
     if (run.status !== 'ended') fail('Only an ended run can be archived.', 409);
     if (!archived) { this.d.store.setRunArchived(run.id, false); return { archived: false, report: this.runReport(run.id) }; }
     const lead = this.d.store.agent(run.leadAgentId)!;
     const cleanup: string[] = [];
-    for (const worker of this.d.store.agents(run.id).filter((agent) => agent.status === 'merged' && agent.worktreePath)) {
-      cleanup.push((await this.lifecycleService.removeAgentWorktree(worker, lead)).trim());
-    }
+    await this.withLeadRepo(lead, async () => {
+      for (const snapshot of this.d.store.agents(run.id).filter((agent) => agent.status === 'merged' && agent.worktreePath)) {
+        const worker = this.d.store.agent(snapshot.id);
+        if (!worker || worker.status !== 'merged' || worker.worktreePath !== snapshot.worktreePath) continue;
+        cleanup.push((await this.lifecycleService.removeAgentWorktree(worker, lead)).trim());
+      }
+    });
     const branches = await this.mergeService.deleteMergedBranches(run.id, run.leadAgentId);
-    const report = generateRunReport(this.d.store, run.id);
+    // A phase transition freezes the parent report before carried agents move to the child run. Preserve that
+    // complete membership snapshot; ordinary ended runs are generated here on first archive.
+    const report = this.runReport(run.id, false);
     this.d.store.transaction(() => { this.d.store.saveRunReport(run.id, report); this.d.store.setRunArchived(run.id, true); });
     return { archived: true, report, cleanup, branches };
   }

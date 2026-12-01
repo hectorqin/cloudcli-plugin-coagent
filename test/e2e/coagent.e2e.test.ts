@@ -242,7 +242,8 @@ describe('hermetic CloudCLI chain', () => {
     const fixture = await makeFixture(async () => undefined);
     const run = await createRun(fixture);
     await request(fixture, `/runs/${run}/end`, { method: 'POST', body: '{}' });
-    const archived = await request(fixture, `/runs/${run}/archive`, { method: 'POST', body: '{}' });
+    const endedState = await state(fixture, run);
+    const archived = await request(fixture, `/runs/${run}/archive`, { method: 'POST', body: JSON.stringify({ agentId: endedState.current.run.leadAgentId }) });
     expect(archived.archived).toBe(true);
     expect(archived.report).toContain(`# CoAgent run ${run}`);
     expect((await state(fixture)).runs.some((item: any) => item.id === run)).toBe(false);

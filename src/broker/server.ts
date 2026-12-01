@@ -209,8 +209,12 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if ((match = p.match(/^\/runs\/([\w-]+)\/end$/)) && method === 'POST') {
       const body = await readJson(req); return { ok: true, ...(await d.broker.endRun(match[1], body.removeWorktrees === true)) };
     }
-    if ((match = p.match(/^\/runs\/([\w-]+)\/archive$/)) && method === 'POST') return d.broker.archiveRun(match[1], true);
-    if ((match = p.match(/^\/runs\/([\w-]+)\/unarchive$/)) && method === 'POST') return d.broker.archiveRun(match[1], false);
+    if ((match = p.match(/^\/runs\/([\w-]+)\/archive$/)) && method === 'POST') {
+      const body = await readJson(req); return d.broker.archiveRun(match[1], true, String(body.agentId ?? ''));
+    }
+    if ((match = p.match(/^\/runs\/([\w-]+)\/unarchive$/)) && method === 'POST') {
+      const body = await readJson(req); return d.broker.archiveRun(match[1], false, String(body.agentId ?? ''));
+    }
     if ((match = p.match(/^\/runs\/([\w-]+)\/report$/)) && method === 'GET') return { report: d.broker.runReport(match[1], false) };
     if ((match = p.match(/^\/runs\/([\w-]+)\/branches\/delete-merged$/)) && method === 'POST') {
       const body = await readJson(req);

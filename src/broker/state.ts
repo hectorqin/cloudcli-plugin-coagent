@@ -29,11 +29,20 @@ export class StateService {
     } catch (error) {
       templatesError = (error as Error).message;
     }
+    const leadSessions = store.leadSessionIdentities();
+    const canManage = (candidate: { id: string; leadAgentId: string }) => {
+      const owner = leadSessions.get(candidate.id);
+      return !!me && !!owner && (me.id === owner.id
+        || (!!me.providerSessionId && me.provider === owner.provider && me.providerSessionId === owner.providerSessionId)
+        || (!!me.appSessionId && me.appSessionId === owner.appSessionId));
+    };
+    const current = showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null;
+    if (current) current.run = { ...current.run, canManage: canManage(current.run) };
+    const runs = store.runSummaries(50, includeArchived).map((candidate) => ({ ...candidate, canManage: canManage(candidate) }));
     return {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
-      current: showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null,
-      runs: store.runSummaries(50, includeArchived), runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
+      current, runs, runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
       templates, ...(templatesError ? { templatesError } : {}),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),

@@ -143,6 +143,8 @@ export interface RunDTO {
   archived?: boolean;
   archivedAt?: string | null;
   parentRunId?: string | null;
+  /** The current tab session is the lead of this run or another phase in its chain. */
+  canManage?: boolean;
   /** endRun has started on this active run: nothing new may start in it. */
   ending?: boolean;
   planStatus: PlanStatus;
