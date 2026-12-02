@@ -74,11 +74,6 @@ export function drawerUsageHtml(u: AgentUsageDTO | undefined): string {
   return u ? `<div class="sub" data-usage title="${esc(CTX_CAVEAT)}">${esc(agentUsageLong(u))}</div>` : '';
 }
 
-/** Run header totals (inline). */
-export function runUsageHtml(u: RunUsageDTO | undefined): string {
-  return u ? ` · <span title="turns the broker ran · total turn time · summed per-turn tokens (— = not reported)">${esc(runUsageText(u))}</span>` : '';
-}
-
 export function budgetHtml(u: RunUsageDTO | undefined, limit: number | null | undefined): string {
   if (!u || limit == null) return '';
   const used = (u.inputTokens ?? 0) + (u.outputTokens ?? 0);

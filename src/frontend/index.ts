@@ -323,9 +323,13 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       if (host && !host.dataset.failed && el.dataset.theme === theme) mounted.set(Number(el.dataset.diff), host);
     }
     root.innerHTML = view();
+    const renderedMenus = new Set<string>();
     for (const el of root.querySelectorAll<HTMLDetailsElement>('details[data-menu]')) {
-      if (openMenus.has(el.dataset.menu!)) el.open = true;
+      const key = el.dataset.menu!;
+      renderedMenus.add(key);
+      if (openMenus.has(key)) el.open = true;
     }
+    for (const key of openMenus) if (!renderedMenus.has(key)) openMenus.delete(key);
     for (const el of root.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>('[data-draft]')) {
       el.value = drafts.get(el.dataset.draft!) ?? '';
       el.addEventListener('input', () => drafts.set(el.dataset.draft!, el.value));

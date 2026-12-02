@@ -155,6 +155,52 @@ describe('large timeline controls', () => {
     expect(container.textContent).not.toContain('Archive all: 0 archived.');
   });
 
+  it('keeps Cleanup open after deleting merged branches and resizing', async () => {
+    const ended = detail();
+    ended.run.status = 'ended';
+    ended.agents[2] = { ...ended.agents[2], cwd: '/repo-worktrees/finished-coder', branch: 'coagent/finished-coder' };
+    const rpc = vi.fn(async (method: string, path: string) => path.endsWith('/branches/delete-merged')
+      ? { deleted: ['coagent/finished-coder'], skipped: [] } : state(ended));
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(rpc));
+    await vi.waitFor(() => expect(container.querySelector('[data-act="delete-branches"]')).not.toBeNull());
+    const cleanup = container.querySelector<HTMLDetailsElement>('[data-menu="cleanup"]')!;
+    cleanup.open = true;
+    cleanup.dispatchEvent(new Event('toggle'));
+
+    container.querySelector<HTMLButtonElement>('[data-act="delete-branches"]')!.click();
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('POST', 'runs/r/branches/delete-merged', { agentId: 'lead' }));
+    await vi.waitFor(() => expect(container.textContent).toContain('deleted 1'));
+    expect(container.querySelector<HTMLDetailsElement>('[data-menu="cleanup"]')?.open).toBe(true);
+
+    window.dispatchEvent(new Event('resize'));
+    expect(container.querySelector<HTMLDetailsElement>('[data-menu="cleanup"]')?.open).toBe(true);
+  });
+
+  it('forgets an open Cleanup menu after it disappears', async () => {
+    vi.useFakeTimers();
+    const withCleanup = detail();
+    withCleanup.run.status = 'ended';
+    withCleanup.agents[2] = { ...withCleanup.agents[2], cwd: '/repo-worktrees/finished-coder', branch: 'coagent/finished-coder' };
+    const withoutCleanup = detail();
+    withoutCleanup.run.status = 'ended';
+    const revisions = ['without-cleanup', 'with-cleanup'];
+    const details = [state(withCleanup, 'initial'), state(withoutCleanup, revisions[0]), state(withCleanup, revisions[1])];
+    let full = 0, version = 0;
+    const container = document.createElement('div'); document.body.append(container);
+    mount(container, api(async (_method, path) => path.startsWith('state/version')
+      ? { runId: 'r', revision: revisions[version++] } : details[full++]));
+    await vi.advanceTimersByTimeAsync(0);
+    const cleanup = container.querySelector<HTMLDetailsElement>('[data-menu="cleanup"]')!;
+    cleanup.open = true;
+    cleanup.dispatchEvent(new Event('toggle'));
+
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.querySelector('[data-menu="cleanup"]')).toBeNull();
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(container.querySelector<HTMLDetailsElement>('[data-menu="cleanup"]')?.open).toBe(false);
+  });
+
   it('folds finished lanes, expands on click, and restores the per-run choice', async () => {
     const container = document.createElement('div'); document.body.append(container);
     mount(container, api(async () => state()));
