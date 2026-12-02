@@ -500,7 +500,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${d.run.parentRunId ? `<span class="meta-item"><span>parent:</span><b>${esc(d.run.parentRunId)}</b></span>` : ''}${d.run.template ? `<span class="meta-item"><span>template:</span><b>${esc(d.run.template)}</b></span>` : ''}
         ${d.run.usage ? `<span class="meta-item"><span>usage:</span><b>${esc(runUsageText(d.run.usage))}</b></span>` : ''}
       </div>${d.run.usage && d.run.budgetTokens != null ? `<div class="run-budget">${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>` : ''}
-      ${d.events.some((event) => event.type === 'provider_warning' && event.data.provider === 'antigravity')
+      ${d.run.antigravityWarned === true
         ? '<div class="pending"><span class="grow"><b>Antigravity risk:</b> Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。</span></div>' : ''}
       ${templateSummary}
       ${endPanel}

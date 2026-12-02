@@ -3,13 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HttpCloudCli } from '../src/broker/cloudcli.js';
-import { extractUsage } from '../src/broker/usage.js';
+import { Store } from '../src/broker/store.js';
+import { extractUsage, mergeUsage, type TurnUsage } from '../src/broker/usage.js';
 import { cardHtml, type ToolContext } from '../src/frontend/toolCards.js';
 import {
   agentUsageShort, ctxText, drawerUsageHtml, fmtDuration, fmtTokens, laneUsageHtml, runUsageText,
 } from '../src/frontend/usage.js';
 import type { AgentDTO, AgentUsageDTO, RunDetailDTO, StateDTO } from '../src/shared/protocol.js';
-import { antigravityBudget, assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
+import { antigravityBudget, antigravityContext, assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
 
 /** Runs one turn through the real SSE loop of HttpCloudCli.send against a canned /api/agent response. */
 async function streamTurn(events: unknown[]) {
@@ -76,8 +77,29 @@ describe('usage extraction from the SSE stream', () => {
   it('Antigravity: its per-turn bill is summable like Codex', () => {
     expect(extractUsage(antigravityBudget(12_000, 700))).toEqual({
       kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 12_000, outputTokens: 700,
-      cacheReadTokens: null, cacheCreationTokens: null,
+      cacheReadTokens: 10, cacheCreationTokens: 2,
     });
+  });
+
+  it('Antigravity: context snapshots around a bill update occupancy without replacing the summable bill', () => {
+    const events = [antigravityContext(40_000, 1_048_576), antigravityBudget(12_000, 700),
+      antigravityContext(45_000, 1_048_576)];
+    let merged: TurnUsage | null = null;
+    for (const event of events) merged = mergeUsage(merged, extractUsage(event)!);
+    expect(merged).toMatchObject({ kind: 'turn', contextTokens: 45_000, contextWindow: 1_048_576,
+      inputTokens: 12_000, outputTokens: 700 });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agy-usage-'));
+    const store = new Store(path.join(dir, 'db.sqlite'));
+    try {
+      store.createRun('r', 'lead', '/x');
+      store.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'antigravity', cwd: '/x', status: 'lead' });
+      const turn = store.startTurn('lead', 'r');
+      store.setTurnUsage(turn, merged!);
+      store.finishTurn(turn, 'ok');
+      expect(store.runUsage('r')).toMatchObject({ inputTokens: 12_000, outputTokens: 700 });
+      expect(store.agentUsage('lead')).toMatchObject({ lastContextTokens: 45_000, contextWindow: 1_048_576 });
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
   });
 
   it('ignores other events, malformed budgets and unknown providers; falls back to the agent provider', () => {

@@ -20,6 +20,12 @@ export const codexBudget = (input: number, output: number) => ({
 });
 export const antigravityBudget = (input: number, output: number) => ({
   ...codexBudget(input, output), provider: 'antigravity', sessionId: 'conversation-agy', id: `status_a${input}`,
+  tokenBudget: { used: input + output, total: 0, inputTokens: input, outputTokens: output,
+    cacheReadTokens: 10, cacheCreationTokens: 2 },
+});
+export const antigravityContext = (used: number, size: number) => ({
+  kind: 'status', text: 'token_budget', provider: 'antigravity', sessionId: 'conversation-agy', id: `status_ctx${used}`,
+  tokenBudget: { used, total: size, inputTokens: used, outputTokens: 0 },
 });
 
 export const assistantText = (provider: 'claude' | 'codex', content: string) => ({

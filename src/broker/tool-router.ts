@@ -6,6 +6,7 @@ import { formatUtc } from './quota.js';
 import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
 import { ANTIGRAVITY_TOS_WARNING, GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
+import { markAntigravityWarning, PROVIDER_PERMISSION_MODES } from './provider-policy.js';
 export interface ToolRouterContext extends BaseFeatureContext {
   autoEndReportedReadOnly(agentId: string): void;
   decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO>;
@@ -208,8 +209,8 @@ export class ToolRouter {
         const role = str(a.role, 'role').toLowerCase().replace(/[^a-z0-9_-]/g, '');
         const task = str(a.task, 'task');
         const provider = (typeof a.provider === 'string' && a.provider ? a.provider : this.context.roleProviders()[role] ?? 'claude') as Provider;
-        const config = workerConfig(a);
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+        const config = workerConfig(a, provider);
         const capped = this.context.providerCapError(run.id, provider);
         if (capped) fail(capped, 409);
         const full = () => {
@@ -269,10 +270,7 @@ export class ToolRouter {
               enabled: true, maxRounds: positiveInt(a.max_rounds, inherited.maxRounds || 3, 'max_rounds'),
             });
             store.addEvent(run.id, id, 'spawned', { by: lead.id, role, provider, branch });
-            if (provider === 'antigravity' && !store.hasEvent(run.id, 'provider_warning')) {
-              antigravityWarning = true;
-              store.addEvent(run.id, id, 'provider_warning', { provider, warning: ANTIGRAVITY_TOS_WARNING });
-            }
+            antigravityWarning = markAntigravityWarning(store, run.id, id, provider);
             store.addMessage(run.id, lead.id, id, 'message', task);
           });
         } catch (e) {
@@ -516,12 +514,13 @@ export class ToolRouter {
         const wid = str(a.worker, 'worker');
         const provider = str(a.provider, 'provider') as Provider;
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+        const config = workerConfig(a, provider);
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : null;
         const capped = this.context.providerCapError(run.id, provider);
         if (capped) fail(capped, 409);
         const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
         if (budgetGate) return budgetGate;
-        return this.context.handoffAgent(run.id, lead, wid, provider, note, false, workerConfig(a));
+        return this.context.handoffAgent(run.id, lead, wid, provider, note, false, config);
       }
 
       case 'gate_wait':
@@ -687,7 +686,7 @@ function positiveNumber(value: unknown, name: string): number {
   return Number(value);
 }
 
-function workerConfig(args: Record<string, unknown>): WorkerConfig {
+function workerConfig(args: Record<string, unknown>, provider: Provider): WorkerConfig {
   const optional = (name: string) => {
     const value = args[name];
     if (value === undefined) return null;
@@ -699,6 +698,10 @@ function workerConfig(args: Record<string, unknown>): WorkerConfig {
   const permissionMode = optional('permissionMode');
   if (permissionMode !== null && !['bypassPermissions', 'default', 'acceptEdits', 'plan'].includes(permissionMode)) {
     fail('permissionMode must be bypassPermissions, default, acceptEdits, or plan.');
+  }
+  const allowed = PROVIDER_PERMISSION_MODES[provider];
+  if (permissionMode !== null && !allowed.includes(permissionMode as PermissionMode)) {
+    fail(`permissionMode "${permissionMode}" is not supported by ${provider}; allowed modes: ${allowed.join(', ')}.`);
   }
   return { model, effort, permissionMode: permissionMode as PermissionMode | null };
 }

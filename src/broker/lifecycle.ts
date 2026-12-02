@@ -8,6 +8,7 @@ import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from '.
 import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, reliableTokenTotal, type QuotaHit } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
 import { ANTIGRAVITY_TOS_WARNING, ENDING_RETRY_MS, GONE, MAX_WORKERS, READONLY_ROLES, RESUMABLE, type FailedWorktree } from './constants.js';
+import { markAntigravityWarning } from './provider-policy.js';
 
 export interface LifecycleContext extends BaseFeatureContext {
   deliver(agentId: string): void;
@@ -170,9 +171,10 @@ export class LifecycleService {
       if (failure && failure.pausedAt !== (worker.pausedAt ?? null)) this.context.runtime.autoHandoffFailures.delete(id);
       else if (failure && failure.until > this.context.now()) continue;
       if (store.pendingGate(runId, 'merge', id)) continue;
-      const provider: Provider = worker.provider === 'claude' ? 'codex' : 'claude';
-      if (store.agents(runId).some((a) => a.provider === provider && a.status === 'paused')) continue;
-      if (this.context.providerCapError(runId, provider)) continue;
+      const provider = SUPPORTED_PROVIDERS.find((candidate) => candidate !== worker.provider
+        && !store.agents(runId).some((a) => a.provider === candidate && a.status === 'paused')
+        && this.context.providerCapError(runId, candidate) === null);
+      if (!provider) continue;
       // Timer work never opens or consumes a user's one-shot budget approval. A manual handoff can open that gate.
       if (budgetState(reliableTokenTotal(run.usage), run.budgetTokens ?? null) === 'exceeded') continue;
       const lead = store.agent(run.leadAgentId)!;
@@ -381,8 +383,7 @@ export class LifecycleService {
             if (!automatic) this.context.consumeBudgetSpawnAuthorization(runId);
             store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task, ...config });
             store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
-            const antigravityWarning = provider === 'antigravity' && !store.hasEvent(runId, 'provider_warning');
-            if (antigravityWarning) store.addEvent(runId, id, 'provider_warning', { provider, warning: ANTIGRAVITY_TOS_WARNING });
+            const antigravityWarning = markAntigravityWarning(store, runId, id, provider);
             store.addEvent(runId, cur.id, 'handoff', { from: cur.id, to: id, provider, carried: snap?.changed.length ?? 0 });
             store.addMessage(runId, lead.id, id, 'message', task);
             return { id, cwd, branch, snap, gate, carriedMessages: undelivered.length, antigravityWarning };

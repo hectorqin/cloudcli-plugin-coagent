@@ -80,6 +80,10 @@ retried without another approval. Changing `budget_tokens` clears old one-shot a
 gates, since they referred to the previous limit; `submit_plan` reports which gates expired. Existing workers keep
 running and no dollar estimates are shown.
 
+Permission modes are validated before worker creation: Claude and Antigravity accept `bypassPermissions`, `default`,
+`acceptEdits`, and `plan`; Codex accepts only `bypassPermissions` and `acceptEdits`. Antigravity `usage_update` events
+are context snapshots and never enter token sums; only the final per-turn `session/prompt` bill is accumulated.
+
 ## Install / Upgrade / Uninstall
 
 CloudCLI requires Node.js 22.13 or newer for CoAgent's `node:sqlite` database.
@@ -214,7 +218,7 @@ boundary.
   every lead turn the broker delivers. Writers are confined only by convention to their worktree.
 - The MCP server is registered user-wide, so every Claude/Codex/Antigravity session sees the coagent tools (they do nothing
   until a session submits a plan).
-- The first Antigravity spawn or handoff in each run shows this warning in the tool result and tab: “Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。”
+- The first Antigravity worker creation in each run (spawn, handoff, or review) shows this warning in the tool result and tab: “Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。”
 
 See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 

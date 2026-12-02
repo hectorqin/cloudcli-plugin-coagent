@@ -159,6 +159,8 @@ export interface RunDTO {
   /** Soft budget of reliably summable tokens (Codex/Antigravity per-turn input + output only). */
   budgetTokens?: number | null;
   budgetWarned?: boolean;
+  /** Stable run fact; unlike paged events this remains true after the warning scrolls out of the timeline window. */
+  antigravityWarned?: boolean;
   createdAt: string;
   endedAt?: string | null;
   /** Totals over every turn the broker ran in this run (lead and workers). */

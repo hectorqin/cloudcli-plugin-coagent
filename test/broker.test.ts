@@ -2554,6 +2554,15 @@ describe('first-class review protocol', () => {
     return call('report_review', { verdict: value, findings }, workerCaller(reviewer.providerSessionId!, reviewer.provider));
   }
 
+  it('emits the run-scoped Antigravity warning when request_review is the first agy spawn', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w, { provider: 'antigravity' });
+    expect(reviewed.response.text).toContain('Google 条款可能将此用法视为第三方 agent 循环');
+    expect(reviewed.reviewer.provider).toBe('antigravity');
+    expect(store.run(w.runId)).toMatchObject({ antigravityWarned: true });
+    expect(store.events(w.runId).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
+  });
+
   it('updates an open PR only after rework receives a current passing review', async () => {
     const w = await reportedCoder();
     let reviewed = await requestAndReviewer(w);
@@ -2817,6 +2826,17 @@ describe('first-class review protocol', () => {
     const retry = await requestAndReviewer(w);
     expect(retry.reviewer.provider).toBe(w.provider);
     expect(retry.response.text).toMatch(/fell back/);
+  });
+
+  it('does not recommend a review fallback that is disabled or capped', async () => {
+    const w = await reportedCoder();
+    broker.setProviderCaps({ claude: 0 });
+    broker.setProvidersEnabled({ antigravity: false });
+    cc.next.push('accepted-error');
+    cc.errorText.push("You've hit your usage limit. Try again at 7:13 PM.");
+    await requestAndReviewer(w);
+    const notice = store.messages(w.runId).findLast((message) => message.kind === 'system' && message.body.includes('No fallback provider'));
+    expect(notice?.body).toMatch(/No fallback provider is currently enabled and available/);
   });
 
   it('does not auto-review an exempt tests-only tester role', async () => {
@@ -3133,6 +3153,19 @@ describe('quota pauses and auto-resume (Q41)', () => {
 });
 
 describe('v0.6 provider caps, auto-handoff and token budget', () => {
+  it('rejects permission modes unsupported by the selected provider before creating a worker', async () => {
+    await startApprovedRun();
+    const badSpawn = await call('spawn_agent', { role: 'planner', task: 'bad', provider: 'codex', permissionMode: 'plan' });
+    expect(badSpawn).toMatchObject({ ok: false });
+    expect(badSpawn.text).toMatch(/not supported by codex.*bypassPermissions, acceptEdits/i);
+    expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toHaveLength(0);
+
+    const old = await spawn('planner', 'old', 'claude');
+    const badHandoff = await call('handoff_agent', { worker: old.id, provider: 'codex', permissionMode: 'default' });
+    expect(badHandoff.text).toMatch(/not supported by codex/i);
+    expect(store.agent(old.id)!.status).not.toBe('ended');
+  });
+
   it('defaults Antigravity to one concurrent worker and tells the lead to wait instead of queueing', async () => {
     await startApprovedRun();
     cc.next.push('hold');
@@ -3367,6 +3400,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
 
   it('skips auto-handoff when capped or over budget without opening a gate', async () => {
     clock = Date.now();
+    broker.setProvidersEnabled({ antigravity: false });
     await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1 });
     const run = store.runs()[0];
     await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
@@ -3445,6 +3479,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
 
   it('skips auto-handoff while the alternate provider also has a paused worker', async () => {
     clock = Date.now();
+    broker.setProvidersEnabled({ antigravity: false });
     await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1 });
     const run = store.runs()[0];
     await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();

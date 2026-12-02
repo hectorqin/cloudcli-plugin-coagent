@@ -23,7 +23,7 @@
  *    subagents included), so the recorded context occupancy can be several times too high. coagent cannot detect
  *    this; the UI labels context use as approximate.
  *
- * Codex and Antigravity:
+ * Codex:
  *  - Emitted once per turn, on the SDK's `turn.completed` (:448-453), via `extractCodexTokenBudget` (:58-79).
  *    The SDK event is `{ type: 'turn.completed', usage: { input_tokens, cached_input_tokens,
  *    cache_write_input_tokens, output_tokens, reasoning_output_tokens } }`, documented as "the usage of tokens
@@ -34,12 +34,18 @@
  *      total = model_context_window || 200000             → always the hard-coded 200000 default here
  *    Cache counts are dropped by CloudCLI (no cacheReadTokens field).
  *  - Hence for Codex the context window and its occupancy are unknown, and are recorded as null.
+ *
+ * Antigravity ACP:
+ *  - `usage_update` is context occupancy (`used` / `size`) and CloudCLI normalizes it with total=size>0. It is a
+ *    snapshot, never a bill.
+ *  - `session/prompt` returns one per-turn bill; CloudCLI normalizes it with total=0. Only this input/output pair is
+ *    summable. A later post-settle `usage_update` may update occupancy but must not erase that bill.
  */
 import type { Provider } from '../shared/protocol.js';
 
 export interface TurnUsage {
   /**
-   * 'context': a snapshot of one request (Claude) — the last one in a turn wins; never summed.
+   * 'context': context occupancy (Claude/Antigravity) — the last snapshot wins; never summed.
    * 'turn': usage billed by the whole turn (Codex/Antigravity) — summable across turns.
    */
   kind: 'context' | 'turn';
@@ -71,7 +77,23 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
       cacheCreationTokens: num(budget.cacheCreationTokens),
     };
   }
-  if (provider === 'codex' || provider === 'antigravity') {
+  if (provider === 'antigravity') {
+    // ACP usage_update is a context snapshot (total = context size). Only session/prompt's final total=0 event is
+    // a per-turn bill. Missing/unknown total is treated conservatively as a snapshot so it is never summed.
+    const total = num(budget.total);
+    if (total !== 0) {
+      return {
+        kind: 'context', contextTokens: num(budget.used) ?? num(budget.inputTokens), contextWindow: total,
+        inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null,
+      };
+    }
+    return {
+      kind: 'turn', contextTokens: null, contextWindow: null,
+      inputTokens: num(budget.inputTokens), outputTokens: num(budget.outputTokens),
+      cacheReadTokens: num(budget.cacheReadTokens), cacheCreationTokens: num(budget.cacheCreationTokens),
+    };
+  }
+  if (provider === 'codex') {
     return {
       kind: 'turn',
       contextTokens: null,
@@ -83,4 +105,17 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
     };
   }
   return null;
+}
+
+/** A late ACP context snapshot updates occupancy without erasing the turn bill already observed. */
+export function mergeUsage(previous: TurnUsage | null, next: TurnUsage): TurnUsage {
+  if (!previous) return next;
+  const bill = next.kind === 'turn' ? next : previous.kind === 'turn' ? previous : null;
+  const context = next.kind === 'context' ? next : previous.kind === 'context' ? previous : null;
+  if (!bill) return next;
+  return {
+    ...bill,
+    contextTokens: context?.contextTokens ?? bill.contextTokens,
+    contextWindow: context?.contextWindow ?? bill.contextWindow,
+  };
 }

@@ -725,12 +725,14 @@ export class Store {
       .run(id, leadAgentId, projectPath, mergeStrategy, parentRunId, this.ts());
   }
   run(id: string): RunDTO | null {
-    const r = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id) as Row | undefined;
+    const r = this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
+      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r WHERE r.id = ?`).get(id) as Row | undefined;
     return r ? this.toRun(r) : null;
   }
   runs(limit?: number, includeArchived = true): RunDTO[] {
     const usage = this.runUsages();
-    const sql = `SELECT * FROM runs${includeArchived ? '' : ' WHERE archived=0'} ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`;
+    const sql = `SELECT r.*, EXISTS(SELECT 1 FROM events e WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned
+      FROM runs r${includeArchived ? '' : ' WHERE archived=0'} ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`;
     const rows = (limit === undefined ? this.db.prepare(sql).all() : this.db.prepare(sql).all(limit)) as Row[];
     return rows.map((r) => this.toRun(r, usage));
   }
@@ -817,7 +819,8 @@ export class Store {
   }
   saveRunReport(runId: string, report: string) { this.db.prepare('UPDATE runs SET report=? WHERE id=?').run(report, runId); }
   latestEndedRunForLead(provider: Provider, providerSessionId: string): RunDTO | null {
-    const row = this.db.prepare(`SELECT r.* FROM runs r JOIN agents a ON a.id=r.lead_agent_id
+    const row = this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
+      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r JOIN agents a ON a.id=r.lead_agent_id
       WHERE a.provider=? AND a.provider_session_id=? AND r.status='ended' ORDER BY r.ended_at DESC, r.created_at DESC LIMIT 1`)
       .get(provider, providerSessionId) as Row | undefined;
     return row ? this.toRun(row) : null;
@@ -835,7 +838,9 @@ export class Store {
   }
   /** Runs that endRun has marked, active (stop not finished) or ended: what recovery must complete. */
   markedRuns(): RunDTO[] {
-    return (this.db.prepare('SELECT * FROM runs WHERE ending_at IS NOT NULL').all() as Row[]).map((r) => this.toRun(r));
+    return (this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
+      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r WHERE ending_at IS NOT NULL`)
+      .all() as Row[]).map((r) => this.toRun(r));
   }
   /** Active runs whose stop has not finished yet, oldest first, with their age on this store's clock. */
   endingRuns(): { runId: string; endingAt: string; ageMs: number }[] {
@@ -1369,6 +1374,7 @@ export class Store {
       providerCaps: parseProviderCaps(r.provider_caps),
       autoHandoffAfterMinutes: n(r.auto_handoff_after_minutes), budgetTokens: n(r.budget_tokens),
       budgetWarned: Number(r.budget_warned ?? 0) === 1,
+      antigravityWarned: Number(r.antigravity_warned ?? 0) === 1,
       template: s(r.template),
       ...(r.ending_at != null && String(r.status) === 'active' ? { ending: true } : {}),
       usage: usage ? usage.get(String(r.id)) ?? emptyRunUsage() : this.runUsage(String(r.id)),

@@ -35,8 +35,8 @@ describe('tab gate drawer', () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     const state = stateWith('idle');
     state.setup.providersEnabled = { claude: true, codex: true, antigravity: true };
-    state.current!.events.push({ id: 9, runId: 'r', agentId: 'coder-1', type: 'provider_warning',
-      data: { provider: 'antigravity', warning: 'risk' }, createdAt: '' });
+    state.current!.run.antigravityWarned = true;
+    state.current!.events = []; // the warning may already be outside the paged event window
     const rpc = vi.fn(async () => state);
     const container = document.createElement('div');
     document.body.append(container);

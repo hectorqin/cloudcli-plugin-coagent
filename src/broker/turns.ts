@@ -1,8 +1,9 @@
 /** Turn execution and restart recovery for broker-owned and detached CloudCLI sessions. */
 import type { AgentDTO, MessageDTO, Provider } from '../shared/protocol.js';
+import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, describeEvent, firstLine, pushActivity } from './helpers.js';
 import { detectQuota, formatUtc, MAX_PAUSE_MS, type QuotaHit } from './quota.js';
-import { extractUsage, type TurnUsage } from './usage.js';
+import { extractUsage, mergeUsage, type TurnUsage } from './usage.js';
 import type { BaseFeatureContext } from './feature.js';
 import { BACKOFF_MAX, BACKOFF_MIN, DETACHED_CHECK_MS, ORPHAN_NOTE, READONLY_ROLES } from './constants.js';
 
@@ -16,6 +17,7 @@ export interface TurnContext extends BaseFeatureContext {
   pause(agent: AgentDTO, hit: QuotaHit, error: string, nudge: boolean): void;
   processing(agent: AgentDTO): Promise<boolean | null>;
   providerUnavailableUntil(provider: Provider): number | null;
+  providerCapError(runId: string, provider: Provider): string | null;
   quotaBackoffMinutes(): number;
   requestReview(runId: string, lead: AgentDTO, workerId: string, focus: string | null,
     override: Provider | null, auto: boolean): Promise<string>;
@@ -224,11 +226,11 @@ export class TurnService {
           }
         },
         (event) => {
-          // The last usage event of the turn wins (Claude: latest context snapshot; Codex: the turn's one bill).
+          // Merge ACP context snapshots with its bill; a post-settle snapshot must not erase a billed turn.
           const usage = extractUsage(event, agent.provider);
           if (usage) {
-            lastUsage = usage;
-            if (turnId !== null) store.setTurnUsage(turnId, usage);
+            lastUsage = mergeUsage(lastUsage, usage);
+            if (turnId !== null) store.setTurnUsage(turnId, lastUsage);
           }
           const text = describeEvent(event);
           if (!text) return;
@@ -278,9 +280,11 @@ export class TurnService {
         const usableReset = quota?.resetAt && quota.resetAt > this.context.now() && quota.resetAt - this.context.now() <= MAX_PAUSE_MS;
         const unavailableUntil = usableReset ? quota!.resetAt! : this.context.now() + this.context.quotaBackoffMinutes() * 60_000;
         if (quota) this.context.markReviewProviderUnavailable(agent.provider, unavailableUntil);
-        const next = agent.provider === 'claude' ? 'codex' : 'claude';
-        const nextAvailable = this.context.providerUnavailableUntil(next) === null
-          && !store.agents(agent.runId).some((x) => x.provider === next && x.status === 'paused');
+        const next = SUPPORTED_PROVIDERS.find((candidate) => candidate !== agent.provider
+          && this.context.providerUnavailableUntil(candidate) === null
+          && !store.agents(agent.runId).some((x) => x.provider === candidate && x.status === 'paused')
+          && this.context.providerCapError(agent.runId, candidate) === null);
+        const nextAvailable = next !== undefined;
         store.transaction(() => {
           store.decideReview(failedReview.id, 'failed', null, []);
           store.updateAgent(agent.id, { status: 'ended', lastError: res.error });
@@ -288,7 +292,7 @@ export class TurnService {
           store.addEvent(agent.runId, agent.id, 'agent_ended', { by: 'review protocol', review: failedReview.id, failed: true });
           store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
             `Review round ${failedReview.round} for ${failedReview.subjectWorker} failed${quota ? ` because ${agent.provider} hit a provider limit; ${agent.provider} is unavailable until ${formatUtc(unavailableUntil)}` : ''}: ${res.error}. `
-            + `${nextAvailable ? `The next request_review will use ${next}.` : `Fallback ${next} is also unavailable; wait before retrying.`}`);
+            + `${nextAvailable ? `The next request_review can use ${next}.` : 'No fallback provider is currently enabled and available; wait or change provider settings before retrying.'}`);
         });
         this.context.kick();
         return false;

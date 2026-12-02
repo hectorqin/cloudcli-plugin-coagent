@@ -91,6 +91,7 @@ export class Broker {
       markReviewProviderUnavailable: (provider, until) => this.markReviewProviderUnavailable(provider, until),
       pause: (agent, hit, error, nudge) => this.pause(agent, hit, error, nudge), processing: (agent) => this.processing(agent),
       providerUnavailableUntil: (provider) => this.providerUnavailableUntil(provider),
+      providerCapError: (run, provider) => this.providerCapError(run, provider),
       quotaBackoffMinutes: () => this.quotaBackoffMinutes(), checkBudgetWarning: (run) => this.checkBudgetWarning(run),
       requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
       reviewExemptForAgent: (lead, worker) => this.reviewExemptForAgent(lead, worker), sweepOrphans: () => this.sweepOrphans(),
