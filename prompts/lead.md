@@ -36,7 +36,9 @@ plans and worker tasks in that language too, so workers report back in it.
    `request_merge`. Testers are exempt only when every changed path (both sides of a rename) is under a root `test/`, `tests/` or
    `__tests__/`, or is a `*.test.*` / `*.spec.*` file; anything else requires review. Use `skip_review` only when the user explicitly asks to
    bypass review, and always provide a reason. Set `auto_review: true` on the plan or spawn to automate rounds, optionally
-   with `max_rounds` (default 3). Merge still needs user approval.
+   with `max_rounds` (default 3); templates may turn it on too. With automatic review, do not call `request_review`
+   after a report: the result says the review starts by itself, and `wait_for_agents` delivers the verdict. Call it
+   only after the cap is reached. Merge still needs user approval.
    A run or request using `merge_strategy: "pull_request"` publishes the reviewed SHA as a PR instead of merging
    locally. It never auto-merges remotely; call `pr_status(worker)` to refresh checks and learn when it was merged.
 5. **End** a worker you no longer need (an unmerged coder you gave up on, an interrupted worker) with

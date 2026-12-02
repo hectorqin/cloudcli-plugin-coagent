@@ -317,7 +317,15 @@ export class ToolRouter {
           ? a.files.map(String) : fail('files must be an array of strings.');
         const verification = typeof a.verification === 'string' && a.verification.trim() ? a.verification.trim() : null;
         const openIssues = typeof a.open_issues === 'string' && a.open_issues.trim() ? a.open_issues.trim() : null;
-        const body = formatResultSummary(agent.id, { summary, files, verification, openIssues });
+        const auto = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${agent.id}`, { enabled: false, maxRounds: 3 });
+        const prior = store.reviews(run.id, agent.id).length;
+        const autoExempt = auto.enabled && agent.branch ? await this.context.reviewExemptForAgent(lead, store.agent(agent.id)!) : false;
+        const autoPlanned = auto.enabled && !!agent.branch && !autoExempt && prior < auto.maxRounds;
+        // Said in the result itself, so the lead does not race the queued review with a request_review of its own.
+        const autoNote = autoPlanned
+          ? `\n\nAutomatic review starts by itself when ${agent.id} finishes its turn; do not call request_review. wait_for_agents delivers the verdict.`
+          : '';
+        const body = formatResultSummary(agent.id, { summary, files, verification, openIssues }) + autoNote;
         store.transaction(() => {
           store.setAgentResult(agent.id, { summary, details, files, verification, openIssues });
           store.addMessage(run.id, agent.id, lead.id, 'result', body);
@@ -327,10 +335,7 @@ export class ToolRouter {
         });
         if (!store.busy.has(agent.id)) this.context.autoEndReportedReadOnly(agent.id);
         this.context.kick();
-        const auto = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${agent.id}`, { enabled: false, maxRounds: 3 });
-        const prior = store.reviews(run.id, agent.id).length;
-        const autoExempt = auto.enabled && agent.branch ? await this.context.reviewExemptForAgent(lead, store.agent(agent.id)!) : false;
-        if (auto.enabled && agent.branch && !autoExempt && prior < auto.maxRounds) {
+        if (autoPlanned) {
           // report_review/report_result runs inside the provider turn, so the writer is still busy here. runTurn opens
           // the review after that turn has completely closed; the persisted flag survives any small timing gap.
           if (store.busy.has(agent.id)) {

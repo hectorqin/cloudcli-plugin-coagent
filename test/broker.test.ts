@@ -2865,6 +2865,34 @@ describe('first-class review protocol', () => {
     expect(isTestPath('src/test.ts')).toBe(false);
   });
 
+  it('tells the lead an automatic review is queued and answers a manual request for it without an error', async () => {
+    await startApprovedRun();
+    const made = await call('spawn_agent', { role: 'coder', task: 'auto writer', auto_review: true });
+    const writer = store.agent(made.text.match(/Spawned (\S+)/)![1])!;
+    fs.writeFileSync(path.join(writer.worktreePath!, 'reviewed.txt'), 'review me\n');
+    // report_result runs inside the writer's own turn, so it is still busy when the lead hears about it.
+    store.busy.add(writer.id);
+    await call('report_result', { summary: 'queued result' }, workerCaller(writer.providerSessionId!, writer.provider));
+    const leadId = store.run(writer.runId)!.leadAgentId;
+    const result = store.messages(writer.runId).findLast((m) => m.to === leadId && m.kind === 'result')!;
+    expect(result.body).toMatch(/Automatic review starts by itself when coder-\S+ finishes its turn; do not call request_review/);
+
+    const queued = await call('request_review', { worker: writer.id });
+    expect(queued.ok, queued.text).toBe(true);
+    expect(queued.text).toMatch(/already queued[\s\S]*wait_for_agents/);
+    expect(store.reviews(writer.runId, writer.id)).toHaveLength(0);
+  });
+
+  it('answers a manual request for a review that is already running without an error', async () => {
+    const w = await reportedCoder({ auto_review: true });
+    const running = store.latestReview(w.runId, w.id)!;
+    expect(running.status).toBe('running');
+    const again = await call('request_review', { worker: w.id });
+    expect(again.ok, again.text).toBe(true);
+    expect(again.text).toMatch(new RegExp(`round 1 .*already running.*${running.reviewerAgent}[\\s\\S]*wait_for_agents`));
+    expect(store.reviews(w.runId, w.id)).toHaveLength(1);
+  });
+
   it('keeps a non-busy report when automatic review cannot start', async () => {
     await startApprovedRun();
     const made = await call('spawn_agent', { role: 'coder', task: 'auto writer', auto_review: true });

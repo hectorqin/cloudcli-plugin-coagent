@@ -85,7 +85,13 @@ export class ReviewService {
       const worktreePath = subject.worktreePath!;
       const branch = subject.branch!;
       if (subject.status !== 'reported') fail(`${wid} must report_result before review (status: ${subject.status}).`);
-      if (this.context.workerInFlight(wid)) fail(`${wid} is still busy; wait for it to finish before review.`);
+      if (this.context.workerInFlight(wid)) {
+        // An automatic review already waits for this turn to close: asking again is not an error.
+        if (!automatic && store.getJson(`autoReviewPending:${wid}`, false)) {
+          return `Automatic review for ${wid} is already queued; it starts when ${wid} finishes its turn. Call wait_for_agents for the verdict.`;
+        }
+        fail(`${wid} is still busy; wait for it to finish before review.`);
+      }
       let active = store.latestReview(runId, wid);
       if (active && (active.status === 'pending' || active.status === 'running')) {
         const reviewer = active.reviewerAgent ? store.agent(active.reviewerAgent) : null;
@@ -93,6 +99,9 @@ export class ReviewService {
           store.decideReview(active.id, 'failed', null, []);
           store.addMessage(runId, null, lead.id, 'system', `Review round ${active.round} for ${wid} was marked failed because its reviewer is ${reviewer?.status ?? 'gone'}; opening a replacement round.`);
           active = store.latestReview(runId, wid);
+        } else if (!automatic) {
+          return `Review round ${active.round} for ${wid} is already ${active.status} (${active.reviewerAgent ?? 'reviewer'}); `
+            + `call wait_for_agents for its verdict. To replace it instead, end_agent ${active.reviewerAgent ?? 'the reviewer'} and request again.`;
         } else {
           fail(`Review round ${active.round} for ${wid} is already ${active.status}. Use end_agent ${active.reviewerAgent ?? 'reviewer'} to replace it.`);
         }
