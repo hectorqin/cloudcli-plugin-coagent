@@ -2,7 +2,7 @@
 import type { AgentDTO, EventDTO, GateDTO, MessageDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
-import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageHtml, runUsageText } from './usage.js';
+import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageText } from './usage.js';
 import { controlsLocked, runPhase, runPhaseBadge } from './runPhase.js';
 import { cleanupTarget, recordedCleanupFailure, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
 import { utcClock } from './clock.js';
@@ -63,6 +63,19 @@ const CSS = `
 .ca textarea{min-height:52px;resize:vertical}
 .ca .err{color:var(--bad)}
 .ca .top{position:sticky;top:0;z-index:3;background:var(--bg);border-bottom:1px solid var(--line)}
+.ca .global-bar,.ca .run-bar{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 16px;min-width:0}
+.ca .global-title,.ca .run-identity,.ca .run-actions{display:flex;align-items:center;gap:7px;flex-wrap:wrap;min-width:0}
+.ca .global-title{flex:1 1 auto}.ca .global-title h2{flex:none}
+.ca .menu{position:relative;flex:none}.ca .menu>summary{list-style:none;border:1px solid var(--line);border-radius:6px;padding:3px 10px;background:var(--bg);color:var(--fg);white-space:nowrap}
+.ca .menu>summary::-webkit-details-marker{display:none}.ca .menu[open]>summary{border-color:var(--accent)}
+.ca .menu-panel{position:absolute;right:0;top:calc(100% + 5px);z-index:5;width:max-content;max-width:min(360px,calc(100vw - 24px));padding:10px;background:var(--card);border:1px solid var(--line);border-radius:8px;box-shadow:0 8px 24px rgba(0,0,0,.18)}
+.ca .menu-panel .row+.row{margin-top:7px}.ca .registration-detail{overflow-wrap:anywhere;max-width:330px}
+.ca .run-bar{border-top:1px solid var(--line);align-items:flex-start}.ca .run-identity{flex:1 1 440px}.ca .run-actions{justify-content:flex-end;flex:0 1 auto}
+.ca .run-switch{display:flex;align-items:center;gap:4px;flex-wrap:wrap;min-width:0}.ca .run-switch select{min-width:150px;max-width:260px;width:100%;padding:3px 7px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--fg)}
+.ca .run-meta{display:flex;gap:5px 14px;align-items:center;flex-wrap:wrap;padding:0 16px 8px;color:var(--muted);font-size:11px;min-width:0}
+.ca .run-budget{padding:0 16px 5px}
+.ca .meta-item{display:flex;gap:4px;min-width:0}.ca .meta-item b{color:var(--fg);font-weight:500}.ca .meta-path{flex:1 1 260px}.ca .meta-path b{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;min-width:0}
+.ca .cleanup-menu .menu-panel{min-width:260px}.ca .cleanup-menu .menu-panel>.row{align-items:flex-start}
 .ca .pending{display:flex;gap:8px;align-items:center;padding:6px 16px;background:color-mix(in srgb,var(--warn) 14%,var(--bg));border-top:1px solid var(--line)}
 .ca .scroll{overflow-x:auto;flex:1}
 .ca .lanes{display:flex;position:sticky;top:0;z-index:2;background:var(--bg);border-bottom:1px solid var(--line)}
@@ -80,6 +93,11 @@ const CSS = `
 .ca .spin{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--warn);animation:ca-p 1s infinite}
 @keyframes ca-p{50%{opacity:.25}}
 .ca .pulse{animation:ca-p 1.2s infinite}
+@media(max-width:600px){
+  .ca .global-bar,.ca .run-bar{padding:8px 10px;align-items:flex-start}.ca .global-title{padding-top:2px}.ca .run-identity,.ca .run-actions{flex-basis:100%;justify-content:flex-start}
+  .ca .run-bar{flex-wrap:wrap}.ca .run-meta{padding:0 10px 8px}.ca .run-budget{padding-left:10px;padding-right:10px}.ca .meta-path{flex-basis:100%}.ca .menu-panel{position:fixed;right:10px;top:auto;margin-top:5px}
+  .ca .pending{padding:6px 10px;flex-wrap:wrap}.ca .pending .grow{flex-basis:260px}
+}
 `;
 
 const toneColor = (t: Tone) => ({ neutral: 'var(--fg)', ok: 'var(--ok)', accent: 'var(--accent)', warn: 'var(--warn)', error: 'var(--bad)', muted: 'var(--muted)' })[t];
@@ -111,6 +129,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const moreOlderMessages = new Map<string, boolean>();
   const moreOlderEvents = new Map<string, boolean>();
   let endPanelRun: string | null = null;
+  /** Lightweight header menus the user opened: kept open across polling and action redraws. */
+  const openMenus = new Set<string>();
   /** Gate diffs the user opened: kept open across re-renders (the diff itself is cached by diffView). */
   const openDiffs = new Set<number>();
   const notificationDeduper = new NotificationDeduper();
@@ -303,6 +323,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       if (host && !host.dataset.failed && el.dataset.theme === theme) mounted.set(Number(el.dataset.diff), host);
     }
     root.innerHTML = view();
+    for (const el of root.querySelectorAll<HTMLDetailsElement>('details[data-menu]')) {
+      if (openMenus.has(el.dataset.menu!)) el.open = true;
+    }
     for (const el of root.querySelectorAll<HTMLTextAreaElement | HTMLInputElement>('[data-draft]')) {
       el.value = drafts.get(el.dataset.draft!) ?? '';
       el.addEventListener('input', () => drafts.set(el.dataset.draft!, el.value));
@@ -336,15 +359,24 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     return state.current ? runView(state.current, errHtml) : runsView(errHtml);
   }
 
-  function header(extra = '') {
-    const reg = Object.entries(state!.setup.registration).map(([k, v]) => `${esc(k)} ${esc(v)}`).join(' · ') || 'pending';
+  function header() {
+    const registration = Object.entries(state!.setup.registration);
+    const regText = registration.map(([k, v]) => `${k} ${v}`).join(' · ') || 'pending';
+    const registered = (entries: [string, string][]) => entries.length > 0 && entries.every(([, value]) => value === 'registered');
+    const mcpOk = registered(registration.filter(([key]) => !key.includes('skill')));
+    const skillsOk = registered(registration.filter(([key]) => key.includes('skill')));
+    const registrationOk = mcpOk && skillsOk && state!.setup.autoRegister;
     const counts = notificationCounts(state!.current);
     const attention = `${counts.pendingGates ? `<span class="badge b-pending" data-badge="gates">${counts.pendingGates} pending</span>` : ''}
       ${counts.attentionAgents ? `<span class="badge b-error" data-badge="agents">${counts.attentionAgents} paused/error</span>` : ''}`;
-    return `<div class="row pad" style="padding-bottom:8px"><div class="grow"><h2>CoAgent ${attention}</h2><div class="sub">MCP + skill: ${reg} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}</div></div>
-      <label class="sub"><input style="width:auto" type="checkbox" data-act="notifications"${notificationsEnabled ? ' checked' : ''}> Browser notifications</label>
-      <button data-act="register">Register MCP + skill</button><button class="danger" data-act="unregister">Unregister MCP + skill</button>
-      <button data-act="diagnostics">${diagnosticsOpen ? 'Hide diagnostics' : 'Diagnostics'}</button>${extra}</div>${diagnosticsView()}`;
+    return `<div class="global-bar"><div class="global-title"><h2>CoAgent</h2>
+      <span class="badge ${registrationOk ? 't-ok' : 't-warn'}" title="${esc(`MCP + skill: ${regText} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}`)}">MCP ${mcpOk ? '✓' : '!'} · skills ${skillsOk ? '✓' : '!'}</span>${attention}</div>
+      <details class="menu settings-menu" data-menu="settings"><summary>Settings</summary><div class="menu-panel">
+        <div class="registration-detail sub">MCP + skill: ${esc(regText)} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}</div>
+        <div class="row"><label class="sub"><input style="width:auto" type="checkbox" data-act="notifications"${notificationsEnabled ? ' checked' : ''}> Browser notifications</label></div>
+        <div class="row"><button data-act="register">Register MCP + skill</button><button class="danger" data-act="unregister">Unregister MCP + skill</button>
+          <button data-act="diagnostics">${diagnosticsOpen ? 'Hide diagnostics' : 'Diagnostics'}</button></div>
+      </div></details></div>${diagnosticsView()}`;
   }
 
   function diagnosticsView() {
@@ -402,17 +434,22 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ? [{ agent, failure: { kind: target.kind, target: target.value, action, error: result.slice('Error:'.length).trim() } }] : [];
     });
     const repo = d.run.projectPath.split('/').filter(Boolean).at(-1) ?? 'repo';
-    const endedActions = ended ? `<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${isLead ? `${!d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>`}${archivable.length ? `<button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button>` : ''}
-      ${uncleanedTargets.length && !archivable.length ? `<span class="sub">Archive worker projects/sessions from the sidebar (${esc(repo)} → worktrees)</span>` : ''}
-      ${cleanupResults.get('archive-all') ? `<span class="sub">${esc(cleanupResults.get('archive-all'))}</span>` : ''}
-      ${failedCleanups.map(({ agent, failure }) => {
+    const endedActions = ended ? `<button data-act="download-report" data-id="${esc(d.run.id)}">Download report</button>${isLead
+      ? !d.run.archived ? `<button class="primary" data-act="archive-run" data-id="${esc(d.run.id)}">Archive run</button>` : `<button data-act="unarchive-run" data-id="${esc(d.run.id)}">Unarchive</button>` : ''}` : '';
+    const cleanupFailures = failedCleanups.map(({ agent, failure }) => {
         const supported = failure.action === 'archive'
           ? failure.kind === 'project' ? !!api.archiveProject : !!api.archiveSession
           : failure.kind === 'project' ? !!api.deleteProject : !!api.deleteSession;
-        return `<span class="sub err">${esc(agent.id)}: ${esc(failure.error)}</span>${supported
-          ? `<button data-act="${failure.action === 'delete' ? 'delete-project' : 'archive'}" data-id="${esc(agent.id)}">Retry</button>` : ''}`;
-      }).join('')}` : ''}` : '';
-    const branchAction = isLead && writerCount ? `<button data-act="delete-branches"${cleanupPending.has('branches') ? ' disabled' : ''}>Delete merged branches</button>${cleanupResults.get('branches') ? `<span class="sub">${esc(cleanupResults.get('branches'))}</span>` : ''}` : '';
+        return `<div class="row"><span class="grow sub err">${esc(agent.id)}: ${esc(failure.error)}</span>${supported
+          ? `<button data-act="${failure.action === 'delete' ? 'delete-project' : 'archive'}" data-id="${esc(agent.id)}">Retry</button>` : ''}</div>`;
+      }).join('');
+    const cleanupBody = `${ended && archivable.length ? `<div class="row"><button class="primary" data-act="archive-all"${cleanupPending.has('archive-all') ? ' disabled' : ''}>Archive all worker sessions</button></div>` : ''}
+      ${ended && uncleanedTargets.length && !archivable.length ? `<div class="sub">Archive worker projects/sessions from the sidebar (${esc(repo)} → worktrees)</div>` : ''}
+      ${cleanupResults.get('archive-all') ? `<div class="sub">${esc(cleanupResults.get('archive-all'))}</div>` : ''}
+      ${isLead && writerCount ? `<div class="row"><button data-act="delete-branches"${cleanupPending.has('branches') ? ' disabled' : ''}>Delete merged branches</button></div>` : ''}
+      ${cleanupResults.get('branches') ? `<div class="sub">${esc(cleanupResults.get('branches'))}</div>` : ''}${cleanupFailures}`;
+    const cleanupMenu = isLead && (archivable.length || writerCount || uncleanedTargets.length || cleanupResults.has('archive-all') || cleanupResults.has('branches') || failedCleanups.length)
+      ? `<details class="menu cleanup-menu" data-menu="cleanup"><summary>Cleanup</summary><div class="menu-panel">${cleanupBody}</div></details>` : '';
     const afterEnd = { ...d, run: { ...d.run, status: 'ended' as const } };
     const endArchivable = afterEnd.agents.some((a) => {
       const target = cleanupTarget(a, afterEnd);
@@ -436,14 +473,25 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${writerCount ? '<label><input style="width:auto" type="checkbox" data-end-option="branches"> Delete merged branches (safe only)</label>' : ''}
       <div class="row" style="margin-top:8px"><button class="danger" data-act="confirm-end" data-id="${esc(d.run.id)}">End run</button><button data-act="cancel-end">Cancel</button></div></div>` : '';
     const sessionRuns = state!.sessionRuns ?? [];
-    const runSwitcher = sessionRuns.length > 1 ? `<div class="row" style="padding:0 16px 8px"><span class="sub">Session runs:</span>${sessionRuns.map((run) =>
-      `<button data-act="open-run" data-id="${esc(run.id)}"${run.id === d.run.id ? ' disabled' : ''}>${esc(run.id)} · Phase ${esc(run.phase)} · ${esc(run.status)}${run.archived ? ' · archived' : ''}</button>`).join('')}</div>` : '';
-    const top = `<div class="top">${header(`<button data-act="back">All runs</button>
-        ${ended ? `<span class="badge">ended</span>${endedActions}`
-          : ending ? `${runPhaseBadge(d.run)}<span class="sub">The run is being ended; approvals and messages are disabled.</span>`
-            : `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>`}${branchAction}`)}
-      <div class="sub" style="padding:0 16px 8px"><span class="badge">Phase ${phaseNumber}</span> Run <b>${esc(d.run.id)}</b>${d.run.parentRunId ? ` · parent: <b>${esc(d.run.parentRunId)}</b>` : ''}${d.run.template ? ` · template: <b>${esc(d.run.template)}</b>` : ''} · ${esc(d.run.projectPath)} · merge strategy: <b>${esc(d.run.mergeStrategy ?? 'local')}</b> · caps: <b>${esc(capText(d.run.providerCaps))}</b> · auto-handoff: <b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b>${runUsageHtml(d.run.usage)}${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>
-      ${runSwitcher}
+    const runSwitcher = sessionRuns.length > 1 ? sessionRuns.length < 4
+      ? `<div class="run-switch" data-run-switch="segments"><span class="sub">Session runs:</span>${sessionRuns.map((run) =>
+        `<button data-act="open-run" data-id="${esc(run.id)}" title="${esc(`Phase ${run.phase} · ${run.status}${run.archived ? ' · archived' : ''}`)}"${run.id === d.run.id ? ' disabled' : ''}>${esc(run.id)}${run.archived ? ' · archived' : ''}</button>`).join('')}</div>`
+      : `<label class="run-switch sub" data-run-switch="select">Session runs: <select data-act="open-run">${sessionRuns.map((run) =>
+        `<option value="${esc(run.id)}"${run.id === d.run.id ? ' selected' : ''}>${esc(run.id)} · Phase ${esc(run.phase)} · ${esc(run.status)}${run.archived ? ' · archived' : ''}</option>`).join('')}</select></label>` : '';
+    const runStatus = ended ? '<span class="badge">ended</span>' : runPhaseBadge(d.run);
+    const activeActions = ending ? '<span class="sub">The run is being ended; approvals and messages are disabled.</span>'
+      : !ended && isLead ? `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>` : '';
+    const top = `<div class="top">${header()}
+      <div class="run-bar"><div class="run-identity">${runSwitcher}<button data-act="back">All runs</button><b>${esc(d.run.id)}</b><span class="badge">Phase ${phaseNumber}</span>${runStatus}${d.run.archived ? '<span class="badge">archived</span>' : ''}</div>
+        <div class="run-actions">${endedActions}${activeActions}${cleanupMenu}</div></div>
+      <div class="run-meta">
+        <span class="meta-item meta-path"><span>path:</span><b title="${esc(d.run.projectPath)}">${esc(d.run.projectPath)}</b></span>
+        <span class="meta-item"><span>merge:</span><b>${esc(d.run.mergeStrategy ?? 'local')}</b></span>
+        <span class="meta-item"><span>caps:</span><b>${esc(capText(d.run.providerCaps))}</b></span>
+        <span class="meta-item"><span>auto-handoff:</span><b>${esc(d.run.autoHandoffAfterMinutes == null ? 'off' : `${d.run.autoHandoffAfterMinutes}m`)}</b></span>
+        ${d.run.parentRunId ? `<span class="meta-item"><span>parent:</span><b>${esc(d.run.parentRunId)}</b></span>` : ''}${d.run.template ? `<span class="meta-item"><span>template:</span><b>${esc(d.run.template)}</b></span>` : ''}
+        ${d.run.usage ? `<span class="meta-item"><span>usage:</span><b>${esc(runUsageText(d.run.usage))}</b></span>` : ''}
+      </div>${d.run.usage && d.run.budgetTokens != null ? `<div class="run-budget">${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>` : ''}
       ${templateSummary}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
@@ -718,15 +766,15 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   }
 
   async function archiveAll(d: RunDetailDTO) {
-    if (!api.archiveProject || cleanupPending.has('archive-all')) return;
-    cleanupPending.add('archive-all');
-    cleanupResults.set('archive-all', 'Archiving worker sessions…');
-    render();
     const targets = d.agents.filter((a) => {
       const target = cleanupTarget(a, d);
       const supported = target?.kind === 'project' ? !!api.archiveProject : target?.kind === 'session' ? !!api.archiveSession : false;
       return supported && !recordedCleanupStatus(a, d) && !['Archived', 'Deleted'].includes(cleanupResults.get(a.id) ?? '');
     });
+    if (!targets.length || cleanupPending.has('archive-all')) return;
+    cleanupPending.add('archive-all');
+    cleanupResults.set('archive-all', 'Archiving worker sessions…');
+    render();
     const outcomes = await Promise.all(targets.map((a) => cleanWorkspace(a, 'archive', d)));
     const ok = outcomes.filter(Boolean).length;
     const failed = targets.filter((_, index) => !outcomes[index]).map((agent) => agent.id);
@@ -746,6 +794,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const onClick = (ev: Event) => {
     const el = (ev.target as Element).closest<HTMLElement | SVGElement>('[data-act]');
     if (!el || !root.contains(el)) return;
+    if (el instanceof HTMLSelectElement) return;
     const ds = (el as HTMLElement).dataset;
     const id = ds.id ?? '';
     switch (ds.act) {
@@ -938,6 +987,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   root.addEventListener('click', onClick);
   const onFilter = (ev: Event) => {
     const el = ev.target as HTMLInputElement | HTMLSelectElement;
+    if (ev.type === 'change' && el instanceof HTMLSelectElement && el.dataset.act === 'open-run') {
+      selectedRun = el.value; allRuns = false; selected = null; firstPaint = true; notificationDeduper.reset(); el.blur(); void refresh(true);
+      return;
+    }
     const filter = el.dataset.filter as 'provider' | 'role' | 'text' | undefined;
     if (!filter) return;
     filters[filter] = el.value;
@@ -952,6 +1005,11 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   root.addEventListener('input', onFilter);
   const onToggle = (ev: Event) => {
     const el = ev.target as HTMLDetailsElement;
+    if (el.matches('details[data-menu]')) {
+      const key = el.dataset.menu!;
+      if (el.open) openMenus.add(key); else openMenus.delete(key);
+      return;
+    }
     if (!el.matches('details[data-diff]')) return;
     const id = Number(el.dataset.diff);
     if (!el.open) { openDiffs.delete(id); return; }
