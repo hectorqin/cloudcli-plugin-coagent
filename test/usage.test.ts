@@ -83,7 +83,7 @@ describe('usage extraction from the SSE stream', () => {
 
   it('Antigravity: context snapshots around a bill update occupancy without replacing the summable bill', () => {
     const events = [antigravityContext(40_000, 1_048_576), antigravityBudget(12_000, 700),
-      antigravityContext(45_000, 1_048_576)];
+      antigravityContext(45_000, 0)]; // missing ACP size still produces total=0, but is not a bill
     let merged: TurnUsage | null = null;
     for (const event of events) merged = mergeUsage(merged, extractUsage(event)!);
     expect(merged).toMatchObject({ kind: 'turn', contextTokens: 45_000, contextWindow: 1_048_576,
@@ -100,6 +100,14 @@ describe('usage extraction from the SSE stream', () => {
       expect(store.runUsage('r')).toMatchObject({ inputTokens: 12_000, outputTokens: 700 });
       expect(store.agentUsage('lead')).toMatchObject({ lastContextTokens: 45_000, contextWindow: 1_048_576 });
     } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('mergeUsage defensively preserves a bill when a later turn-shaped event has no billing fields', () => {
+    const bill = extractUsage(antigravityBudget(900, 50))!;
+    expect(mergeUsage(bill, { kind: 'turn', contextTokens: 123, contextWindow: null, inputTokens: null,
+      outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null })).toMatchObject({
+      kind: 'turn', inputTokens: 900, outputTokens: 50, contextTokens: 123,
+    });
   });
 
   it('ignores other events, malformed budgets and unknown providers; falls back to the agent provider', () => {

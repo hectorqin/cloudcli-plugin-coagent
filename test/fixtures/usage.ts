@@ -25,7 +25,7 @@ export const antigravityBudget = (input: number, output: number) => ({
 });
 export const antigravityContext = (used: number, size: number) => ({
   kind: 'status', text: 'token_budget', provider: 'antigravity', sessionId: 'conversation-agy', id: `status_ctx${used}`,
-  tokenBudget: { used, total: size, inputTokens: used, outputTokens: 0 },
+  tokenBudget: { used, total: size },
 });
 
 export const assistantText = (provider: 'claude' | 'codex', content: string) => ({

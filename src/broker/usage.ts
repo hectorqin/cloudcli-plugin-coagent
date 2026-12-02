@@ -36,10 +36,10 @@
  *  - Hence for Codex the context window and its occupancy are unknown, and are recorded as null.
  *
  * Antigravity ACP:
- *  - `usage_update` is context occupancy (`used` / `size`) and CloudCLI normalizes it with total=size>0. It is a
- *    snapshot, never a bill.
- *  - `session/prompt` returns one per-turn bill; CloudCLI normalizes it with total=0. Only this input/output pair is
- *    summable. A later post-settle `usage_update` may update occupancy but must not erase that bill.
+ *  - `usage_update` is context occupancy (`used` / optional `size`) and has no input/output billing fields. It is a
+ *    snapshot, even when a missing size makes total=0.
+ *  - `session/prompt` returns one per-turn bill carrying inputTokens/outputTokens. Only that pair is summable. A later
+ *    post-settle `usage_update` may update occupancy but must not erase the bill.
  */
 import type { Provider } from '../shared/protocol.js';
 
@@ -78,18 +78,20 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
     };
   }
   if (provider === 'antigravity') {
-    // ACP usage_update is a context snapshot (total = context size). Only session/prompt's final total=0 event is
-    // a per-turn bill. Missing/unknown total is treated conservatively as a snapshot so it is never summed.
+    // ACP usage_update has no billing fields, and size may be absent (total=0). A real session/prompt bill is the
+    // only Antigravity event carrying inputTokens/outputTokens, irrespective of total.
     const total = num(budget.total);
-    if (total !== 0) {
+    const inputTokens = num(budget.inputTokens);
+    const outputTokens = num(budget.outputTokens);
+    if (inputTokens === null && outputTokens === null) {
       return {
-        kind: 'context', contextTokens: num(budget.used) ?? num(budget.inputTokens), contextWindow: total,
+        kind: 'context', contextTokens: num(budget.used), contextWindow: total || null,
         inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null,
       };
     }
     return {
       kind: 'turn', contextTokens: null, contextWindow: null,
-      inputTokens: num(budget.inputTokens), outputTokens: num(budget.outputTokens),
+      inputTokens, outputTokens,
       cacheReadTokens: num(budget.cacheReadTokens), cacheCreationTokens: num(budget.cacheCreationTokens),
     };
   }
@@ -109,6 +111,10 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
 
 /** A late ACP context snapshot updates occupancy without erasing the turn bill already observed. */
 export function mergeUsage(previous: TurnUsage | null, next: TurnUsage): TurnUsage {
+  // Defense in depth for malformed/older ACP normalizers: a turn-shaped event with no bill cannot erase a real bill.
+  if (next.kind === 'turn' && next.inputTokens === null && next.outputTokens === null) {
+    return previous ? mergeUsage(previous, { ...next, kind: 'context' }) : { ...next, kind: 'context' };
+  }
   if (!previous) return next;
   const bill = next.kind === 'turn' ? next : previous.kind === 'turn' ? previous : null;
   const context = next.kind === 'context' ? next : previous.kind === 'context' ? previous : null;

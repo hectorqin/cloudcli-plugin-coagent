@@ -292,7 +292,7 @@ export class TurnService {
           store.addEvent(agent.runId, agent.id, 'agent_ended', { by: 'review protocol', review: failedReview.id, failed: true });
           store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
             `Review round ${failedReview.round} for ${failedReview.subjectWorker} failed${quota ? ` because ${agent.provider} hit a provider limit; ${agent.provider} is unavailable until ${formatUtc(unavailableUntil)}` : ''}: ${res.error}. `
-            + `${nextAvailable ? `The next request_review can use ${next}.` : 'No fallback provider is currently enabled and available; wait or change provider settings before retrying.'}`);
+            + `${nextAvailable ? `Retry with request_review(provider: "${next}").` : 'No fallback provider is currently enabled and available; wait or change provider settings before retrying.'}`);
         });
         this.context.kick();
         return false;

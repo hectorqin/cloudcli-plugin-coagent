@@ -2823,6 +2823,8 @@ describe('first-class review protocol', () => {
     const failed = await requestAndReviewer(w);
     expect(store.latestReview(w.runId, w.id)!.status).toBe('failed');
     expect(store.agent(failed.reviewer.id)!.status).toBe('ended');
+    expect(store.messages(w.runId).findLast((message) => message.kind === 'system')?.body)
+      .toContain('Retry with request_review(provider: "claude")');
     const retry = await requestAndReviewer(w);
     expect(retry.reviewer.provider).toBe(w.provider);
     expect(retry.response.text).toMatch(/fell back/);
