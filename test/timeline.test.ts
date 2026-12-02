@@ -103,6 +103,15 @@ describe('buildTimeline', () => {
       .toMatchObject({ lane: 2, tone: 'error' });
   });
 
+  it('shows the Antigravity ToS warning event on its worker lane', () => {
+    const d = detail();
+    d.agents[1].provider = 'antigravity';
+    d.events.push({ id: 8, runId: 'r', agentId: 'coder-1', type: 'provider_warning',
+      data: { provider: 'antigravity', warning: 'risk' }, createdAt: t(8) });
+    expect(buildTimeline(d).rows.find((row) => row.kind === 'node' && row.label === 'antigravity ToS risk warning'))
+      .toMatchObject({ lane: 2, tone: 'warn' });
+  });
+
   it('filters both lanes and their messages/events before layout', () => {
     const d = detail();
     d.agents.push(agent('reviewer-x', 'reviewer'));

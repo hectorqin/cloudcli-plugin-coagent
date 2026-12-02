@@ -3,6 +3,8 @@
  * Real messages this was written against:
  *   Codex:  "You've hit your usage limit. To get more access now, send a request to your admin or try again at 7:13 PM."
  *   Claude: "Claude Code returned an error result: You've hit your 5-hour limit · resets 7:10pm (UTC)"
+ * Antigravity quota errors are not yet known; keep relying on the generic terminal-only classification until
+ * real examples are captured (TODO: docs/ANTIGRAVITY.md §7).
  */
 
 export const DEFAULT_QUOTA_BACKOFF_MINUTES = 30;

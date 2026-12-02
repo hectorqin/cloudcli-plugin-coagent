@@ -12,6 +12,7 @@ export const TOOL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 export interface RegistrationPaths {
   claudeJson: string;
   codexToml: string;
+  antigravityJson: string;
   claudeSkill: string;
   codexSkill: string;
   sourceSkill?: string;
@@ -19,12 +20,15 @@ export interface RegistrationPaths {
 const defaultPaths = (): RegistrationPaths => ({
   claudeJson: path.join(os.homedir(), '.claude.json'),
   codexToml: path.join(os.homedir(), '.codex', 'config.toml'),
+  antigravityJson: path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
   claudeSkill: path.join(os.homedir(), '.claude', 'skills', MCP_NAME),
   codexSkill: path.join(os.homedir(), '.agents', 'skills', MCP_NAME),
 });
 
 export const SKILL_MARKER = '.coagent-owned';
 const SKILL_MARKER_CONTENT = 'Managed by the CloudCLI CoAgent plugin.\n';
+export const ANTIGRAVITY_OWNER_ENV = 'COAGENT_MCP_OWNER';
+export const ANTIGRAVITY_OWNER = 'cloudcli-coagent';
 
 const tomlStr = (s: string) => JSON.stringify(s); // TOML basic strings share JSON's escaping for our inputs
 
@@ -53,6 +57,39 @@ export function upsertCodexToml(current: string, block: string): string | null {
 
 export function removeCodexSection(current: string): string | null {
   return SECTION_RE.test(current) ? current.replace(SECTION_RE, '') : null;
+}
+
+type JsonObject = Record<string, unknown>;
+const object = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);
+
+/** Gemini/Antigravity MCP JSON. A same-name user entry is never claimed or overwritten. */
+export function upsertAntigravityJson(current: string, node: string, shim: string): { text: string | null; status: string } {
+  const root = current.trim() ? JSON.parse(current) as unknown : {};
+  if (!object(root)) throw new Error('Antigravity MCP config root must be a JSON object');
+  const servers = root.mcpServers === undefined ? {} : root.mcpServers;
+  if (!object(servers)) throw new Error('Antigravity MCP config mcpServers must be a JSON object');
+  const existing = servers[MCP_NAME];
+  const owned = object(existing) && object(existing.env) && existing.env[ANTIGRAVITY_OWNER_ENV] === ANTIGRAVITY_OWNER;
+  if (existing !== undefined && !owned) return { text: null, status: 'skipped: user-managed entry' };
+  const entry = { command: node, args: [shim], env: { ...(owned ? existing.env as JsonObject : {}), [ANTIGRAVITY_OWNER_ENV]: ANTIGRAVITY_OWNER } };
+  if (owned && JSON.stringify(existing) === JSON.stringify(entry)) return { text: null, status: 'registered' };
+  const next = { ...root, mcpServers: { ...servers, [MCP_NAME]: entry } };
+  return { text: `${JSON.stringify(next, null, 2)}\n`, status: 'registered (updated)' };
+}
+
+export function removeAntigravityJson(current: string): { text: string | null; status: string } {
+  if (!current.trim()) return { text: null, status: 'removed' };
+  const root = JSON.parse(current) as unknown;
+  if (!object(root)) throw new Error('Antigravity MCP config root must be a JSON object');
+  const servers = root.mcpServers;
+  if (!object(servers) || servers[MCP_NAME] === undefined) return { text: null, status: 'removed' };
+  const entry = servers[MCP_NAME];
+  if (!object(entry) || !object(entry.env) || entry.env[ANTIGRAVITY_OWNER_ENV] !== ANTIGRAVITY_OWNER) {
+    return { text: null, status: 'skipped: user-managed entry' };
+  }
+  const nextServers = { ...servers };
+  delete nextServers[MCP_NAME];
+  return { text: `${JSON.stringify({ ...root, mcpServers: nextServers }, null, 2)}\n`, status: 'removed' };
 }
 
 function claudeEntryMatches(file: string, node: string, shim: string): boolean {
@@ -110,7 +147,7 @@ export function removeSkill(directory: string): string {
 }
 
 /**
- * Registers the shim as a user-level MCP server for Claude and Codex, idempotently.
+ * Registers the shim as a user-level MCP server for Claude, Codex and Antigravity, idempotently.
  * Claude's ~/.claude.json is rewritten by running Claude processes, so we go through `claude mcp` instead of editing it.
  */
 export async function ensureRegistered(shim: string, node = process.execPath, p = defaultPaths()): Promise<Record<string, string>> {
@@ -138,6 +175,14 @@ export async function ensureRegistered(shim: string, node = process.execPath, p 
   } catch (e) {
     status.codex = `failed: ${(e as Error).message.split('\n')[0]}`;
   }
+  try {
+    const current = fs.existsSync(p.antigravityJson) ? fs.readFileSync(p.antigravityJson, 'utf8') : '';
+    const next = upsertAntigravityJson(current, node, shim);
+    if (next.text !== null) writeAtomic(p.antigravityJson, next.text);
+    status.antigravity = next.status;
+  } catch (e) {
+    status.antigravity = `failed: ${(e as Error).message.split('\n')[0]}`;
+  }
   const sourceSkill = p.sourceSkill ?? skillSourcePath(shim);
   for (const [key, directory] of [['claude-skill', p.claudeSkill], ['codex-skill', p.codexSkill]] as const) {
     try { status[key] = installSkill(sourceSkill, directory); }
@@ -161,6 +206,14 @@ export async function unregister(p = defaultPaths()): Promise<Record<string, str
     status.codex = 'removed';
   } catch (e) {
     status.codex = `not removed: ${(e as Error).message.split('\n')[0]}`;
+  }
+  try {
+    const current = fs.existsSync(p.antigravityJson) ? fs.readFileSync(p.antigravityJson, 'utf8') : '';
+    const next = removeAntigravityJson(current);
+    if (next.text !== null) writeAtomic(p.antigravityJson, next.text);
+    status.antigravity = next.status;
+  } catch (e) {
+    status.antigravity = `not removed: ${(e as Error).message.split('\n')[0]}`;
   }
   for (const [key, directory] of [['claude-skill', p.claudeSkill], ['codex-skill', p.codexSkill]] as const) {
     try { status[key] = removeSkill(directory); }

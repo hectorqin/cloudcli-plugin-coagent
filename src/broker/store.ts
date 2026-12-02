@@ -4,7 +4,7 @@ import path from 'node:path';
 import type {
   AgentDTO, AgentStatus, DeliveryState, EventDTO, EventType, GateDTO, GateKind, GateStatus, MergeSnapshot,
   AgentUsageDTO, MergeSnapshotData, MessageDTO, PlanStatus, Provider, RunDTO, RunUsageDTO, TurnOutcome,
-  ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO,
+  ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO, PermissionMode,
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
@@ -260,6 +260,9 @@ const RUN_ARCHIVE_FRAGMENT: SchemaFragment = {
   },
   indexes: { runs_parent: 'CREATE INDEX IF NOT EXISTS runs_parent ON runs(parent_run_id)' },
 };
+const AGENT_CONFIG_FRAGMENT: SchemaFragment = {
+  table: 'agents', columns: { model: 'TEXT', permission_mode: 'TEXT', effort: 'TEXT' },
+};
 
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
@@ -368,7 +371,8 @@ function installLeaseGuards(db: DatabaseSync, owner: string) {
  *   repair list follow from `repair` automatically.
  * - Add the shape to test/migrations.test.ts (upgrade from N-1, idempotent, backup only on the version change).
  * - v8 = result details (A2), v9 = reviews (A3), v10 = PR merge strategy (C10), v11 = lease/operations (B9),
- *   v12 = selected plan template (C12), v13 = provider quotas and token budgets (C12), v14 = archive and phase chains.
+ *   v12 = selected plan template (C12), v13 = provider quotas and token budgets (C12), v14 = archive and phase chains,
+ *   v15 = per-worker provider configuration.
  *   Parallel branches must renumber
  *   their appended step when rebasing if another migration lands first.
  */
@@ -391,6 +395,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(12, 'plan template selected for a run', [RUN_TEMPLATE_FRAGMENT], 'runs'),
   fragmentStep(13, 'provider quotas and run token budgets', [QUOTA_BUDGET_FRAGMENT, PAUSED_AT_FRAGMENT], 'runs'),
   fragmentStep(14, 'run archive reports and phase chains', [RUN_ARCHIVE_FRAGMENT], 'runs'),
+  fragmentStep(15, 'per-worker provider configuration', [AGENT_CONFIG_FRAGMENT], 'agents'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -490,6 +495,9 @@ export interface NewAgent {
   worktreePath?: string | null;
   status: AgentStatus;
   task?: string | null;
+  model?: string | null;
+  permissionMode?: PermissionMode | null;
+  effort?: string | null;
 }
 
 /** Single source of truth for coagent state. Synchronous (node:sqlite), safe because the broker is one process. */
@@ -599,7 +607,7 @@ export class Store {
         'template', 'provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides',
         'archived', 'archived_at', 'report', 'parent_run_id'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
-        'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at'],
+        'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at', 'model', 'permission_mode', 'effort'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
         'delivery_state', 'attempts', 'lease_until'],
       gates: ['id', 'run_id', 'kind', 'status', 'created_at', 'worker_head', 'lead_head', 'merge_base',
@@ -852,9 +860,10 @@ export class Store {
   // ── agents ────────────────────────────────────────────────────────
   createAgent(a: NewAgent) {
     this.db.prepare(`INSERT INTO agents (id, run_id, role, provider, provider_session_id, app_session_id, cwd, branch,
-      worktree_path, status, task, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      worktree_path, status, task, model, permission_mode, effort, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       a.id, a.runId, a.role, a.provider, a.providerSessionId ?? null, a.appSessionId ?? null, a.cwd,
-      a.branch ?? null, a.worktreePath ?? null, a.status, a.task ?? null, this.ts());
+      a.branch ?? null, a.worktreePath ?? null, a.status, a.task ?? null, a.model ?? null, a.permissionMode ?? null,
+      a.effort ?? null, this.ts());
   }
   agent(id: string): AgentDTO | null {
     const r = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as Row | undefined;
@@ -1341,7 +1350,8 @@ export class Store {
       id: String(r.id), runId: String(r.run_id), role: String(r.role), provider: String(r.provider) as Provider,
       providerSessionId: s(r.provider_session_id), appSessionId: s(r.app_session_id), cwd: String(r.cwd),
       branch: s(r.branch), worktreePath: s(r.worktree_path), status: String(r.status) as AgentStatus,
-      task: s(r.task), result: s(r.result), resultFiles: parseStringArray(r.result_files),
+      task: s(r.task), model: s(r.model), permissionMode: s(r.permission_mode) as PermissionMode | null,
+      effort: s(r.effort), result: s(r.result), resultFiles: parseStringArray(r.result_files),
       resultVerification: s(r.result_verification), resultOpenIssues: s(r.result_open_issues), lastError: s(r.last_error),
       resumeAt: s(r.resume_at), pauseReason: s(r.pause_reason), pausedAt: s(r.paused_at), busy: this.busy.has(String(r.id)),
       activity: (this.activity.get(String(r.id)) ?? []).map(({ ts, text }) => ({ ts, text })),
@@ -1378,7 +1388,7 @@ function parseProviderCaps(value: unknown): Partial<Record<Provider, number>> {
       && typeof v === 'number' && Number.isInteger(v) && v >= 0)) as Partial<Record<Provider, number>>;
   } catch { return {}; }
 }
-const SUPPORTED_PROVIDER_KEYS = new Set<string>(['claude', 'codex']);
+const SUPPORTED_PROVIDER_KEYS = new Set<string>(['claude', 'codex', 'antigravity']);
 
 const emptyAgentUsage = (): AgentUsageDTO => ({
   turns: 0, totalMs: null, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null,

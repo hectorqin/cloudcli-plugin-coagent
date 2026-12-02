@@ -153,6 +153,9 @@ export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): T
       case 'resumed':
         row = { kind: 'node', ts: e.createdAt, lane, label: e.data.by === 'user' ? 'resumed by you' : 'auto-resumed', tone: 'accent', shape: 'dot', ref };
         break;
+      case 'provider_warning':
+        row = { kind: 'node', ts: e.createdAt, lane, label: `${String(e.data.provider ?? 'provider')} ToS risk warning`, tone: 'warn', shape: 'diamond', ref };
+        break;
       case 'resume_cancelled': row = { kind: 'node', ts: e.createdAt, lane, label: 'auto-resume cancelled', tone: 'muted', shape: 'dot', ref }; break;
       case 'workspace_archived': row = { kind: 'node', ts: e.createdAt, lane, label: 'workspace archived', tone: 'muted', shape: 'square', ref }; break;
       case 'workspace_deleted': row = { kind: 'node', ts: e.createdAt, lane, label: 'workspace deleted', tone: 'muted', shape: 'square', ref }; break;

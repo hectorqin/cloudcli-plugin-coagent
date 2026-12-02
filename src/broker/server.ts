@@ -94,6 +94,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     roleProviders: d.broker.roleProviders(), autoRegister: d.store.getJson('autoRegister', true),
     quotaBackoffMinutes: d.broker.quotaBackoffMinutes(),
     providerCaps: d.broker.providerCaps(),
+    providersEnabled: d.broker.providersEnabled(),
     reviewExemptRoles: d.broker.reviewExemptRoles(),
   });
 
@@ -173,6 +174,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
       if (typeof body.autoRegister === 'boolean') d.store.setJson('autoRegister', body.autoRegister);
       if (body.quotaBackoffMinutes !== undefined) d.broker.setQuotaBackoffMinutes(body.quotaBackoffMinutes);
       if (body.providerCaps !== undefined) d.broker.setProviderCaps(body.providerCaps);
+      if (body.providersEnabled !== undefined) d.broker.setProvidersEnabled(body.providersEnabled);
       if (body.reviewExemptRoles !== undefined) d.broker.setReviewExemptRoles(body.reviewExemptRoles);
       return config();
     }
@@ -433,7 +435,7 @@ export async function start() {
         ensureRegistered(shimPath).then((r) => { registration = r; writeLog('info', 'MCP and skill registration complete', { registration: r }); },
           (e) => writeLog('error', 'MCP and skill registration failed', { error: e }));
       } else registration = {
-        claude: 'auto-register disabled', codex: 'auto-register disabled',
+        claude: 'auto-register disabled', codex: 'auto-register disabled', antigravity: 'auto-register disabled',
         'claude-skill': 'auto-register disabled', 'codex-skill': 'auto-register disabled',
       };
       setInterval(() => { void broker.tick(); }, 3000).unref();

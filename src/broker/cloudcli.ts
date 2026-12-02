@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import type { Provider } from '../shared/protocol.js';
+import type { PermissionMode, Provider } from '../shared/protocol.js';
 import { PLUGIN_NAME } from './paths.js';
 
 export interface SessionInfo {
@@ -19,6 +19,9 @@ export interface SendInput {
   /** App or provider session id; omit to start a new session. */
   sessionId?: string | null;
   message: string;
+  model?: string | null;
+  permissionMode?: PermissionMode | null;
+  effort?: string | null;
   /**
    * Nests a NEW session under this parent (app or provider session id) in CloudCLI's sidebar. Only for a run that
    * creates its session (no `sessionId`), and only when `capabilities().childSessions` is true: hosts without child
@@ -159,6 +162,9 @@ export class HttpCloudCli implements CloudCli {
           stream: true,
           // Let MCP elicitation forms (inline approvals) show in the session's tab instead of being auto-declined.
           unattended: false,
+          ...(input.model ? { model: input.model } : {}),
+          ...(input.permissionMode ? { permissionMode: input.permissionMode } : {}),
+          ...(input.effort ? { effort: input.effort } : {}),
           ...(input.sessionId ? { sessionId: input.sessionId } : {}),
           // Never on a continuation: the host would reject a parent that differs from the stored one (400).
           ...(!input.sessionId && input.parentSessionId ? { parentSessionId: input.parentSessionId } : {}),

@@ -9,7 +9,7 @@ import {
   agentUsageShort, ctxText, drawerUsageHtml, fmtDuration, fmtTokens, laneUsageHtml, runUsageText,
 } from '../src/frontend/usage.js';
 import type { AgentDTO, AgentUsageDTO, RunDetailDTO, StateDTO } from '../src/shared/protocol.js';
-import { assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
+import { antigravityBudget, assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
 
 /** Runs one turn through the real SSE loop of HttpCloudCli.send against a canned /api/agent response. */
 async function streamTurn(events: unknown[]) {
@@ -37,6 +37,24 @@ const lastUsage = (events: Record<string, unknown>[]) =>
   events.map((e) => extractUsage(e)).filter((u) => u !== null).at(-1) ?? null;
 
 describe('usage extraction from the SSE stream', () => {
+  it('passes per-worker model, permissionMode and effort to /api/agent', async () => {
+    let body: Record<string, unknown> = {};
+    const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(sseBody([{ type: 'session-id', sessionId: 'app-agy' }, { kind: 'complete', success: true }]));
+    }) as unknown as typeof fetch;
+    const previous = process.env.COAGENT_API_KEY;
+    process.env.COAGENT_API_KEY = 'ck_test';
+    try {
+      const cc = new HttpCloudCli({ fetchImpl, localServerPath: '/missing' });
+      await cc.send({ projectPath: '/x', provider: 'antigravity', message: 'hi', model: 'hydrogen',
+        permissionMode: 'acceptEdits', effort: 'xhigh' });
+      expect(body).toMatchObject({ provider: 'antigravity', model: 'hydrogen', permissionMode: 'acceptEdits', effort: 'xhigh' });
+    } finally {
+      if (previous === undefined) delete process.env.COAGENT_API_KEY; else process.env.COAGENT_API_KEY = previous;
+    }
+  });
+
   it('Claude: token_budget events are context snapshots; the last one describes the turn', async () => {
     const { res, seen } = await streamTurn(CLAUDE_TURN);
     expect(res).toEqual({ status: 'ok', appSessionId: 'app-claude' });
@@ -51,6 +69,13 @@ describe('usage extraction from the SSE stream', () => {
     const { seen } = await streamTurn(CODEX_TURN);
     expect(lastUsage(seen)).toEqual({
       kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 15_000, outputTokens: 300,
+      cacheReadTokens: null, cacheCreationTokens: null,
+    });
+  });
+
+  it('Antigravity: its per-turn bill is summable like Codex', () => {
+    expect(extractUsage(antigravityBudget(12_000, 700))).toEqual({
+      kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 12_000, outputTokens: 700,
       cacheReadTokens: null, cacheCreationTokens: null,
     });
   });

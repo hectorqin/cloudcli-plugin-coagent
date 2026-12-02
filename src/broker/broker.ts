@@ -100,7 +100,8 @@ export class Broker {
       autoEndReportedReadOnly: (id) => this.autoEndReportedReadOnly(id),
       decideGate: (id, approve, comment) => this.decideGate(id, approve, comment), deliver: (id) => this.deliver(id),
       endAgent: (id, remove, by) => this.endAgent(id, remove, by), endedRunAnswer: (req) => this.endedRunAnswer(req),
-      handoffAgent: (run, lead, worker, provider, note) => this.handoffAgent(run, lead, worker, provider, note),
+      handoffAgent: (run, lead, worker, provider, note, automatic, config) =>
+        this.handoffAgent(run, lead, worker, provider, note, automatic, config),
       budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
       providerCapError: (run, provider) => this.providerCapError(run, provider),
       consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
@@ -246,7 +247,7 @@ export class Broker {
   providerCaps(): Partial<Record<Provider, number>> {
     let env: unknown = {};
     try { env = JSON.parse(process.env.COAGENT_PROVIDER_CAPS ?? '{}'); } catch { /* invalid env is ignored */ }
-    const raw = { ...(env && typeof env === 'object' ? env : {}),
+    const raw = { antigravity: 1, ...(env && typeof env === 'object' ? env : {}),
       ...this.d.store.getJson<Record<string, unknown>>('providerCaps', {}) } as Record<string, unknown>;
     return Object.fromEntries(SUPPORTED_PROVIDERS.flatMap((p) => {
       const v = raw[p]; return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? [[p, v]] : [];
@@ -257,7 +258,7 @@ export class Broker {
     const caps: Partial<Record<Provider, number>> = {};
     for (const [p, v] of Object.entries(value as Record<string, unknown>)) {
       if (!SUPPORTED_PROVIDERS.includes(p as Provider) || typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-        fail(`providerCaps entries must be claude/codex non-negative integers`);
+        fail(`providerCaps entries must be claude/codex/antigravity non-negative integers`);
       }
       caps[p as Provider] = Number(v);
     }
@@ -266,6 +267,21 @@ export class Broker {
   effectiveProviderCap(runId: string, provider: Provider): number | null {
     const run = this.d.store.run(runId)!;
     return run.providerCaps?.[provider] ?? this.providerCaps()[provider] ?? null;
+  }
+  providersEnabled(): Record<Provider, boolean> {
+    const stored = this.d.store.getJson<Partial<Record<Provider, boolean>>>('providersEnabled', {});
+    return Object.fromEntries(SUPPORTED_PROVIDERS.map((provider) => [provider, stored[provider] !== false])) as Record<Provider, boolean>;
+  }
+  setProvidersEnabled(value: unknown) {
+    if (!value || typeof value !== 'object' || Array.isArray(value)) fail('providersEnabled must be an object');
+    const next = this.providersEnabled();
+    for (const [provider, enabled] of Object.entries(value as Record<string, unknown>)) {
+      if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof enabled !== 'boolean') {
+        fail('providersEnabled entries must be claude/codex/antigravity booleans');
+      }
+      next[provider as Provider] = enabled as boolean;
+    }
+    this.d.store.setJson('providersEnabled', next);
   }
   providerInUse(runId: string, provider: Provider, except?: string): AgentDTO[] {
     return this.providerWorkersMatching(runId, provider, except,
@@ -280,11 +296,14 @@ export class Broker {
     active: (agent: AgentDTO) => boolean, unit: string): string | null {
     const cap = this.effectiveProviderCap(runId, provider);
     const used = this.providerWorkersMatching(runId, provider, except, active);
-    return cap !== null && used.length >= cap
-      ? `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`
-      : null;
+    if (cap === null || used.length < cap) return null;
+    if (provider === 'antigravity' && unit === 'working') {
+      return `antigravity concurrency cap reached (${used.length}/${cap} working). Call wait_for_agents first, then retry; requests are not queued.`;
+    }
+    return `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`;
   }
   providerCapError(runId: string, provider: Provider, except?: string): string | null {
+    if (!this.providersEnabled()[provider]) return `Provider "${provider}" is disabled in CoAgent settings. Enable it before spawn_agent or handoff_agent.`;
     return this.providerCapMessage(runId, provider, except,
       (agent) => !!agent.busy || this.runtime.detached.has(agent.id) || agent.status === 'starting' || agent.status === 'running', 'working');
   }
@@ -325,7 +344,7 @@ export class Broker {
       this.d.store.addEvent(runId, null, 'budget_warning', { used, limit: run.budgetTokens });
       this.d.store.addMessage(runId, null, run.leadAgentId, 'system',
         `Token budget warning: ${used}/${run.budgetTokens} reliable tokens used (80% threshold). `
-        + 'This counts summed Codex per-turn input + output tokens; Claude context snapshots are excluded.');
+        + 'This counts summed Codex/Antigravity per-turn input + output tokens; Claude context snapshots are excluded.');
     });
     if (warned) this.deliveryService.kick();
   }
@@ -334,17 +353,19 @@ export class Broker {
   // ── state for the tab ─────────────────────────────────────────────
   state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> {
     const state = this.stateService.state(...args);
+    state.setup.providersEnabled = this.providersEnabled();
     const globalCaps = this.providerCaps();
     const effective = <T extends RunDTO>(run: T): T => ({ ...run,
       providerCaps: { ...globalCaps, ...(run.providerCaps ?? {}) } });
     state.runs = state.runs.map(effective);
     if (state.current) state.current.run = effective(state.current.run);
-    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}`;
+    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}.${JSON.stringify(this.providersEnabled())}`;
     return state;
   }
   stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> {
     const version = this.stateService.stateVersion(...args);
-    return version.revision ? { ...version, revision: `${version.revision}.${JSON.stringify(this.providerCaps())}` } : version;
+    return version.revision ? { ...version,
+      revision: `${version.revision}.${JSON.stringify(this.providerCaps())}.${JSON.stringify(this.providersEnabled())}` } : version;
   }
   detail(...args: Parameters<StateService['detail']>): ReturnType<StateService['detail']> { return this.stateService.detail(...args); }
 }

@@ -1,5 +1,6 @@
 /** Shared broker policy and timing constants; keep public compatibility exports in broker.ts. */
 export const MAX_WORKERS = 4;
+export const ANTIGRAVITY_TOS_WARNING = 'Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。';
 /** Roles that only read. Every other role (including custom ones) writes and gets its own worktree. */
 export const READONLY_ROLES = new Set(['planner', 'reviewer']);
 export const BACKOFF_MIN = 3_000;

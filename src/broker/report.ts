@@ -40,7 +40,7 @@ export function generateRunReport(store: Store, runId: string): string {
   const events = store.events(runId, Number.MAX_SAFE_INTEGER);
   const mergeEvents = events.filter((event) => event.type === 'merge');
   const lifecycleEvents = events.filter((event) => event.type === 'run_started' || event.type === 'run_ended');
-  const policyEvents = events.filter((event) => ['budget_warning', 'handoff', 'paused', 'resumed'].includes(event.type));
+  const policyEvents = events.filter((event) => ['budget_warning', 'provider_warning', 'handoff', 'paused', 'resumed'].includes(event.type));
   const issues = workers.flatMap((worker) => worker.resultOpenIssues?.trim() ? [`${worker.id}: ${worker.resultOpenIssues.trim()}`] : []);
   const followUps = reviews.flatMap((review) => review.status === 'blocked'
     ? review.findings.map((finding) => `${review.subjectWorker}: ${finding.fix}`) : []);

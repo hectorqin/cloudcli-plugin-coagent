@@ -196,7 +196,9 @@ export class TurnService {
     try {
       const sessionId = agent.appSessionId ?? agent.providerSessionId;
       res = await cloudcli.send(
-        { projectPath: agent.cwd, provider: agent.provider, sessionId, message, parentSessionId: sessionId ? null : await this.parentSessionFor(agent) },
+        { projectPath: agent.cwd, provider: agent.provider, sessionId, message,
+          parentSessionId: sessionId ? null : await this.parentSessionFor(agent), model: agent.model,
+          permissionMode: agent.permissionMode, effort: agent.effort },
         (appId) => {
           // CloudCLI only announces the session once it accepted the run, so a 409 never opens a turn.
           started = true;

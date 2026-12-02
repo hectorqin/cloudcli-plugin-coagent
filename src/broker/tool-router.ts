@@ -1,18 +1,19 @@
 /** Tool-name routing, caller identity, argument validation, and protocol response normalization. */
-import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategyName, Provider, PullRequestDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategyName, PermissionMode, Provider, PullRequestDTO, ToolRequest, ToolResponse, WorkerConfig } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError } from './helpers.js';
 import { formatUtc } from './quota.js';
 import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
-import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
+import { ANTIGRAVITY_TOS_WARNING, GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
 export interface ToolRouterContext extends BaseFeatureContext {
   autoEndReportedReadOnly(agentId: string): void;
   decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO>;
   deliver(agentId: string): void;
   endAgent(agentId: string, removeWorktree: boolean, by: string | null): Promise<string>;
   endedRunAnswer(req: ToolRequest): string | null;
-  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null, automatic?: boolean): Promise<string>;
+  handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null,
+    automatic?: boolean, config?: WorkerConfig): Promise<string>;
   budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
   providerCapError(runId: string, provider: Provider): string | null;
   consumeBudgetSpawnAuthorization(runId: string): void;
@@ -207,6 +208,7 @@ export class ToolRouter {
         const role = str(a.role, 'role').toLowerCase().replace(/[^a-z0-9_-]/g, '');
         const task = str(a.task, 'task');
         const provider = (typeof a.provider === 'string' && a.provider ? a.provider : this.context.roleProviders()[role] ?? 'claude') as Provider;
+        const config = workerConfig(a);
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
         const capped = this.context.providerCapError(run.id, provider);
         if (capped) fail(capped, 409);
@@ -250,6 +252,7 @@ export class ToolRouter {
           }
           cwd = worktreePath!;
         }
+        let antigravityWarning = false;
         try {
           // Agent, spawn event and task message land together, before any dispatch: a crash after this point
           // leaves a queued task that is delivered (or recovered) like any other message.
@@ -260,12 +263,16 @@ export class ToolRouter {
             const cappedNow = this.context.providerCapError(run.id, provider);
             if (cappedNow) fail(cappedNow, 409);
             this.context.consumeBudgetSpawnAuthorization(run.id);
-            store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task });
+            store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task, ...config });
             const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
             if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${id}`, {
               enabled: true, maxRounds: positiveInt(a.max_rounds, inherited.maxRounds || 3, 'max_rounds'),
             });
             store.addEvent(run.id, id, 'spawned', { by: lead.id, role, provider, branch });
+            if (provider === 'antigravity' && !store.hasEvent(run.id, 'provider_warning')) {
+              antigravityWarning = true;
+              store.addEvent(run.id, id, 'provider_warning', { provider, warning: ANTIGRAVITY_TOS_WARNING });
+            }
             store.addMessage(run.id, lead.id, id, 'message', task);
           });
         } catch (e) {
@@ -277,7 +284,7 @@ export class ToolRouter {
         this.context.deliver(id);
         return `Spawned ${id} (role ${role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}. `
           + 'Spawn any other workers you need, then call wait_for_agents (mode "all" for independent parallel tasks, '
-          + '"any" when later steps depend on earlier results).';
+          + `"any" when later steps depend on earlier results).${antigravityWarning ? `\n\n${ANTIGRAVITY_TOS_WARNING}` : ''}`;
       }
 
       case 'send_message': {
@@ -508,12 +515,13 @@ export class ToolRouter {
         requireLead();
         const wid = str(a.worker, 'worker');
         const provider = str(a.provider, 'provider') as Provider;
+        if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
         const note = typeof a.note === 'string' && a.note.trim() ? a.note.trim() : null;
         const capped = this.context.providerCapError(run.id, provider);
         if (capped) fail(capped, 409);
         const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
         if (budgetGate) return budgetGate;
-        return this.context.handoffAgent(run.id, lead, wid, provider, note);
+        return this.context.handoffAgent(run.id, lead, wid, provider, note, false, workerConfig(a));
       }
 
       case 'gate_wait':
@@ -595,7 +603,7 @@ export class ToolRouter {
       providerCaps = {};
       for (const [provider, value] of Object.entries(args.provider_caps as Record<string, unknown>)) {
         if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-          fail('provider_caps entries must be claude/codex non-negative integers.');
+          fail('provider_caps entries must be claude/codex/antigravity non-negative integers.');
         }
         providerCaps[provider as Provider] = Number(value);
       }
@@ -677,4 +685,20 @@ export class ToolRouter {
 function positiveNumber(value: unknown, name: string): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0) fail(`${name} must be a positive number.`);
   return Number(value);
+}
+
+function workerConfig(args: Record<string, unknown>): WorkerConfig {
+  const optional = (name: string) => {
+    const value = args[name];
+    if (value === undefined) return null;
+    if (typeof value !== 'string' || !value.trim()) fail(`${name} must be a non-empty string.`);
+    return (value as string).trim();
+  };
+  const model = optional('model');
+  const effort = optional('effort');
+  const permissionMode = optional('permissionMode');
+  if (permissionMode !== null && !['bypassPermissions', 'default', 'acceptEdits', 'plan'].includes(permissionMode)) {
+    fail('permissionMode must be bypassPermissions, default, acceptEdits, or plan.');
+  }
+  return { model, effort, permissionMode: permissionMode as PermissionMode | null };
 }
