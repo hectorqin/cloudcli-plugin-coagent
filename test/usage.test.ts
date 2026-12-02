@@ -6,7 +6,7 @@ import { HttpCloudCli } from '../src/broker/cloudcli.js';
 import { extractUsage } from '../src/broker/usage.js';
 import { cardHtml, type ToolContext } from '../src/frontend/toolCards.js';
 import {
-  agentUsageShort, ctxText, drawerUsageHtml, fmtDuration, fmtTokens, laneUsageHtml, runUsageHtml,
+  agentUsageShort, ctxText, drawerUsageHtml, fmtDuration, fmtTokens, laneUsageHtml, runUsageText,
 } from '../src/frontend/usage.js';
 import type { AgentDTO, AgentUsageDTO, RunDetailDTO, StateDTO } from '../src/shared/protocol.js';
 import { assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
@@ -82,17 +82,16 @@ describe('usage formatting', () => {
     expect(agentUsageShort(unknown)).toBe('0 turns · — · ctx —/—');
   });
 
-  it('tab snippets: lane header, drawer and run header, known vs unknown, escaped', () => {
+  it('tab snippets and run text: known vs unknown, escaped', () => {
     expect(laneUsageHtml(known)).toContain('3 turns · 4m 10s · ctx 45k/200k');
     expect(laneUsageHtml(known)).toContain('title="3 turns · 4m 10s · ctx 45k/200k · in 1.2M · out 4.5k\n');
     // Context use is approximate (CloudCLI may fall back to a cumulative turn bill): every place says so.
     expect(laneUsageHtml(known)).toContain('Approximate');
     expect(drawerUsageHtml(known)).toContain('Approximate');
     expect(drawerUsageHtml(unknown)).toContain('0 turns · — · ctx —/— · in — · out —');
-    expect(runUsageHtml({ turns: 5, totalMs: 61_000, inputTokens: null, outputTokens: 900 })).toContain('5 turns · 1m 01s · in — · out 900');
+    expect(runUsageText({ turns: 5, totalMs: 61_000, inputTokens: null, outputTokens: 900 })).toBe('5 turns · 1m 01s · in — · out 900');
     expect(laneUsageHtml(undefined)).toBe('');
     expect(drawerUsageHtml(undefined)).toBe('');
-    expect(runUsageHtml(undefined)).toBe('');
   });
 });
 
