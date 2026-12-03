@@ -70,13 +70,30 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 ## 7. 未决事项
 
 - ~~`default` 模式下 `write_file` 不请求权限~~：已确认是 agy 自身行为，与 `trustedWorkspaces` 无关（§3）。需要限制 agy 改文件时只能用 `plan` 模式或只读角色。
-- 额度错误的格式：e2e 阶段从日志采集，再写进 `src/broker/quota.ts` 的分类。
+- 额度错误的格式：e2e（§9）里没有触发，仍然未知。等真实碰到时从 `~/.cloudcli/acp-sessions/<session>.jsonl` 采集，再写进 `src/broker/quota.ts` 的分类。
+- ~~patch A 后台续跑~~：已实现（进程退出立即失败、30 分钟兜底）。
+- **agy 的查找路径**：官方安装脚本把 agy 装在 `~/.local/bin`，但 systemd 运行的 CloudCLI 的 PATH 里没有这个目录。patch A 目前只查 PATH 和 `ANTIGRAVITY_BINARY_PATH` / `AGY_BINARY_PATH`。本机的临时办法是 `/usr/local/bin/agy` → `~/.local/bin/agy` 的符号链接。后续给 patch A 加一个 `~/.local/bin/agy` 兜底，并在 README 里写明这两个环境变量。
 - agy 的后台任务会在 turn 结束后唤醒 agent 继续回复（T3 Code 的 `enablePostSettleContinuation`）：patch A 要处理没有对应 prompt 的回复，并设兜底超时。
 
 ## 8. 实施顺序
 
 1. ~~Spike~~（2026-12-02 完成）
 2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过；安装分支 `coagent/v1.37.11-coagent.8`，worktree `/data/projects/cloudcli-fork-c8`）。
-3. ~~CoAgent 侧~~（2026-12-02，run `r-f3b418`，合并为 `381779d`）。额度错误分类仍待 e2e 采集。
-4. e2e：Claude lead → agy coder → Codex reviewer → merge。
+3. ~~CoAgent 侧~~（2026-12-02，run `r-f3b418`，合并为 `381779d`）。额度错误分类仍待采集。
+4. ~~e2e~~：Claude lead → agy coder → Codex reviewer → merge（2026-12-03 通过，见 §9）。
 5. patch A 提交上游 PR（在 e2e 通过之后）。
+
+## 9. e2e 结果（2026-12-03，run `r-f3b418`，PASS）
+
+环境：CloudCLI `1.37.11-coagent.8`，CoAgent main `92f9874`，agy 1.5.21（OAuth，Google AI Pro 测试账号）。全程只有一个 agy 会话。
+
+- 任务：agy coder（`coder-817f3b`）在 CHANGELOG.md 里写 Unreleased 段。Codex 审查第 1 轮 BLOCK 1 条（描述了一个 tab 里并不存在的按角色 provider 设置），agy 返工后第 2 轮 PASS。合并为 `758bc38`。
+- **ToS 风险提示**：`spawn_agent` 的返回里附带了一次，同时写入了 `provider_warning` 事件。
+- **调用者识别**：agy 两次都通过 coagent MCP 的 `report_result` 汇报，broker 都正确识别成了 `coder-817f3b`（`_meta` 里的 conversation_id → `provider_session_id`），也没有被泄漏进来的 `CLAUDE_CODE_SESSION_ID` 误认。
+- **续接**：返工的审查意见通过同一个会话送达（`session/resume`），agy 保留了之前的上下文。
+- **用量**：两轮都记成 `usage_kind = turn`。第 1 轮输入 47,757、输出 4,322、缓存读 261,091，上下文占用 33,662 / 1,048,576；第 2 轮输入 19,548、输出 2,582，上下文占用 40,623。上下文快照没有覆盖账单。
+- **权限**：没有指定 permissionMode，按 `/api/agent` 默认的 `bypassPermissions` 运行（以 `default` 模式运行并自动允许），命令和 MCP 调用都没有卡住。
+- **耗时**：两轮各约 55 秒。
+- **发现的问题**：第一次 spawn 失败，报错 `Antigravity CLI (agy) is not installed`，原因是 systemd 服务的 PATH 里没有 `~/.local/bin`（§7）。加了符号链接后用 `send_message` 让同一个 worker 继续，成功了。
+- **未覆盖**：额度错误格式；在 `default`、`acceptEdits`、`plan` 模式下，权限请求能否走 CloudCLI 的审批界面（这次是 bypass）；agy 做 lead。
+
