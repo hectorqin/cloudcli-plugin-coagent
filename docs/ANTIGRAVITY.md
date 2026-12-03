@@ -1,6 +1,6 @@
 # Antigravity CLI（agy）作为 CoAgent worker — 设计
 
-> 状态：设计已定（2026-11-27 grilling，2026-12-02 spike 后修订），尚未实现。
+> 状态：设计已定（2026-11-27 grilling，2026-12-02 spike 后修订）；CoAgent 侧已实现，fork patch A 已完成并通过审查，e2e 待做。
 > 前置：CloudCLI fork（当前 `1.37.11-coagent.7`）；agy ≥ 1.5.12（spike 用 1.5.21）。
 > 参考实现：T3 Code `packages/provider-acp` 与 Antigravity 适配器（MIT，移植须保留版权声明）。
 
@@ -37,7 +37,7 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 | 环境变量 | agy 把**父进程的环境变量**原样传给 MCP 子进程（spike 里 `CLAUDE_CODE_SESSION_ID` 泄漏了进去）。 |
 | 续接 | 杀掉进程、新起进程后 `session/resume` 成功，上下文保留，MCP 重新拉起。 |
 | 模式 | 只有 `default`、`accept-edits`、`plan`，**没有 yolo**。也可以通过 `configOptions` 的 `mode` 设置。 |
-| 权限请求 | `session/request_permission`，选项只有 `allow`（`allow_once`）和 `deny`（`reject_once`）。MCP 调用和 `run_command` 会请求权限。`default` 模式下 `write_file` 这次**没有**请求权限，原因待查（§7）。 |
+| 权限请求 | `session/request_permission`，选项只有 `allow`（`allow_once`）和 `deny`（`reject_once`）。MCP 调用和 `run_command` 会请求权限。`default` 模式下 `write_file` **不会**请求权限，目录不在 `trustedWorkspaces` 里也一样（patch A 复测确认，是 agy 自身行为）。因此对 agy 来说，`default` 只拦得住执行命令和调用 MCP，拦不住改文件。 |
 | 工具种类 | `read_file:read`、`write_file:edit`、`run_command:execute`、`mcp_*:other`。agy 直接读写磁盘，不经过客户端的 `fs/*`。 |
 | 用量 | `session/prompt` 的响应带本轮账单：`inputTokens`、`outputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`thoughtTokens`、`totalTokens`，可直接累加（和 Codex 一样）。另有 `usage_update` 推送上下文占用（used / size，上限 1,048,576）。 |
 | 模型 | 只有 Gemini 4 Hydrogen；思考强度用 `configOptions.thought_level`（low / medium / high / xhigh）。`session/new` 的 `_meta.antigravity.tier` 返回账号等级。 |
@@ -69,14 +69,14 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 
 ## 7. 未决事项
 
-- `default` 模式下 `write_file` 没有请求权限：在 patch A 里用真实项目目录（不在 `trustedWorkspaces` 里）再测一次，确认是否和 `~/.gemini/antigravity-cli/settings.json` 的 `trustedWorkspaces` 有关。
+- ~~`default` 模式下 `write_file` 不请求权限~~：已确认是 agy 自身行为，与 `trustedWorkspaces` 无关（§3）。需要限制 agy 改文件时只能用 `plan` 模式或只读角色。
 - 额度错误的格式：e2e 阶段从日志采集，再写进 `src/broker/quota.ts` 的分类。
 - agy 的后台任务会在 turn 结束后唤醒 agent 继续回复（T3 Code 的 `enablePostSettleContinuation`）：patch A 要处理没有对应 prompt 的回复，并设兜底超时。
 
 ## 8. 实施顺序
 
 1. ~~Spike~~（2026-12-02 完成）
-2. CloudCLI fork patch A：通用 ACP provider 加 agy 预设。
-3. CoAgent：provider 枚举、shim 识别优先级与 agy 的 `_meta`、`mcp_config.json` 注册与注销、权限与 effort 映射、并发上限与风险提示、配置界面、额度错误分类。
+2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过，尚未装入安装分支）。
+3. ~~CoAgent 侧~~（2026-12-02，run `r-f3b418`，合并为 `381779d`）。额度错误分类仍待 e2e 采集。
 4. e2e：Claude lead → agy coder → Codex reviewer → merge。
 5. patch A 提交上游 PR（在 e2e 通过之后）。
