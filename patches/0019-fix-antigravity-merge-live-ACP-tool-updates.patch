@@ -1,7 +1,7 @@
 From 568c783e3df29cb75f927966227c27f267c42ec5 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:39:42 +0000
-Subject: [PATCH 19/21] fix(antigravity): merge live ACP tool updates
+Subject: [PATCH 19/24] fix(antigravity): merge live ACP tool updates
 
 ---
  .../services/provider-token-usage.service.ts  | 29 +++++++++---

@@ -1,7 +1,7 @@
 From c3951ced53c5dfbf51d2f6143546201861b67b12 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 03:22:05 +0000
-Subject: [PATCH 4/21] feat(sessions): record child sessions started through the
+Subject: [PATCH 4/24] feat(sessions): record child sessions started through the
  Agent API
 
 Add a nullable sessions.parent_session_id (idempotent migration plus

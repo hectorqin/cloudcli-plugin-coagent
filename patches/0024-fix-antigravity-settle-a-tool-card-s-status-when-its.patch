@@ -1,0 +1,126 @@
+From ce23e7704b039998004f513f117d0a0c2a93d9b2 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:08:43 +0000
+Subject: [PATCH 24/24] fix(antigravity): settle a tool card's status when its result
+ arrives
+
+A card that last reported in_progress kept showing Running after the tool
+finished. The live stream now sends a status-only tool_use update before the
+result, and history settles older transcripts from the result itself.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/modules/providers/acp/acp-runtime.ts   | 23 +++++++++++--------
+ .../antigravity-sessions.provider.ts          |  9 ++++++++
+ .../providers/tests/acp-provider.test.ts      | 21 +++++++++++------
+ 3 files changed, 36 insertions(+), 17 deletions(-)
+
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+index 397d8086..31be98ed 100644
+--- a/server/modules/providers/acp/acp-runtime.ts
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -108,16 +108,19 @@ export function normalizeAcpUpdate(
+         sessionId,
+         provider,
+       };
+-      return [createNormalizedMessage(terminal ? {
+-        ...common,
+-        kind: 'tool_result',
+-        content: outputContent,
+-        isError: update.status === 'failed',
+-        toolUseResult: output,
+-      } : {
+-        ...common,
+-        kind: 'tool_use',
+-      })];
++      if (!terminal) return [createNormalizedMessage({ ...common, kind: 'tool_use' })];
++      return [
++        // Settle the card's own status first: a card that last reported
++        // in_progress keeps showing Running even after its result arrives.
++        createNormalizedMessage({ toolId: update.toolCallId, status: update.status, sessionId, provider, kind: 'tool_use' }),
++        createNormalizedMessage({
++          ...common,
++          kind: 'tool_result',
++          content: outputContent,
++          isError: update.status === 'failed',
++          toolUseResult: output,
++        }),
++      ];
+     }
+     case 'usage_update': {
+       const usage = record(update.usage);
+diff --git a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+index f2b7b59b..baf99667 100644
+--- a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
++++ b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+@@ -56,6 +56,15 @@ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string
+         }
+         toolUseIndexes.set(message.toolId, collapsed.length);
+       }
++      if (message.kind === 'tool_result' && message.toolId) {
++        // Transcripts written before tool_use carried its final status still
++        // end a call with an in_progress card; its result settles it.
++        const useIndex = toolUseIndexes.get(message.toolId);
++        const use = useIndex === undefined ? undefined : collapsed[useIndex];
++        if (use && (use.status === undefined || use.status === 'pending' || use.status === 'in_progress')) {
++          collapsed[useIndex!] = { ...use, status: message.status ?? (message.isError ? 'failed' : 'completed') };
++        }
++      }
+       collapsed.push({ ...message, sessionId });
+     }
+   }
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index 1291648d..eafe32a6 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -116,13 +116,15 @@ test('recorded Antigravity ACP frames normalize into CloudCLI events', async ()
+     .flatMap((frame) => normalizeAcpUpdate('antigravity', 'app-session', frame.params.update));
+ 
+   assert.deepEqual(updates.map((event) => event.kind), [
+-    'thinking', 'tool_use', 'tool_result', 'stream_delta', 'status', 'status',
++    'thinking', 'tool_use', 'tool_use', 'tool_result', 'stream_delta', 'status', 'status',
+   ]);
+   assert.equal(updates[1]?.toolName, 'Run write_file?');
+-  assert.equal(updates[2]?.content, '{"path":"notes.txt"}');
+-  assert.equal(updates[2]?.isError, false);
+-  assert.deepEqual(updates[2]?.toolUseResult, { path: 'notes.txt' });
+-  assert.deepEqual(updates[4]?.tokenBudget, {
++  // The completion first settles the card's status, then carries the result.
++  assert.equal(updates[2]?.status, 'completed');
++  assert.equal(updates[3]?.content, '{"path":"notes.txt"}');
++  assert.equal(updates[3]?.isError, false);
++  assert.deepEqual(updates[3]?.toolUseResult, { path: 'notes.txt' });
++  assert.deepEqual(updates[5]?.tokenBudget, {
+     used: 4096,
+     total: 1048576,
+   });
+@@ -148,11 +150,15 @@ test('ACP tool updates emit results at completion and only input-bearing live up
+   assert.equal('isError' in inputUpdate!, false);
+   assert.equal('toolUseResult' in inputUpdate!, false);
+ 
+-  const [result] = normalizeAcpUpdate('antigravity', 'app-session', {
++  const [settle, result] = normalizeAcpUpdate('antigravity', 'app-session', {
+     sessionUpdate: 'tool_call_update',
+     toolCallId: 'tool-1',
+     status: 'completed',
+   });
++  assert.equal(settle?.kind, 'tool_use');
++  assert.equal(settle?.toolId, 'tool-1');
++  assert.equal(settle?.status, 'completed');
++  assert.equal('toolName' in settle!, false);
+   assert.equal(result?.kind, 'tool_result');
+   assert.equal(result?.content, '');
+   assert.equal(result?.isError, false);
+@@ -167,7 +173,8 @@ test('Antigravity history upgrades legacy tool results and preserves current too
+ 
+   assert.equal(toolUses.length, 2);
+   assert.deepEqual(toolUses[0]?.toolInput, { command: 'final' });
+-  assert.equal(toolUses[0]?.status, 'in_progress');
++  // The legacy card last said in_progress; its failed result settles it.
++  assert.equal(toolUses[0]?.status, 'failed');
+ 
+   assert.deepEqual(toolResults.map((message) => ({
+     content: message.content,
+-- 
+2.53.0
+

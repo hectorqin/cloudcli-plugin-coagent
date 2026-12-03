@@ -1,7 +1,7 @@
 # Antigravity CLI（agy）作为 CoAgent worker — 设计
 
 > 状态：设计已定（2026-11-27 grilling，2026-12-02 spike 后修订）；CoAgent 侧已实现，fork patch A 已完成并通过审查，e2e 待做。
-> 前置：CloudCLI fork `1.37.11-coagent.9`（patch A 见 `patches/0009`–`0012`，修复见 `0013`–`0021`）；agy ≥ 1.5.12（spike 用 1.5.21）。
+> 前置：CloudCLI fork `1.37.11-coagent.10`（patch A 见 `patches/0009`–`0012`，修复见 `0013`–`0024`）；agy ≥ 1.5.12（spike 用 1.5.21）。
 > 参考实现：T3 Code `packages/provider-acp` 与 Antigravity 适配器（MIT，移植须保留版权声明）。
 
 ## 1. 范围
@@ -41,7 +41,7 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 | 工具种类 | `read_file:read`、`write_file:edit`、`run_command:execute`、`mcp_*:other`。agy 直接读写磁盘，不经过客户端的 `fs/*`。 |
 | 用量 | `session/prompt` 的响应带本轮账单：`inputTokens`、`outputTokens`、`cachedReadTokens`、`cachedWriteTokens`、`thoughtTokens`、`totalTokens`，可直接累加（和 Codex 一样）。另有 `usage_update` 推送上下文占用（used / size，上限 1,048,576）。 |
 | 模型 | 只有 Gemini 4 Hydrogen；思考强度用 `configOptions.thought_level`（low / medium / high / xhigh）。`session/new` 的 `_meta.antigravity.tier` 返回账号等级。 |
-| 凭据 | 文件存储：`~/.gemini/antigravity-cli/antigravity-oauth-token`（0600），不需要 D-Bus keyring，后台服务能直接用。 |
+| 凭据 | 有可用的 OS keyring 时，agy 会把 token 存进 keyring（日志 `ChainedAuth: authenticated via keyring`），只有 keyring 不可用时才写文件 `~/.gemini/antigravity-cli/antigravity-oauth-token`。spike 时 token 在文件里，后来由 CloudCLI 启动的 agy 迁进了 keyring，文件随之消失。所以不能用文件是否存在来判断登录状态（见 §11）。 |
 | 额度错误 | 未触发，格式未知（§7）。 |
 
 ## 4. 调用者识别
@@ -107,4 +107,12 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 - 同一个工具会显示成 2–3 张重复卡片：非终态的 `tool_call_update` 不再新建 tool_use，历史记录按 toolId 合并，实时消息原地合并并保留原来的 toolName。
 - 回复的 provider 标签被显示成 "Claude"，现在由共享的 `getProviderLabel` 生成。
 - agy 的查找顺序改为：环境变量 → PATH → `~/.local/bin/agy`（§7 的待办）。补了 `default` 模式下权限审批的测试。
+
+## 11. coagent.10：登录状态与图标（2026-12-03）
+
+- **问题**：设置页一直显示「未连接」。原因是 patch A 通过凭据文件是否存在来判断登录，但 agy 已经把 token 迁进了 keyring，文件不存在了。
+- **改法**：直接问 agent。启动一次 `agy acp`，依次调用 `initialize`、`session/new`（不发 prompt，不消耗额度）；能拿到 sessionId 就算已登录，同时从 `_meta.antigravity.tier.name` 读出套餐名，作为账号身份显示，再调用 `session/close`。顺带用这次结果刷新模型列表。并发请求共用同一次探测；已登录的结果缓存 5 分钟，未登录只缓存 15 秒，方便登录后很快刷新。实测 1.7 秒，返回 `Google AI Pro · Trial`。
+- CLI 版本旁的说明原来写的是「随 CloudCLI 一起提供」，这不对：agy 由用户自己安装，并在后台自动更新。现在改为「由你自行安装，会在后台自动更新」（`selfUpdating`）。
+- **工具卡片一直显示 Running**：卡片最后一次上报的状态是 `in_progress`，而前端的 `deriveToolStatus` 会优先采用上报的状态。现在实时显示时，终态更新会先发一条只带状态的 tool_use，再发结果；读取历史记录时，用对应结果的状态更新旧记录里卡片的状态。
+- **图标**：换成 Antigravity 官方标志，来自 lobe-icons（MIT 许可，署名写在 SVG 里）。SVG 里的 mask 和 filter 使用固定 id，内联后同一页面会出现重复 id，所以作为静态文件 `/icons/antigravity.svg` 引用。
 
