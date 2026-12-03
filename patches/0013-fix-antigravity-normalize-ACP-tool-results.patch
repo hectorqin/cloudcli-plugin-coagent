@@ -1,0 +1,177 @@
+From 7f56e9b6bbf2a9ebc1753663dd94fe82060f8e24 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:18:17 +0000
+Subject: [PATCH 13/21] fix(antigravity): normalize ACP tool results
+
+---
+ server/modules/providers/acp/acp-runtime.ts   |  9 ++++----
+ .../antigravity-sessions.provider.ts          | 14 +++++++++++-
+ .../providers/tests/acp-provider.test.ts      | 22 ++++++++++++++++++-
+ .../fixtures/antigravity-acp-history.jsonl    |  4 ++++
+ src/modules/chat/hooks/useChatMessages.ts     |  3 ++-
+ .../chat/tests/useChatMessages.test.ts        | 18 +++++++++++++++
+ 6 files changed, 62 insertions(+), 8 deletions(-)
+ create mode 100644 server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
+
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+index 6a8a9a42..669e98ed 100644
+--- a/server/modules/providers/acp/acp-runtime.ts
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -95,16 +95,15 @@ export function normalizeAcpUpdate(
+       })];
+     case 'tool_call_update': {
+       const output = update.rawOutput ?? update.content;
++      const outputContent = contentText(output) || (output === undefined ? '' : JSON.stringify(output) ?? '');
+       return [createNormalizedMessage({
+         kind: update.status === 'completed' || update.status === 'failed' ? 'tool_result' : 'tool_use',
+         toolId: update.toolCallId,
+         toolName: update.title || update.kind || 'tool',
+         toolInput: update.rawInput,
+-        toolResult: output === undefined ? undefined : {
+-          content: contentText(output) || JSON.stringify(output),
+-          isError: update.status === 'failed',
+-          toolUseResult: output,
+-        },
++        content: outputContent,
++        isError: update.status === 'failed',
++        toolUseResult: output,
+         status: update.status,
+         sessionId,
+         provider,
+diff --git a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+index 32c314b6..03d0e053 100644
+--- a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
++++ b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+@@ -5,6 +5,18 @@ import type { IProviderSessions } from '@/shared/interfaces.js';
+ import type { FetchHistoryOptions, FetchHistoryResult, NormalizedMessage } from '@/shared/types.js';
+ import { createNormalizedMessage, sliceTailPage } from '@/shared/utils.js';
+ 
++function normalizeStoredMessage(message: NormalizedMessage): NormalizedMessage {
++  if (message.kind !== 'tool_result' || message.content !== undefined) return message;
++
++  const legacyResult = message.toolResult;
++  return {
++    ...message,
++    content: legacyResult?.content ?? '',
++    isError: legacyResult?.isError ?? message.isError,
++    toolUseResult: legacyResult?.toolUseResult ?? message.toolUseResult,
++  };
++}
++
+ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string): NormalizedMessage[] {
+   const collapsed: NormalizedMessage[] = [];
+   let text = '';
+@@ -51,7 +63,7 @@ export class AntigravitySessionsProvider implements IProviderSessions {
+     try {
+       const contents = await readFile(options.transcriptPath ?? acpTranscript.path(providerSessionId), 'utf8');
+       messages = contents.split('\n').filter(Boolean).flatMap((line) => {
+-        try { return [JSON.parse(line) as NormalizedMessage]; } catch { return []; }
++        try { return [normalizeStoredMessage(JSON.parse(line) as NormalizedMessage)]; } catch { return []; }
+       });
+     } catch {
+       // agy's native conversation format is private and changes between releases.
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index 43f54432..7b66590c 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -15,9 +15,11 @@ import {
+   type AcpProviderPreset,
+ } from '@/modules/providers/acp/acp-runtime.js';
+ import { antigravityPreset } from '@/modules/providers/list/antigravity/antigravity-preset.js';
++import { AntigravitySessionsProvider } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
+ import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/types.js';
+ 
+ const FIXTURE = fileURLToPath(new URL('./fixtures/antigravity-acp.ndjson', import.meta.url));
++const HISTORY_FIXTURE = fileURLToPath(new URL('./fixtures/antigravity-acp-history.jsonl', import.meta.url));
+ 
+ function fakeChild() {
+   const child = new EventEmitter() as ChildProcess;
+@@ -114,13 +116,31 @@ test('recorded Antigravity ACP frames normalize into CloudCLI events', async ()
+     'thinking', 'tool_use', 'tool_result', 'stream_delta', 'status', 'status',
+   ]);
+   assert.equal(updates[1]?.toolName, 'Run write_file?');
+-  assert.equal(updates[2]?.toolResult?.isError, false);
++  assert.equal(updates[2]?.content, '{"path":"notes.txt"}');
++  assert.equal(updates[2]?.isError, false);
++  assert.deepEqual(updates[2]?.toolUseResult, { path: 'notes.txt' });
+   assert.deepEqual(updates[4]?.tokenBudget, {
+     used: 4096,
+     total: 1048576,
+   });
+ });
+ 
++test('Antigravity history upgrades legacy tool results and preserves current tool results', async () => {
++  const result = await new AntigravitySessionsProvider().fetchHistory('app-session', {
++    transcriptPath: HISTORY_FIXTURE,
++  });
++  const toolResults = result.messages.filter((message) => message.kind === 'tool_result');
++
++  assert.deepEqual(toolResults.map((message) => ({
++    content: message.content,
++    isError: message.isError,
++    toolUseResult: message.toolUseResult,
++  })), [
++    { content: 'legacy output', isError: true, toolUseResult: { exitCode: 1 } },
++    { content: 'current output', isError: false, toolUseResult: { exitCode: 0 } },
++  ]);
++});
++
+ test('Antigravity permission modes map to ACP modes without a yolo mode', () => {
+   assert.deepEqual(antigravityPreset.mapPermissionMode?.('default'), { modeId: 'default', autoApprove: false });
+   assert.deepEqual(antigravityPreset.mapPermissionMode?.('acceptEdits'), { modeId: 'accept-edits', autoApprove: false });
+diff --git a/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl b/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
+new file mode 100644
+index 00000000..4b620b0e
+--- /dev/null
++++ b/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
+@@ -0,0 +1,4 @@
++{"id":"legacy-use","sessionId":"provider-session","timestamp":"2026-12-01T00:00:00.000Z","provider":"antigravity","kind":"tool_use","toolId":"legacy-tool","toolName":"Shell"}
++{"id":"legacy-result","sessionId":"provider-session","timestamp":"2026-12-01T00:00:01.000Z","provider":"antigravity","kind":"tool_result","toolId":"legacy-tool","toolResult":{"content":"legacy output","isError":true,"toolUseResult":{"exitCode":1}}}
++{"id":"current-use","sessionId":"provider-session","timestamp":"2026-12-01T00:00:02.000Z","provider":"antigravity","kind":"tool_use","toolId":"current-tool","toolName":"Shell"}
++{"id":"current-result","sessionId":"provider-session","timestamp":"2026-12-01T00:00:03.000Z","provider":"antigravity","kind":"tool_result","toolId":"current-tool","content":"current output","isError":false,"toolUseResult":{"exitCode":0}}
+diff --git a/src/modules/chat/hooks/useChatMessages.ts b/src/modules/chat/hooks/useChatMessages.ts
+index 030e9233..58bd1d5e 100644
+--- a/src/modules/chat/hooks/useChatMessages.ts
++++ b/src/modules/chat/hooks/useChatMessages.ts
+@@ -7,7 +7,8 @@ import type { ChatMessage, LiveTaskStatus, NormalizedMessage, SubagentActivity }
+ import { formatUsageLimitText } from '@/modules/chat/utils/chatFormatting';
+ 
+ function formatToolResultContent(content: unknown): string {
+-  const text = typeof content === 'string' ? content : JSON.stringify(content);
++  if (content === undefined || content === null) return '';
++  const text = typeof content === 'string' ? content : JSON.stringify(content) ?? '';
+   const toolUseErrorMatch = /^<tool_use_error>([\s\S]*)<\/tool_use_error>$/.exec(text.trim());
+   return toolUseErrorMatch ? toolUseErrorMatch[1] : text;
+ }
+diff --git a/src/modules/chat/tests/useChatMessages.test.ts b/src/modules/chat/tests/useChatMessages.test.ts
+index 9b311d95..0550f18f 100644
+--- a/src/modules/chat/tests/useChatMessages.test.ts
++++ b/src/modules/chat/tests/useChatMessages.test.ts
+@@ -92,6 +92,24 @@ test('rebuilds a tool-use UI message when its separately received result changes
+   assert.equal(afterResultChange[0]?.toolResult?.content, 'updated file contents');
+ });
+ 
++test('treats missing tool result content as empty instead of crashing', () => {
++  const toolUse = message('tool-use-missing-content', {
++    kind: 'tool_use',
++    toolId: 'tool-missing-content',
++    toolName: 'Read',
++  });
++
++  for (const content of [undefined, null]) {
++    const toolResult = message('tool-result-missing-content', {
++      kind: 'tool_result',
++      toolId: 'tool-missing-content',
++      content: content as string | undefined,
++    });
++    const [row] = normalizedToChatMessages([toolUse, toolResult]);
++    assert.equal(row?.toolResult?.content, '');
++  }
++});
++
+ test('preserves existing UI objects when an older message is prepended', () => {
+   const first = message('first', { content: 'First loaded message' });
+   const second = message('second', { content: 'Second loaded message' });
+-- 
+2.53.0
+

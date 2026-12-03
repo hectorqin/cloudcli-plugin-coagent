@@ -1,7 +1,7 @@
 From b1babc32a5dee8fcca47fce561154aef1f6b4942 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 03:39:07 +0000
-Subject: [PATCH 6/12] fix(sessions): walk child trees to any depth and batch them
+Subject: [PATCH 6/21] fix(sessions): walk child trees to any depth and batch them
  per project list
 
 Child trees stopped at 8 levels while every attached child was still

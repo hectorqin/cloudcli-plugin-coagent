@@ -1,0 +1,75 @@
+From 1b98d1a00fb7f0f62ce4235598b26f723011e567 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:40:14 +0000
+Subject: [PATCH 20/21] fix(antigravity): preserve live ACP tool names
+
+---
+ server/modules/providers/acp/acp-runtime.ts          | 3 ++-
+ server/modules/providers/tests/acp-provider.test.ts  | 1 +
+ src/modules/chat/hooks/useSessionStore.ts            | 1 +
+ src/modules/chat/tests/sessionStoreTruncate.test.tsx | 2 ++
+ 4 files changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+index 1139c796..4efca940 100644
+--- a/server/modules/providers/acp/acp-runtime.ts
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -99,9 +99,10 @@ export function normalizeAcpUpdate(
+ 
+       const output = update.rawOutput ?? update.content;
+       const outputContent = contentText(output) || (output === undefined ? '' : JSON.stringify(output) ?? '');
++      const updatedToolName = update.title || update.kind;
+       const common = {
+         toolId: update.toolCallId,
+-        toolName: update.title || update.kind || 'tool',
++        ...(updatedToolName ? { toolName: updatedToolName } : {}),
+         toolInput: update.rawInput,
+         status: update.status,
+         sessionId,
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index d46c850c..1291648d 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -143,6 +143,7 @@ test('ACP tool updates emit results at completion and only input-bearing live up
+   });
+   assert.equal(inputUpdate?.kind, 'tool_use');
+   assert.deepEqual(inputUpdate?.toolInput, { path: 'README.md' });
++  assert.equal('toolName' in inputUpdate!, false);
+   assert.equal('content' in inputUpdate!, false);
+   assert.equal('isError' in inputUpdate!, false);
+   assert.equal('toolUseResult' in inputUpdate!, false);
+diff --git a/src/modules/chat/hooks/useSessionStore.ts b/src/modules/chat/hooks/useSessionStore.ts
+index 617bf955..1d6d6000 100644
+--- a/src/modules/chat/hooks/useSessionStore.ts
++++ b/src/modules/chat/hooks/useSessionStore.ts
+@@ -776,6 +776,7 @@ export function useSessionStore() {
+         // This is an update to the original tool card, not a new timeline row.
+         id: existing.id,
+         timestamp: existing.timestamp,
++        toolName: existing.toolName ?? normalizedMessage.toolName,
+         toolInput: normalizedMessage.toolInput ?? existing.toolInput,
+         status: normalizedMessage.status ?? existing.status,
+       };
+diff --git a/src/modules/chat/tests/sessionStoreTruncate.test.tsx b/src/modules/chat/tests/sessionStoreTruncate.test.tsx
+index 6aeda265..ce1ac588 100644
+--- a/src/modules/chat/tests/sessionStoreTruncate.test.tsx
++++ b/src/modules/chat/tests/sessionStoreTruncate.test.tsx
+@@ -247,6 +247,7 @@ describe('appendRealtime', () => {
+       result.current.appendRealtime('session-1', toolMessage({
+         id: 'tool-update',
+         timestamp: '2026-01-01T00:00:01.000Z',
++        toolName: 'tool',
+         toolInput: { path: 'README.md' },
+         status: 'in_progress',
+       }));
+@@ -263,6 +264,7 @@ describe('appendRealtime', () => {
+     const stored = result.current.getMessages('session-1');
+     assert.equal(stored.filter((message) => message.kind === 'tool_use').length, 1);
+     assert.equal(stored[0]?.id, 'tool-call');
++    assert.equal(stored[0]?.toolName, 'Read');
+     assert.deepEqual(stored[0]?.toolInput, { path: 'README.md' });
+     assert.equal(stored[0]?.status, 'in_progress');
+ 
+-- 
+2.53.0
+

@@ -1,0 +1,211 @@
+From c6f402ada38ee35ac93d2759dfbb5cbb8f6adc12 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:19:58 +0000
+Subject: [PATCH 15/21] fix(antigravity): read ACP token usage
+
+---
+ .../services/provider-token-usage.service.ts  | 67 +++++++++++++++++++
+ .../provider-token-usage.service.test.ts      | 66 +++++++++++++++++-
+ .../providers/tests/provider.routes.test.ts   | 19 ++++++
+ 3 files changed, 151 insertions(+), 1 deletion(-)
+
+diff --git a/server/modules/providers/services/provider-token-usage.service.ts b/server/modules/providers/services/provider-token-usage.service.ts
+index 5d7e1035..68e72d2f 100644
+--- a/server/modules/providers/services/provider-token-usage.service.ts
++++ b/server/modules/providers/services/provider-token-usage.service.ts
+@@ -232,6 +232,61 @@ function emptyCodexTokenUsage(): TokenUsageResult {
+   };
+ }
+ 
++function emptyAcpTokenUsage(): TokenUsageResult {
++  return {
++    used: 0,
++    total: 0,
++    inputTokens: 0,
++    outputTokens: 0,
++    breakdown: { input: 0, output: 0 },
++  };
++}
++
++/** Combines ACP's latest context snapshot with its latest billable turn. */
++function findAcpTokenUsage(fileContent: string): TokenUsageResult {
++  let contextBudget: AnyRecord | null = null;
++  let billableBudget: AnyRecord | null = null;
++
++  for (const line of fileContent.trim().split('\n')) {
++    try {
++      const entry = JSON.parse(line) as AnyRecord;
++      const budget = entry.kind === 'status' && entry.text === 'token_budget'
++        && entry.tokenBudget && typeof entry.tokenBudget === 'object'
++        ? entry.tokenBudget as AnyRecord
++        : null;
++      if (!budget) continue;
++      if ('inputTokens' in budget || 'outputTokens' in budget) {
++        billableBudget = budget;
++      } else {
++        contextBudget = budget;
++      }
++    } catch {
++      // Ignore incomplete or malformed transcript rows.
++    }
++  }
++
++  if (!contextBudget && !billableBudget) return emptyAcpTokenUsage();
++
++  const inputTokens = readUsageNumber(billableBudget?.inputTokens);
++  const outputTokens = readUsageNumber(billableBudget?.outputTokens);
++  const result: TokenUsageResult = {
++    used: readUsageNumber(contextBudget?.used ?? billableBudget?.used),
++    total: readUsageNumber(contextBudget?.total ?? billableBudget?.total),
++    inputTokens,
++    outputTokens,
++    breakdown: { input: inputTokens, output: outputTokens },
++  };
++  if (billableBudget) {
++    result.cacheReadTokens = readUsageNumber(billableBudget.cacheReadTokens);
++    result.cacheCreationTokens = readUsageNumber(billableBudget.cacheCreationTokens);
++    result.cacheTokens = readUsageNumber(
++      billableBudget.cacheTokens
++        ?? result.cacheReadTokens + result.cacheCreationTokens,
++    );
++  }
++  return result;
++}
++
+ /**
+  * Latest context-window usage from a Claude transcript's already-parsed rows.
+  *
+@@ -497,6 +552,18 @@ export function createProviderTokenUsageService(
+           ?? emptyCodexTokenUsage();
+       }
+ 
++      if (session.provider === 'antigravity') {
++        const safeProviderSessionId = providerSessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
++        const sessionFilePath = path.join(
++          dependencies.getHomeDirectory(),
++          '.cloudcli',
++          'acp-sessions',
++          `${safeProviderSessionId}.jsonl`,
++        );
++        if (!dependencies.fileExists(sessionFilePath)) return emptyAcpTokenUsage();
++        return findAcpTokenUsage(await dependencies.readTextFile(sessionFilePath));
++      }
++
+       let sessionFilePath = session.jsonl_path;
+       if (!sessionFilePath) {
+         if (!session.project_path) {
+diff --git a/server/modules/providers/tests/provider-token-usage.service.test.ts b/server/modules/providers/tests/provider-token-usage.service.test.ts
+index c544c813..6ca67a76 100644
+--- a/server/modules/providers/tests/provider-token-usage.service.test.ts
++++ b/server/modules/providers/tests/provider-token-usage.service.test.ts
+@@ -1,5 +1,5 @@
+ import assert from 'node:assert/strict';
+-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
++import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+ import { tmpdir } from 'node:os';
+ import path from 'node:path';
+ import test from 'node:test';
+@@ -119,6 +119,70 @@ test('Codex token usage uses the latest token_count snapshot', async () => {
+   }
+ });
+ 
++test('Antigravity token usage combines the latest context snapshot and billable turn', async () => {
++  const tempDirectory = await mkdtemp(path.join(tmpdir(), 'provider-token-usage-antigravity-'));
++  const transcriptDirectory = path.join(tempDirectory, '.cloudcli', 'acp-sessions');
++  const sessionFilePath = path.join(transcriptDirectory, 'provider-session.jsonl');
++
++  try {
++    await mkdir(transcriptDirectory, { recursive: true });
++    await writeFile(sessionFilePath, [
++      JSON.stringify({
++        kind: 'status', text: 'token_budget',
++        tokenBudget: { used: 100, total: 1_000 },
++      }),
++      JSON.stringify({
++        kind: 'status', text: 'token_budget',
++        tokenBudget: {
++          used: 30, total: 0, inputTokens: 22, outputTokens: 8,
++          cacheReadTokens: 5, cacheCreationTokens: 2, cacheTokens: 7,
++        },
++      }),
++      JSON.stringify({
++        kind: 'status', text: 'token_budget',
++        tokenBudget: { used: 240, total: 1_000 },
++      }),
++    ].join('\n'));
++
++    const service = createProviderTokenUsageService({
++      getSessionById: () => createSessionRow({ provider: 'antigravity' }),
++      getHomeDirectory: () => tempDirectory,
++    });
++
++    assert.deepEqual(await service.getSessionTokenUsage('app-session'), {
++      used: 240,
++      total: 1_000,
++      inputTokens: 22,
++      outputTokens: 8,
++      cacheReadTokens: 5,
++      cacheCreationTokens: 2,
++      cacheTokens: 7,
++      breakdown: { input: 22, output: 8 },
++    });
++  } finally {
++    await rm(tempDirectory, { recursive: true, force: true });
++  }
++});
++
++test('Antigravity token usage is empty when its CloudCLI transcript is missing', async () => {
++  const tempDirectory = await mkdtemp(path.join(tmpdir(), 'provider-token-usage-antigravity-missing-'));
++  try {
++    const service = createProviderTokenUsageService({
++      getSessionById: () => createSessionRow({ provider: 'antigravity' }),
++      getHomeDirectory: () => tempDirectory,
++    });
++    assert.deepEqual(await service.getSessionTokenUsage('app-session'), {
++      used: 0,
++      total: 0,
++      inputTokens: 0,
++      outputTokens: 0,
++      breakdown: { input: 0, output: 0 },
++    });
++  } finally {
++    await rm(tempDirectory, { recursive: true, force: true });
++  }
++});
++
+ test('OpenCode token usage resolves its provider-native id from the session row', async () => {
+   const tempDirectory = await mkdtemp(path.join(tmpdir(), 'provider-token-usage-opencode-'));
+   const databasePath = path.join(tempDirectory, 'opencode.db');
+diff --git a/server/modules/providers/tests/provider.routes.test.ts b/server/modules/providers/tests/provider.routes.test.ts
+index a8ae3928..32904c47 100644
+--- a/server/modules/providers/tests/provider.routes.test.ts
++++ b/server/modules/providers/tests/provider.routes.test.ts
+@@ -244,6 +244,25 @@ test('Antigravity model routes expose models and persist the session selection',
+   });
+ });
+ 
++test('Antigravity token usage route returns an empty result when no transcript exists', async () => {
++  await withProviderServer(async (baseUrl, workspacePath) => {
++    sessionsDb.createAppSession(
++      'antigravity-usage-missing-transcript',
++      'antigravity',
++      workspacePath,
++    );
++    const response = await fetch(
++      `${baseUrl}/api/providers/sessions/antigravity-usage-missing-transcript/token-usage`,
++    );
++    const payload = await response.json() as { data: { used: number; inputTokens: number; outputTokens: number } };
++
++    assert.equal(response.status, 200);
++    assert.equal(payload.data.used, 0);
++    assert.equal(payload.data.inputTokens, 0);
++    assert.equal(payload.data.outputTokens, 0);
++  });
++});
++
+ test('permission mode is persisted per session and seeds the project selection', async () => {
+   await withProviderServer(async (baseUrl, workspacePath) => {
+     sessionsDb.createAppSession('mode-session', 'codex', workspacePath);
+-- 
+2.53.0
+

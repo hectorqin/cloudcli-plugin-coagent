@@ -146,7 +146,7 @@ so the script copies the build into `~/.claude-code-ui/plugins/cloudcli-coagent`
 |---|---|
 | 1.37.9 – 1.37.10 | Core workflow and the CoAgent tab. Tool calls show as plain rows; handoff and worktree removal stay conservative because the session status is unknown. |
 | **1.37.11 and newer** | Adds live chat tool cards (`toolRenderers`, upstream #1862) and session-status-aware recovery, handoff and cleanup (`GET /api/agent/sessions/:id`, upstream #1863). |
-| Fork `coagent/v1.37.11-coagent.8` at https://github.com/hectorqin/claudecodeui | Also sidebar grouping of worktree projects (pending upstream #1861) and one-click archive/delete of worker projects and sessions (upstream #1880), worker sessions nested under the lead in the sidebar (child sessions, `childSessions` capability), and the generic ACP provider with the Antigravity (`agy acp`) preset needed for `antigravity` workers (see `docs/ANTIGRAVITY.md`). |
+| Fork `coagent/v1.37.11-coagent.9` at https://github.com/hectorqin/claudecodeui | Also sidebar grouping of worktree projects (pending upstream #1861) and one-click archive/delete of worker projects and sessions (upstream #1880), worker sessions nested under the lead in the sidebar (child sessions, `childSessions` capability), and the generic ACP provider with the Antigravity (`agy acp`) preset needed for `antigravity` workers (see `docs/ANTIGRAVITY.md`). |
 
 Unsupported hosts fall back to their normal tool-call display; none of the enhancements is required for the core
 workflow.
@@ -225,4 +225,4 @@ See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 ## License
 
 MIT for the plugin. The files in `patches/` modify CloudCLI and are AGPL-3.0 like CloudCLI itself; see `LICENSE`.
-The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.11-coagent.8`).
+The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.11-coagent.9`).

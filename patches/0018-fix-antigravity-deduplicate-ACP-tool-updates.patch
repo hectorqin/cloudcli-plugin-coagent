@@ -1,0 +1,329 @@
+From b5a4e457282922f625028ba7e98622b6de857be9 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:32:47 +0000
+Subject: [PATCH 18/21] fix(antigravity): deduplicate ACP tool updates
+
+---
+ server/modules/providers/acp/acp-runtime.ts   | 19 ++++++++---
+ .../antigravity-sessions.provider.ts          | 14 ++++++++
+ .../services/provider-token-usage.service.ts  | 10 ++++--
+ .../providers/tests/acp-provider.test.ts      | 34 +++++++++++++++++++
+ .../fixtures/antigravity-acp-history.jsonl    |  4 ++-
+ .../provider-token-usage.service.test.ts      | 21 ++++++++++++
+ src/modules/chat/ChatInterface.tsx            | 12 ++-----
+ .../chat/tests/messageModelLabel.test.tsx     | 15 ++++++--
+ .../chat/transcript/MessageComponent.tsx      |  9 ++---
+ src/modules/chat/utils/providerLabel.ts       | 14 ++++++++
+ 10 files changed, 124 insertions(+), 28 deletions(-)
+ create mode 100644 src/modules/chat/utils/providerLabel.ts
+
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+index 669e98ed..1139c796 100644
+--- a/server/modules/providers/acp/acp-runtime.ts
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -94,19 +94,28 @@ export function normalizeAcpUpdate(
+         provider,
+       })];
+     case 'tool_call_update': {
++      const terminal = update.status === 'completed' || update.status === 'failed';
++      if (!terminal && update.rawInput === undefined) return [];
++
+       const output = update.rawOutput ?? update.content;
+       const outputContent = contentText(output) || (output === undefined ? '' : JSON.stringify(output) ?? '');
+-      return [createNormalizedMessage({
+-        kind: update.status === 'completed' || update.status === 'failed' ? 'tool_result' : 'tool_use',
++      const common = {
+         toolId: update.toolCallId,
+         toolName: update.title || update.kind || 'tool',
+         toolInput: update.rawInput,
+-        content: outputContent,
+-        isError: update.status === 'failed',
+-        toolUseResult: output,
+         status: update.status,
+         sessionId,
+         provider,
++      };
++      return [createNormalizedMessage(terminal ? {
++        ...common,
++        kind: 'tool_result',
++        content: outputContent,
++        isError: update.status === 'failed',
++        toolUseResult: output,
++      } : {
++        ...common,
++        kind: 'tool_use',
+       })];
+     }
+     case 'usage_update': {
+diff --git a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+index 03d0e053..f2b7b59b 100644
+--- a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
++++ b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+@@ -19,6 +19,7 @@ function normalizeStoredMessage(message: NormalizedMessage): NormalizedMessage {
+ 
+ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string): NormalizedMessage[] {
+   const collapsed: NormalizedMessage[] = [];
++  const toolUseIndexes = new Map<string, number>();
+   let text = '';
+   let timestamp: string | undefined;
+   const flush = () => {
+@@ -42,6 +43,19 @@ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string
+     }
+     flush();
+     if (!['session_created', 'status', 'complete'].includes(message.kind)) {
++      if (message.kind === 'tool_use' && message.toolId) {
++        const existingIndex = toolUseIndexes.get(message.toolId);
++        if (existingIndex !== undefined) {
++          const existing = collapsed[existingIndex]!;
++          collapsed[existingIndex] = {
++            ...existing,
++            toolInput: message.toolInput ?? existing.toolInput,
++            status: message.status ?? existing.status,
++          };
++          continue;
++        }
++        toolUseIndexes.set(message.toolId, collapsed.length);
++      }
+       collapsed.push({ ...message, sessionId });
+     }
+   }
+diff --git a/server/modules/providers/services/provider-token-usage.service.ts b/server/modules/providers/services/provider-token-usage.service.ts
+index 68e72d2f..df8ff9e0 100644
+--- a/server/modules/providers/services/provider-token-usage.service.ts
++++ b/server/modules/providers/services/provider-token-usage.service.ts
+@@ -243,7 +243,7 @@ function emptyAcpTokenUsage(): TokenUsageResult {
+ }
+ 
+ /** Combines ACP's latest context snapshot with its latest billable turn. */
+-function findAcpTokenUsage(fileContent: string): TokenUsageResult {
++function findAcpTokenUsage(fileContent: string): TokenUsageResult | null {
+   let contextBudget: AnyRecord | null = null;
+   let billableBudget: AnyRecord | null = null;
+ 
+@@ -265,7 +265,7 @@ function findAcpTokenUsage(fileContent: string): TokenUsageResult {
+     }
+   }
+ 
+-  if (!contextBudget && !billableBudget) return emptyAcpTokenUsage();
++  if (!contextBudget && !billableBudget) return null;
+ 
+   const inputTokens = readUsageNumber(billableBudget?.inputTokens);
+   const outputTokens = readUsageNumber(billableBudget?.outputTokens);
+@@ -561,7 +561,11 @@ export function createProviderTokenUsageService(
+           `${safeProviderSessionId}.jsonl`,
+         );
+         if (!dependencies.fileExists(sessionFilePath)) return emptyAcpTokenUsage();
+-        return findAcpTokenUsage(await dependencies.readTextFile(sessionFilePath));
++        const tail = await dependencies.readTextFileTail(sessionFilePath, TOKEN_USAGE_TAIL_BYTES);
++        const tailUsage = findAcpTokenUsage(tail.content);
++        if (tailUsage || tail.isComplete) return tailUsage ?? emptyAcpTokenUsage();
++        return findAcpTokenUsage(await dependencies.readTextFile(sessionFilePath))
++          ?? emptyAcpTokenUsage();
+       }
+ 
+       let sessionFilePath = session.jsonl_path;
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index ec582895..d46c850c 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -128,11 +128,45 @@ test('recorded Antigravity ACP frames normalize into CloudCLI events', async ()
+   });
+ });
+ 
++test('ACP tool updates emit results at completion and only input-bearing live updates before it', () => {
++  assert.deepEqual(normalizeAcpUpdate('antigravity', 'app-session', {
++    sessionUpdate: 'tool_call_update',
++    toolCallId: 'tool-1',
++    status: 'in_progress',
++  }), []);
++
++  const [inputUpdate] = normalizeAcpUpdate('antigravity', 'app-session', {
++    sessionUpdate: 'tool_call_update',
++    toolCallId: 'tool-1',
++    status: 'in_progress',
++    rawInput: { path: 'README.md' },
++  });
++  assert.equal(inputUpdate?.kind, 'tool_use');
++  assert.deepEqual(inputUpdate?.toolInput, { path: 'README.md' });
++  assert.equal('content' in inputUpdate!, false);
++  assert.equal('isError' in inputUpdate!, false);
++  assert.equal('toolUseResult' in inputUpdate!, false);
++
++  const [result] = normalizeAcpUpdate('antigravity', 'app-session', {
++    sessionUpdate: 'tool_call_update',
++    toolCallId: 'tool-1',
++    status: 'completed',
++  });
++  assert.equal(result?.kind, 'tool_result');
++  assert.equal(result?.content, '');
++  assert.equal(result?.isError, false);
++});
++
+ test('Antigravity history upgrades legacy tool results and preserves current tool results', async () => {
+   const result = await new AntigravitySessionsProvider().fetchHistory('app-session', {
+     transcriptPath: HISTORY_FIXTURE,
+   });
+   const toolResults = result.messages.filter((message) => message.kind === 'tool_result');
++  const toolUses = result.messages.filter((message) => message.kind === 'tool_use');
++
++  assert.equal(toolUses.length, 2);
++  assert.deepEqual(toolUses[0]?.toolInput, { command: 'final' });
++  assert.equal(toolUses[0]?.status, 'in_progress');
+ 
+   assert.deepEqual(toolResults.map((message) => ({
+     content: message.content,
+diff --git a/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl b/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
+index 4b620b0e..ed45a8ab 100644
+--- a/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
++++ b/server/modules/providers/tests/fixtures/antigravity-acp-history.jsonl
+@@ -1,4 +1,6 @@
+-{"id":"legacy-use","sessionId":"provider-session","timestamp":"2026-12-01T00:00:00.000Z","provider":"antigravity","kind":"tool_use","toolId":"legacy-tool","toolName":"Shell"}
++{"id":"legacy-use","sessionId":"provider-session","timestamp":"2026-12-01T00:00:00.000Z","provider":"antigravity","kind":"tool_use","toolId":"legacy-tool","toolName":"Shell","toolInput":{"command":"first"},"status":"pending"}
++{"id":"legacy-use-update-1","sessionId":"provider-session","timestamp":"2026-12-01T00:00:00.250Z","provider":"antigravity","kind":"tool_use","toolId":"legacy-tool","toolName":"Shell","status":"in_progress"}
++{"id":"legacy-use-update-2","sessionId":"provider-session","timestamp":"2026-12-01T00:00:00.500Z","provider":"antigravity","kind":"tool_use","toolId":"legacy-tool","toolName":"Shell","toolInput":{"command":"final"},"status":"in_progress"}
+ {"id":"legacy-result","sessionId":"provider-session","timestamp":"2026-12-01T00:00:01.000Z","provider":"antigravity","kind":"tool_result","toolId":"legacy-tool","toolResult":{"content":"legacy output","isError":true,"toolUseResult":{"exitCode":1}}}
+ {"id":"current-use","sessionId":"provider-session","timestamp":"2026-12-01T00:00:02.000Z","provider":"antigravity","kind":"tool_use","toolId":"current-tool","toolName":"Shell"}
+ {"id":"current-result","sessionId":"provider-session","timestamp":"2026-12-01T00:00:03.000Z","provider":"antigravity","kind":"tool_result","toolId":"current-tool","content":"current output","isError":false,"toolUseResult":{"exitCode":0}}
+diff --git a/server/modules/providers/tests/provider-token-usage.service.test.ts b/server/modules/providers/tests/provider-token-usage.service.test.ts
+index 6ca67a76..eded50c9 100644
+--- a/server/modules/providers/tests/provider-token-usage.service.test.ts
++++ b/server/modules/providers/tests/provider-token-usage.service.test.ts
+@@ -183,6 +183,27 @@ test('Antigravity token usage is empty when its CloudCLI transcript is missing',
+   }
+ });
+ 
++test('Antigravity token usage reads only the transcript tail when it contains a budget', async () => {
++  const service = createProviderTokenUsageService({
++    getSessionById: () => createSessionRow({ provider: 'antigravity' }),
++    getHomeDirectory: () => '/home/test',
++    fileExists: () => true,
++    readTextFileTail: async () => ({
++      content: JSON.stringify({
++        kind: 'status', text: 'token_budget',
++        tokenBudget: { used: 50, total: 500, inputTokens: 40, outputTokens: 10 },
++      }),
++      isComplete: false,
++    }),
++    readTextFile: () => { throw new Error('full read must not happen when the tail has usage'); },
++  });
++
++  const usage = await service.getSessionTokenUsage('app-session');
++  assert.equal(usage.used, 50);
++  assert.equal(usage.inputTokens, 40);
++  assert.equal(usage.outputTokens, 10);
++});
++
+ test('OpenCode token usage resolves its provider-native id from the session row', async () => {
+   const tempDirectory = await mkdtemp(path.join(tmpdir(), 'provider-token-usage-opencode-'));
+   const databasePath = path.join(tempDirectory, 'opencode.db');
+diff --git a/src/modules/chat/ChatInterface.tsx b/src/modules/chat/ChatInterface.tsx
+index 91e04fc0..aee36e88 100644
+--- a/src/modules/chat/ChatInterface.tsx
++++ b/src/modules/chat/ChatInterface.tsx
+@@ -31,6 +31,7 @@ import {
+ import ChatMessagesPane from '@/modules/chat/transcript/ChatMessagesPane';
+ import ChatComposer from '@/modules/chat/composer/ChatComposer';
+ import CommandResultModal from '@/modules/chat/modals/CommandResultModal';
++import { getProviderLabel } from '@/modules/chat/utils/providerLabel';
+ 
+ type ChatInterfaceProps = {
+   isActive: boolean;
+@@ -486,16 +487,7 @@ function ChatInterface({
+   // overlapping the last message.
+   const hasActivityIndicator = Boolean(sessionActivity && pendingPermissionRequests.length === 0);
+ 
+-  const selectedProviderLabel =
+-    provider === 'cursor'
+-      ? t('messageTypes.cursor')
+-      : provider === 'codex'
+-        ? t('messageTypes.codex')
+-        : provider === 'opencode'
+-            ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
+-          : provider === 'antigravity'
+-            ? t('messageTypes.antigravity', { defaultValue: 'Antigravity' })
+-          : t('messageTypes.claude');
++  const selectedProviderLabel = getProviderLabel(provider, t);
+ 
+   if (!selectedProject) {
+     return (
+diff --git a/src/modules/chat/tests/messageModelLabel.test.tsx b/src/modules/chat/tests/messageModelLabel.test.tsx
+index c9e408fb..0a34d39e 100644
+--- a/src/modules/chat/tests/messageModelLabel.test.tsx
++++ b/src/modules/chat/tests/messageModelLabel.test.tsx
+@@ -60,13 +60,24 @@ test('the model the backend reported survives the conversion into a rendered mes
+   assert.equal(unlabelled?.model, undefined);
+ });
+ 
+-const renderMessage = (message: ChatMessage) =>
++const renderMessage = (message: ChatMessage, provider = 'claude') =>
+   render(
+     <UiPreferencesProvider>
+-      <MessageComponent message={message} prevMessage={null} createDiff={() => []} provider="claude" />
++      <MessageComponent message={message} prevMessage={null} createDiff={() => []} provider={provider} />
+     </UiPreferencesProvider>,
+   );
+ 
++test('an Antigravity reply is labelled with its provider instead of Claude', () => {
++  const { getByText, queryByText } = renderMessage({
++    type: 'assistant',
++    content: 'Hydrogen response.',
++    timestamp: '2026-08-19T12:00:00.000Z',
++  }, 'antigravity');
++
++  assert.ok(getByText('Antigravity'));
++  assert.equal(queryByText('Claude'), null);
++});
++
+ describe('the model label in the message footer', () => {
+   it('names the model that answered, beside the copy control', () => {
+     const { container } = renderMessage({
+diff --git a/src/modules/chat/transcript/MessageComponent.tsx b/src/modules/chat/transcript/MessageComponent.tsx
+index 8d65a519..e319d963 100644
+--- a/src/modules/chat/transcript/MessageComponent.tsx
++++ b/src/modules/chat/transcript/MessageComponent.tsx
+@@ -17,6 +17,7 @@ import MessageSpeakControl from '@/modules/chat/transcript/MessageSpeakControl';
+ import { useIsExportingTranscript } from '@/modules/chat/context/TranscriptRenderContext';
+ import { MemoryCitations } from '@/modules/chat/transcript/MemoryCitations';
+ import { useDismissSideQuestion } from '@/modules/chat/hooks/useSideQuestions';
++import { getProviderLabel } from '@/modules/chat/utils/providerLabel';
+ 
+ type MessageComponentProps = {
+   message: ChatMessage;
+@@ -313,13 +314,7 @@ const MessageComponent = memo(({ message, prevMessage, createDiff, onFileOpen, s
+                   ? t('messageTypes.error')
+                   : message.type === 'tool'
+                     ? t('messageTypes.tool')
+-                    : (provider === 'cursor'
+-                        ? t('messageTypes.cursor')
+-                        : provider === 'codex'
+-                          ? t('messageTypes.codex')
+-                          : provider === 'opencode'
+-                              ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
+-                              : t('messageTypes.claude'))}
++                    : getProviderLabel(provider, t)}
+               </div>
+             </div>
+           )}
+diff --git a/src/modules/chat/utils/providerLabel.ts b/src/modules/chat/utils/providerLabel.ts
+new file mode 100644
+index 00000000..4e15988c
+--- /dev/null
++++ b/src/modules/chat/utils/providerLabel.ts
+@@ -0,0 +1,14 @@
++import type { TFunction } from 'i18next';
++
++import type { LLMProvider } from '@/shared/types';
++
++export function getProviderLabel(
++  provider: LLMProvider | string,
++  t: TFunction<'chat'>,
++): string {
++  if (provider === 'cursor') return t('messageTypes.cursor');
++  if (provider === 'codex') return t('messageTypes.codex');
++  if (provider === 'opencode') return t('messageTypes.opencode', { defaultValue: 'OpenCode' });
++  if (provider === 'antigravity') return t('messageTypes.antigravity', { defaultValue: 'Antigravity' });
++  return t('messageTypes.claude');
++}
+-- 
+2.53.0
+

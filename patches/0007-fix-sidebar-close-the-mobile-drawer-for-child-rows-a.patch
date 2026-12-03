@@ -1,7 +1,7 @@
 From e19898b48f6624811f1526670793305a95da9d6a Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 03:39:10 +0000
-Subject: [PATCH 7/12] fix(sidebar): close the mobile drawer for child rows and mark
+Subject: [PATCH 7/21] fix(sidebar): close the mobile drawer for child rows and mark
  their background work
 
 Tapping a child that runs in the already-selected project left the

@@ -1,0 +1,240 @@
+From 568c783e3df29cb75f927966227c27f267c42ec5 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:39:42 +0000
+Subject: [PATCH 19/21] fix(antigravity): merge live ACP tool updates
+
+---
+ .../services/provider-token-usage.service.ts  | 29 +++++++++---
+ .../provider-token-usage.service.test.ts      | 46 ++++++++++++++++--
+ src/modules/chat/hooks/useSessionStore.ts     | 21 ++++++++-
+ .../chat/tests/sessionStoreTruncate.test.tsx  | 47 +++++++++++++++++++
+ 4 files changed, 131 insertions(+), 12 deletions(-)
+
+diff --git a/server/modules/providers/services/provider-token-usage.service.ts b/server/modules/providers/services/provider-token-usage.service.ts
+index df8ff9e0..1fbe440e 100644
+--- a/server/modules/providers/services/provider-token-usage.service.ts
++++ b/server/modules/providers/services/provider-token-usage.service.ts
+@@ -242,8 +242,14 @@ function emptyAcpTokenUsage(): TokenUsageResult {
+   };
+ }
+ 
++type AcpTokenUsageScan = {
++  usage: TokenUsageResult | null;
++  hasContextBudget: boolean;
++  hasBillableBudget: boolean;
++};
++
+ /** Combines ACP's latest context snapshot with its latest billable turn. */
+-function findAcpTokenUsage(fileContent: string): TokenUsageResult | null {
++function scanAcpTokenUsage(fileContent: string): AcpTokenUsageScan {
+   let contextBudget: AnyRecord | null = null;
+   let billableBudget: AnyRecord | null = null;
+ 
+@@ -265,7 +271,9 @@ function findAcpTokenUsage(fileContent: string): TokenUsageResult | null {
+     }
+   }
+ 
+-  if (!contextBudget && !billableBudget) return null;
++  if (!contextBudget && !billableBudget) {
++    return { usage: null, hasContextBudget: false, hasBillableBudget: false };
++  }
+ 
+   const inputTokens = readUsageNumber(billableBudget?.inputTokens);
+   const outputTokens = readUsageNumber(billableBudget?.outputTokens);
+@@ -284,7 +292,11 @@ function findAcpTokenUsage(fileContent: string): TokenUsageResult | null {
+         ?? result.cacheReadTokens + result.cacheCreationTokens,
+     );
+   }
+-  return result;
++  return {
++    usage: result,
++    hasContextBudget: contextBudget !== null,
++    hasBillableBudget: billableBudget !== null,
++  };
+ }
+ 
+ /**
+@@ -562,9 +574,14 @@ export function createProviderTokenUsageService(
+         );
+         if (!dependencies.fileExists(sessionFilePath)) return emptyAcpTokenUsage();
+         const tail = await dependencies.readTextFileTail(sessionFilePath, TOKEN_USAGE_TAIL_BYTES);
+-        const tailUsage = findAcpTokenUsage(tail.content);
+-        if (tailUsage || tail.isComplete) return tailUsage ?? emptyAcpTokenUsage();
+-        return findAcpTokenUsage(await dependencies.readTextFile(sessionFilePath))
++        const tailScan = scanAcpTokenUsage(tail.content);
++        if (
++          tail.isComplete
++          || (tailScan.hasContextBudget && tailScan.hasBillableBudget)
++        ) {
++          return tailScan.usage ?? emptyAcpTokenUsage();
++        }
++        return scanAcpTokenUsage(await dependencies.readTextFile(sessionFilePath)).usage
+           ?? emptyAcpTokenUsage();
+       }
+ 
+diff --git a/server/modules/providers/tests/provider-token-usage.service.test.ts b/server/modules/providers/tests/provider-token-usage.service.test.ts
+index eded50c9..e016d9eb 100644
+--- a/server/modules/providers/tests/provider-token-usage.service.test.ts
++++ b/server/modules/providers/tests/provider-token-usage.service.test.ts
+@@ -183,16 +183,22 @@ test('Antigravity token usage is empty when its CloudCLI transcript is missing',
+   }
+ });
+ 
+-test('Antigravity token usage reads only the transcript tail when it contains a budget', async () => {
++test('Antigravity token usage reads only the transcript tail when it contains both budget kinds', async () => {
+   const service = createProviderTokenUsageService({
+     getSessionById: () => createSessionRow({ provider: 'antigravity' }),
+     getHomeDirectory: () => '/home/test',
+     fileExists: () => true,
+     readTextFileTail: async () => ({
+-      content: JSON.stringify({
+-        kind: 'status', text: 'token_budget',
+-        tokenBudget: { used: 50, total: 500, inputTokens: 40, outputTokens: 10 },
+-      }),
++      content: [
++        JSON.stringify({
++          kind: 'status', text: 'token_budget',
++          tokenBudget: { used: 50, total: 500 },
++        }),
++        JSON.stringify({
++          kind: 'status', text: 'token_budget',
++          tokenBudget: { used: 50, total: 0, inputTokens: 40, outputTokens: 10 },
++        }),
++      ].join('\n'),
+       isComplete: false,
+     }),
+     readTextFile: () => { throw new Error('full read must not happen when the tail has usage'); },
+@@ -204,6 +210,36 @@ test('Antigravity token usage reads only the transcript tail when it contains a
+   assert.equal(usage.outputTokens, 10);
+ });
+ 
++test('Antigravity token usage falls back when an incomplete tail has only context usage', async () => {
++  const fullContent = [
++    JSON.stringify({
++      kind: 'status', text: 'token_budget',
++      tokenBudget: { used: 18, total: 0, inputTokens: 15, outputTokens: 3 },
++    }),
++    JSON.stringify({
++      kind: 'status', text: 'token_budget',
++      tokenBudget: { used: 200, total: 1_000 },
++    }),
++  ].join('\n');
++  let fullReads = 0;
++  const service = createProviderTokenUsageService({
++    getSessionById: () => createSessionRow({ provider: 'antigravity' }),
++    getHomeDirectory: () => '/home/test',
++    fileExists: () => true,
++    readTextFileTail: async () => ({
++      content: fullContent.split('\n')[1]!,
++      isComplete: false,
++    }),
++    readTextFile: async () => { fullReads += 1; return fullContent; },
++  });
++
++  const usage = await service.getSessionTokenUsage('app-session');
++  assert.equal(fullReads, 1);
++  assert.equal(usage.used, 200);
++  assert.equal(usage.inputTokens, 15);
++  assert.equal(usage.outputTokens, 3);
++});
++
+ test('OpenCode token usage resolves its provider-native id from the session row', async () => {
+   const tempDirectory = await mkdtemp(path.join(tmpdir(), 'provider-token-usage-opencode-'));
+   const databasePath = path.join(tempDirectory, 'opencode.db');
+diff --git a/src/modules/chat/hooks/useSessionStore.ts b/src/modules/chat/hooks/useSessionStore.ts
+index ae515da6..617bf955 100644
+--- a/src/modules/chat/hooks/useSessionStore.ts
++++ b/src/modules/chat/hooks/useSessionStore.ts
+@@ -762,7 +762,26 @@ export function useSessionStore() {
+       msg.sessionId === sessionId
+         ? msg
+         : { ...msg, sessionId };
+-    let updated = [...slot.realtimeMessages, normalizedMessage];
++    const existingToolUseIndex = normalizedMessage.kind === 'tool_use' && normalizedMessage.toolId
++      ? slot.realtimeMessages.findIndex((message) =>
++        message.kind === 'tool_use' && message.toolId === normalizedMessage.toolId)
++      : -1;
++    let updated: NormalizedMessage[];
++    if (existingToolUseIndex >= 0) {
++      const existing = slot.realtimeMessages[existingToolUseIndex]!;
++      updated = [...slot.realtimeMessages];
++      updated[existingToolUseIndex] = {
++        ...existing,
++        ...normalizedMessage,
++        // This is an update to the original tool card, not a new timeline row.
++        id: existing.id,
++        timestamp: existing.timestamp,
++        toolInput: normalizedMessage.toolInput ?? existing.toolInput,
++        status: normalizedMessage.status ?? existing.status,
++      };
++    } else {
++      updated = [...slot.realtimeMessages, normalizedMessage];
++    }
+     if (updated.length > MAX_REALTIME_MESSAGES) {
+       updated = updated.slice(-MAX_REALTIME_MESSAGES);
+     }
+diff --git a/src/modules/chat/tests/sessionStoreTruncate.test.tsx b/src/modules/chat/tests/sessionStoreTruncate.test.tsx
+index 78f440ff..6aeda265 100644
+--- a/src/modules/chat/tests/sessionStoreTruncate.test.tsx
++++ b/src/modules/chat/tests/sessionStoreTruncate.test.tsx
+@@ -4,6 +4,7 @@ import { act, renderHook } from '@testing-library/react';
+ import { afterEach, beforeEach, describe, it, vi } from 'vitest';
+ 
+ import type { NormalizedMessage } from '@/shared/types';
++import { normalizedToChatMessages } from '@/modules/chat/hooks/useChatMessages';
+ 
+ /**
+  * When an already-sent message is replaced, every client watching the session
+@@ -224,3 +225,49 @@ describe('truncateAt', () => {
+     );
+   });
+ });
++
++describe('appendRealtime', () => {
++  it('merges an ACP input update into its existing tool card before attaching the result', async () => {
++    const { useSessionStore } = await import('@/modules/chat/hooks/useSessionStore');
++    const { result } = renderHook(() => useSessionStore());
++    const toolMessage = (overrides: Partial<NormalizedMessage>): NormalizedMessage => ({
++      id: 'tool-call',
++      kind: 'tool_use',
++      provider: 'antigravity',
++      sessionId: 'session-1',
++      timestamp: '2026-01-01T00:00:00.000Z',
++      toolId: 'tool-1',
++      toolName: 'Read',
++      status: 'pending',
++      ...overrides,
++    } as NormalizedMessage);
++
++    act(() => {
++      result.current.appendRealtime('session-1', toolMessage({ toolInput: { path: 'draft.md' } }));
++      result.current.appendRealtime('session-1', toolMessage({
++        id: 'tool-update',
++        timestamp: '2026-01-01T00:00:01.000Z',
++        toolInput: { path: 'README.md' },
++        status: 'in_progress',
++      }));
++      result.current.appendRealtime('session-1', toolMessage({
++        id: 'tool-result',
++        kind: 'tool_result',
++        timestamp: '2026-01-01T00:00:02.000Z',
++        content: 'contents',
++        isError: false,
++        status: 'completed',
++      }));
++    });
++
++    const stored = result.current.getMessages('session-1');
++    assert.equal(stored.filter((message) => message.kind === 'tool_use').length, 1);
++    assert.equal(stored[0]?.id, 'tool-call');
++    assert.deepEqual(stored[0]?.toolInput, { path: 'README.md' });
++    assert.equal(stored[0]?.status, 'in_progress');
++
++    const [card] = normalizedToChatMessages(stored);
++    assert.deepEqual(JSON.parse(String(card?.toolInput)), { path: 'README.md' });
++    assert.equal(card?.toolResult?.content, 'contents');
++  });
++});
+-- 
+2.53.0
+

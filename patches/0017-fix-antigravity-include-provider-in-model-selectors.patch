@@ -1,0 +1,102 @@
+From 117a2f205500dc4579b1b5268cd79f0f2877f183 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:23:34 +0000
+Subject: [PATCH 17/21] fix(antigravity): include provider in model selectors
+
+---
+ server/modules/commands/commands.routes.ts             |  3 ++-
+ server/modules/commands/tests/commands.test.ts         | 10 ++++++++++
+ src/modules/chat/ChatInterface.tsx                     |  2 ++
+ src/modules/chat/modals/ModelLibraryPanel.tsx          |  1 +
+ .../chat/transcript/ProviderSelectionEmptyState.tsx    |  2 ++
+ 5 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/server/modules/commands/commands.routes.ts b/server/modules/commands/commands.routes.ts
+index 05833f3a..0fff52c1 100644
+--- a/server/modules/commands/commands.routes.ts
++++ b/server/modules/commands/commands.routes.ts
+@@ -45,13 +45,14 @@ const providerModelsService = dependencies.models;
+ const process = dependencies.runtime;
+ const router = express.Router();
+ 
+-const MODEL_PROVIDERS = ["claude", "cursor", "codex", "opencode"];
++const MODEL_PROVIDERS = ["claude", "cursor", "codex", "opencode", "antigravity"];
+ 
+ const MODEL_PROVIDER_LABELS = {
+   claude: "Claude",
+   cursor: "Cursor",
+   codex: "Codex",
+   opencode: "OpenCode",
++  antigravity: "Antigravity",
+ };
+ 
+ const readModelProvider = (value) => {
+diff --git a/server/modules/commands/tests/commands.test.ts b/server/modules/commands/tests/commands.test.ts
+index 9f3eb56a..09e0779c 100644
+--- a/server/modules/commands/tests/commands.test.ts
++++ b/server/modules/commands/tests/commands.test.ts
+@@ -84,6 +84,16 @@ test('models command falls back to claude for unsupported providers', async () =
+   assert.equal(data.current.provider, 'claude');
+ });
+ 
++test('models command keeps Antigravity as the active provider', async () => {
++  const result = await executeCommand('/models', { provider: 'antigravity' });
++  const data = result.data as { current: { provider: string; providerLabel: string } };
++  assert.deepEqual(data.current, {
++    provider: 'antigravity',
++    providerLabel: 'Antigravity',
++    model: 'default',
++  });
++});
++
+ test('models command reports the model recorded for the session', async () => {
+   const result = await executeCommand(
+     '/models',
+diff --git a/src/modules/chat/ChatInterface.tsx b/src/modules/chat/ChatInterface.tsx
+index f1155cc4..91e04fc0 100644
+--- a/src/modules/chat/ChatInterface.tsx
++++ b/src/modules/chat/ChatInterface.tsx
+@@ -493,6 +493,8 @@ function ChatInterface({
+         ? t('messageTypes.codex')
+         : provider === 'opencode'
+             ? t('messageTypes.opencode', { defaultValue: 'OpenCode' })
++          : provider === 'antigravity'
++            ? t('messageTypes.antigravity', { defaultValue: 'Antigravity' })
+           : t('messageTypes.claude');
+ 
+   if (!selectedProject) {
+diff --git a/src/modules/chat/modals/ModelLibraryPanel.tsx b/src/modules/chat/modals/ModelLibraryPanel.tsx
+index bc078a9a..c2607075 100644
+--- a/src/modules/chat/modals/ModelLibraryPanel.tsx
++++ b/src/modules/chat/modals/ModelLibraryPanel.tsx
+@@ -26,6 +26,7 @@ const PROVIDERS: Array<{ id: LLMProvider; label: string }> = [
+   { id: 'codex', label: 'Codex' },
+   { id: 'cursor', label: 'Cursor' },
+   { id: 'opencode', label: 'OpenCode' },
++  { id: 'antigravity', label: 'Antigravity' },
+ ];
+ 
+ type ModelLibraryPanelProps = {
+diff --git a/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx b/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
+index 17e95d10..be90ccd0 100644
+--- a/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
++++ b/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
+@@ -31,6 +31,7 @@ const PROVIDER_META: { id: LLMProvider; name: string }[] = [
+   { id: "codex", name: "OpenAI" },
+   { id: "cursor", name: "Cursor" },
+   { id: "opencode", name: "OpenCode" },
++  { id: "antigravity", name: "Antigravity" },
+ ];
+ 
+ const MOD_KEY =
+@@ -78,6 +79,7 @@ function getProviderDisplayName(p: LLMProvider) {
+   if (p === "cursor") return "Cursor";
+   if (p === "codex") return "Codex";
+   if (p === "opencode") return "OpenCode";
++  if (p === "antigravity") return "Antigravity";
+   return "Claude";
+ }
+ 
+-- 
+2.53.0
+

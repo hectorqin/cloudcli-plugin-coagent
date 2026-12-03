@@ -1,0 +1,80 @@
+From c74f31b13a7d791349e87c29cdc6e1aff0109d2f Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 03:18:43 +0000
+Subject: [PATCH 14/21] fix(providers): accept antigravity routes
+
+---
+ server/modules/providers/provider.routes.ts   |  1 +
+ .../providers/tests/provider.routes.test.ts   | 44 +++++++++++++++++++
+ 2 files changed, 45 insertions(+)
+
+diff --git a/server/modules/providers/provider.routes.ts b/server/modules/providers/provider.routes.ts
+index 663ef436..afe6c7ee 100644
+--- a/server/modules/providers/provider.routes.ts
++++ b/server/modules/providers/provider.routes.ts
+@@ -340,6 +340,7 @@ const parseProvider = (value: unknown): LLMProvider => {
+     || normalized === 'codex'
+     || normalized === 'cursor'
+     || normalized === 'opencode'
++    || normalized === 'antigravity'
+   ) {
+     return normalized;
+   }
+diff --git a/server/modules/providers/tests/provider.routes.test.ts b/server/modules/providers/tests/provider.routes.test.ts
+index 3108f60c..a8ae3928 100644
+--- a/server/modules/providers/tests/provider.routes.test.ts
++++ b/server/modules/providers/tests/provider.routes.test.ts
+@@ -200,6 +200,50 @@ test('reasoning effort is persisted and returned with the active session model',
+   });
+ });
+ 
++test('Antigravity model routes expose models and persist the session selection', async () => {
++  await withProviderServer(async (baseUrl, workspacePath) => {
++    sessionsDb.createAppSession('antigravity-model-session', 'antigravity', workspacePath);
++
++    const modelsResponse = await fetch(`${baseUrl}/api/providers/antigravity/models`);
++    const modelsPayload = await modelsResponse.json() as {
++      data: { provider: string; models: { OPTIONS: Array<{ value: string }> } };
++    };
++    assert.equal(modelsResponse.status, 200);
++    assert.equal(modelsPayload.data.provider, 'antigravity');
++    assert.ok(modelsPayload.data.models.OPTIONS.length > 0);
++
++    const modelResponse = await fetch(
++      `${baseUrl}/api/providers/antigravity/sessions/antigravity-model-session/active-model`,
++      {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ model: 'gemini-4-hydrogen-high' }),
++      },
++    );
++    const effortResponse = await fetch(
++      `${baseUrl}/api/providers/antigravity/sessions/antigravity-model-session/active-effort`,
++      {
++        method: 'POST',
++        headers: { 'content-type': 'application/json' },
++        body: JSON.stringify({ effort: 'high' }),
++      },
++    );
++    assert.equal(modelResponse.status, 200);
++    assert.equal(effortResponse.status, 200);
++
++    const activeResponse = await fetch(
++      `${baseUrl}/api/providers/antigravity/sessions/antigravity-model-session/active-model`,
++    );
++    const activePayload = await activeResponse.json() as {
++      data: { provider: string; model: string; effort: string };
++    };
++    assert.equal(activeResponse.status, 200);
++    assert.equal(activePayload.data.provider, 'antigravity');
++    assert.equal(activePayload.data.model, 'gemini-4-hydrogen-high');
++    assert.equal(activePayload.data.effort, 'high');
++  });
++});
++
+ test('permission mode is persisted per session and seeds the project selection', async () => {
+   await withProviderServer(async (baseUrl, workspacePath) => {
+     sessionsDb.createAppSession('mode-session', 'codex', workspacePath);
+-- 
+2.53.0
+

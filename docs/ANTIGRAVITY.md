@@ -1,7 +1,7 @@
 # Antigravity CLI（agy）作为 CoAgent worker — 设计
 
 > 状态：设计已定（2026-11-27 grilling，2026-12-02 spike 后修订）；CoAgent 侧已实现，fork patch A 已完成并通过审查，e2e 待做。
-> 前置：CloudCLI fork `1.37.11-coagent.8`（含 patch A，见 `patches/0009`–`0012`）；agy ≥ 1.5.12（spike 用 1.5.21）。
+> 前置：CloudCLI fork `1.37.11-coagent.9`（patch A 见 `patches/0009`–`0012`，修复见 `0013`–`0021`）；agy ≥ 1.5.12（spike 用 1.5.21）。
 > 参考实现：T3 Code `packages/provider-acp` 与 Antigravity 适配器（MIT，移植须保留版权声明）。
 
 ## 1. 范围
@@ -96,4 +96,15 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 - **耗时**：两轮各约 55 秒。
 - **发现的问题**：第一次 spawn 失败，报错 `Antigravity CLI (agy) is not installed`，原因是 systemd 服务的 PATH 里没有 `~/.local/bin`（§7）。加了符号链接后用 `send_message` 让同一个 worker 继续，成功了。
 - **未覆盖**：额度错误格式；在 `default`、`acceptEdits`、`plan` 模式下，权限请求能否走 CloudCLI 的审批界面（这次是 bypass）；agy 做 lead。
+
+## 10. coagent.9 修复（2026-12-03）
+
+打开 agy 会话时聊天界面崩溃：`TypeError: Cannot read properties of undefined (reading 'trim')`。用无头浏览器复现后，查出以下问题，修复在 fork 分支 `fix/acp-chat-history` 上（已 cherry-pick 到 `feat/acp-provider`），安装分支为 `coagent/v1.37.11-coagent.9`：
+
+- ACP 的 `tool_result` 把内容放在嵌套的 `toolResult.content` 里，而 CloudCLI 的约定是放在顶层 `content` / `isError` / `toolUseResult`。前端拿到 `undefined` 后崩溃。现已改为顶层字段，回放旧 jsonl 时兼容旧格式；前端对缺失的 content 和 toolName 也做了兜底。
+- `provider.routes.ts` 的 `parseProvider` 白名单里没有 `antigravity`，导致 `/api/providers/antigravity/models`、`active-model` 等接口返回 400。
+- token-usage 接口对 agy 会话返回 404。现改为从 `~/.cloudcli/acp-sessions/<id>.jsonl` 读取上下文占用和最近一轮的账单；文件不存在时返回空用量。
+- 同一个工具会显示成 2–3 张重复卡片：非终态的 `tool_call_update` 不再新建 tool_use，历史记录按 toolId 合并，实时消息原地合并并保留原来的 toolName。
+- 回复的 provider 标签被显示成 "Claude"，现在由共享的 `getProviderLabel` 生成。
+- agy 的查找顺序改为：环境变量 → PATH → `~/.local/bin/agy`（§7 的待办）。补了 `default` 模式下权限审批的测试。
 

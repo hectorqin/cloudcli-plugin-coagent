@@ -1,0 +1,56 @@
+From 752dae932d3dbcbce9c5fe851e2ead723c050b54 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 07:43:27 +0000
+Subject: [PATCH 21/21] fix(chat): name tool rows that arrive without a tool name
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/modules/chat/hooks/useChatMessages.ts     |  3 ++-
+ .../chat/tests/useChatMessages.test.ts        | 20 +++++++++++++++++++
+ 2 files changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/modules/chat/hooks/useChatMessages.ts b/src/modules/chat/hooks/useChatMessages.ts
+index 58bd1d5e..abff2385 100644
+--- a/src/modules/chat/hooks/useChatMessages.ts
++++ b/src/modules/chat/hooks/useChatMessages.ts
+@@ -482,7 +482,8 @@ export function normalizedToChatMessages(messages: NormalizedMessage[]): ChatMes
+           content: '',
+           timestamp: msg.timestamp,
+           isToolUse: true,
+-          toolName: msg.toolName,
++          // An ACP update that arrives without its tool_call carries no name; renderers assume a string.
++          toolName: msg.toolName || 'Tool',
+           toolInput: typeof msg.toolInput === 'string' ? msg.toolInput : JSON.stringify(msg.toolInput ?? '', null, 2),
+           toolId: msg.toolId,
+           toolResult,
+diff --git a/src/modules/chat/tests/useChatMessages.test.ts b/src/modules/chat/tests/useChatMessages.test.ts
+index 0550f18f..646d25c2 100644
+--- a/src/modules/chat/tests/useChatMessages.test.ts
++++ b/src/modules/chat/tests/useChatMessages.test.ts
+@@ -289,3 +289,23 @@ test('an updated event finds a call launched before this page loaded through its
+   const [row] = normalizedToChatMessages([workflowCall, launchAck, killed]);
+   assert.equal(row?.taskStatus?.status, 'stopped');
+ });
++
++test('names a tool row whose ACP update arrived without its tool_call, and tolerates a missing result', () => {
++  const orphan = message('acp-orphan', {
++    provider: 'antigravity',
++    kind: 'tool_use',
++    toolId: 'call_orphan',
++    toolName: undefined,
++    toolInput: { CommandLine: 'cat notes.txt' },
++  });
++  const result = message('acp-orphan-result', {
++    provider: 'antigravity',
++    kind: 'tool_result',
++    toolId: 'call_orphan',
++    content: undefined,
++  });
++
++  const [row] = normalizedToChatMessages([orphan, result]);
++  assert.equal(row?.toolName, 'Tool');
++  assert.equal(row?.toolResult?.content, '');
++});
+-- 
+2.53.0
+
