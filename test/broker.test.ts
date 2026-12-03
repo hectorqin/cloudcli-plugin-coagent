@@ -125,7 +125,7 @@ async function spawn(role: string, task = 'write hello.txt', provider?: string) 
 }
 
 /** The worker's own MCP calls: bound on first use via agent_id, as a real fresh worker would be. */
-const workerCaller = (provSession: string, provider: 'claude' | 'codex' = 'claude'): Caller =>
+const workerCaller = (provSession: string, provider: 'claude' | 'codex' | 'antigravity' = 'claude'): Caller =>
   ({ provider, providerSessionId: provSession, cwd: null });
 
 beforeEach(() => {
@@ -2554,6 +2554,15 @@ describe('first-class review protocol', () => {
     return call('report_review', { verdict: value, findings }, workerCaller(reviewer.providerSessionId!, reviewer.provider));
   }
 
+  it('emits the run-scoped Antigravity warning when request_review is the first agy spawn', async () => {
+    const w = await reportedCoder();
+    const reviewed = await requestAndReviewer(w, { provider: 'antigravity' });
+    expect(reviewed.response.text).toContain('Google 条款可能将此用法视为第三方 agent 循环');
+    expect(reviewed.reviewer.provider).toBe('antigravity');
+    expect(store.run(w.runId)).toMatchObject({ antigravityWarned: true });
+    expect(store.events(w.runId).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
+  });
+
   it('updates an open PR only after rework receives a current passing review', async () => {
     const w = await reportedCoder();
     let reviewed = await requestAndReviewer(w);
@@ -2814,9 +2823,22 @@ describe('first-class review protocol', () => {
     const failed = await requestAndReviewer(w);
     expect(store.latestReview(w.runId, w.id)!.status).toBe('failed');
     expect(store.agent(failed.reviewer.id)!.status).toBe('ended');
+    expect(store.messages(w.runId).findLast((message) => message.kind === 'system')?.body)
+      .toContain('Retry with request_review(provider: "claude")');
     const retry = await requestAndReviewer(w);
     expect(retry.reviewer.provider).toBe(w.provider);
     expect(retry.response.text).toMatch(/fell back/);
+  });
+
+  it('does not recommend a review fallback that is disabled or capped', async () => {
+    const w = await reportedCoder();
+    broker.setProviderCaps({ claude: 0 });
+    broker.setProvidersEnabled({ antigravity: false });
+    cc.next.push('accepted-error');
+    cc.errorText.push("You've hit your usage limit. Try again at 7:13 PM.");
+    await requestAndReviewer(w);
+    const notice = store.messages(w.runId).findLast((message) => message.kind === 'system' && message.body.includes('No fallback provider'));
+    expect(notice?.body).toMatch(/No fallback provider is currently enabled and available/);
   });
 
   it('does not auto-review an exempt tests-only tester role', async () => {
@@ -3133,6 +3155,56 @@ describe('quota pauses and auto-resume (Q41)', () => {
 });
 
 describe('v0.6 provider caps, auto-handoff and token budget', () => {
+  it('rejects permission modes unsupported by the selected provider before creating a worker', async () => {
+    await startApprovedRun();
+    const badSpawn = await call('spawn_agent', { role: 'planner', task: 'bad', provider: 'codex', permissionMode: 'plan' });
+    expect(badSpawn).toMatchObject({ ok: false });
+    expect(badSpawn.text).toMatch(/not supported by codex.*bypassPermissions, acceptEdits/i);
+    expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toHaveLength(0);
+
+    const old = await spawn('planner', 'old', 'claude');
+    const badHandoff = await call('handoff_agent', { worker: old.id, provider: 'codex', permissionMode: 'default' });
+    expect(badHandoff.text).toMatch(/not supported by codex/i);
+    expect(store.agent(old.id)!.status).not.toBe('ended');
+  });
+
+  it('defaults Antigravity to one concurrent worker and tells the lead to wait instead of queueing', async () => {
+    await startApprovedRun();
+    cc.next.push('hold');
+    const first = await broker.handleTool({ tool: 'spawn_agent', args: { role: 'planner', task: 'one', provider: 'antigravity' }, caller: LEAD });
+    expect(first.ok).toBe(true);
+    for (let i = 0; i < 50 && !cc.holds.length; i++) await new Promise((resolve) => setTimeout(resolve, 5));
+    const capped = await broker.handleTool({ tool: 'spawn_agent', args: { role: 'planner', task: 'two', provider: 'antigravity' }, caller: LEAD });
+    expect(capped).toMatchObject({ ok: false });
+    expect(capped.text).toMatch(/wait_for_agents.*retry.*not queued/i);
+    cc.holds.shift()!();
+    await broker.settle();
+  });
+
+  it('persists and forwards Antigravity worker config and emits the ToS warning only once per run', async () => {
+    const run = await startApprovedRun();
+    const first = await call('spawn_agent', { role: 'planner', task: 'one', provider: 'antigravity', model: 'hydrogen',
+      permissionMode: 'acceptEdits', effort: 'xhigh' });
+    expect(first.text).toContain('Google 条款可能将此用法视为第三方 agent 循环');
+    const worker = store.agents(run.id).find((agent) => agent.provider === 'antigravity')!;
+    expect(worker).toMatchObject({ model: 'hydrogen', permissionMode: 'acceptEdits', effort: 'xhigh' });
+    expect(cc.calls.find((item) => item.provider === 'antigravity')).toMatchObject({ model: 'hydrogen', permissionMode: 'acceptEdits', effort: 'xhigh' });
+    const second = await call('spawn_agent', { role: 'planner', task: 'two', provider: 'antigravity' });
+    expect(second.text).not.toContain('Google 条款');
+    expect(store.events(run.id).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
+  });
+
+  it('persists provider participation switches and rejects disabled-provider spawn and handoff', async () => {
+    await startApprovedRun();
+    const old = await spawn('planner', 'old', 'claude');
+    broker.setProvidersEnabled({ antigravity: false });
+    expect(broker.providersEnabled()).toMatchObject({ claude: true, codex: true, antigravity: false });
+    expect((await call('spawn_agent', { role: 'planner', task: 'blocked', provider: 'antigravity' })).text)
+      .toMatch(/antigravity.*disabled/i);
+    expect((await call('handoff_agent', { worker: old.id, provider: 'antigravity' })).text)
+      .toMatch(/antigravity.*disabled/i);
+  });
+
   it('counts only currently working workers against a provider cap and excludes paused workers', async () => {
     await call('submit_plan', { plan: 'p', provider_caps: { claude: 1 } });
     await broker.decideGate(store.gates(store.runs()[0].id)[0].id, true, null);
@@ -3330,6 +3402,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
 
   it('skips auto-handoff when capped or over budget without opening a gate', async () => {
     clock = Date.now();
+    broker.setProvidersEnabled({ antigravity: false });
     await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1 });
     const run = store.runs()[0];
     await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
@@ -3408,6 +3481,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
 
   it('skips auto-handoff while the alternate provider also has a paused worker', async () => {
     clock = Date.now();
+    broker.setProvidersEnabled({ antigravity: false });
     await call('submit_plan', { plan: 'p', auto_handoff_after_minutes: 1 });
     const run = store.runs()[0];
     await broker.decideGate(store.gates(run.id)[0].id, true, null); await broker.settle();
@@ -3538,11 +3612,12 @@ describe('handoff_agent (Q42)', () => {
     store.activity.set(old.id, [{ ts: 'x', text: 'Edit: src/parser.ts' }, { ts: 'y', text: 'Bash: npm test' }]);
     await call('send_message', { to: old.id, body: 'remember the edge case' }); // queued: it is paused
 
-    const r = await call('handoff_agent', { worker: old.id, provider: 'codex', note: 'reviewer: handle empty input' });
+    const r = await call('handoff_agent', { worker: old.id, provider: 'codex', note: 'reviewer: handle empty input',
+      model: 'gpt-test', permissionMode: 'acceptEdits', effort: 'high' });
     expect(r.ok, r.text).toBe(true);
     const id = r.text.match(/off to (\S+)/)![1];
     const nw = store.agent(id)!;
-    expect(nw).toMatchObject({ role: 'coder', provider: 'codex' });
+    expect(nw).toMatchObject({ role: 'coder', provider: 'codex', model: 'gpt-test', permissionMode: 'acceptEdits', effort: 'high' });
     expect(nw.branch).toBe(`coagent/${run.id}/${id}`);
     const nwt = nw.worktreePath!;
     expect(sh(nwt, 'rev-parse', 'HEAD')).toBe(oldHead);
@@ -3569,6 +3644,7 @@ describe('handoff_agent (Q42)', () => {
 
     const first = lastTo(id);
     expect(first.provider).toBe('codex');
+    expect(first).toMatchObject({ model: 'gpt-test', permissionMode: 'acceptEdits', effort: 'high' });
     expect(first.sessionId ?? null).toBeNull(); // a new session
     for (const s of ['implement the parser', 'ALREADY IN YOUR WORKTREE', oldHead.slice(0, 10), 'Edit: src/parser.ts',
       'You hit your usage limit', 'remember the edge case', 'reviewer: handle empty input', 'src/new.ts']) {

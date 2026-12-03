@@ -5,7 +5,7 @@
  *
  * Wire shape. Every runtime event reaches the SSE response through the run's gateway writer as `data: <JSON>`
  * (modules/agent/agent.routes.ts:515-540). Usage arrives as a normalized status event
- *   { kind: 'status', text: 'token_budget', provider: 'claude' | 'codex', sessionId, tokenBudget: {...} }
+ *   { kind: 'status', text: 'token_budget', provider: 'claude' | 'codex' | 'antigravity', sessionId, tokenBudget: {...} }
  * built by createNormalizedMessage (shared/utils.ts:509). There is no separate `tokens` field on stream events;
  * agent.routes.ts:599-614 (`getTotalTokens`, non-streaming responses only) also just reads the LAST token_budget.
  *
@@ -23,7 +23,7 @@
  *    subagents included), so the recorded context occupancy can be several times too high. coagent cannot detect
  *    this; the UI labels context use as approximate.
  *
- * Codex (modules/providers/list/codex/codex-runtime.provider.ts):
+ * Codex:
  *  - Emitted once per turn, on the SDK's `turn.completed` (:448-453), via `extractCodexTokenBudget` (:58-79).
  *    The SDK event is `{ type: 'turn.completed', usage: { input_tokens, cached_input_tokens,
  *    cache_write_input_tokens, output_tokens, reasoning_output_tokens } }`, documented as "the usage of tokens
@@ -34,13 +34,19 @@
  *      total = model_context_window || 200000             → always the hard-coded 200000 default here
  *    Cache counts are dropped by CloudCLI (no cacheReadTokens field).
  *  - Hence for Codex the context window and its occupancy are unknown, and are recorded as null.
+ *
+ * Antigravity ACP:
+ *  - `usage_update` is context occupancy (`used` / optional `size`) and has no input/output billing fields. It is a
+ *    snapshot, even when a missing size makes total=0.
+ *  - `session/prompt` returns one per-turn bill carrying inputTokens/outputTokens. Only that pair is summable. A later
+ *    post-settle `usage_update` may update occupancy but must not erase the bill.
  */
 import type { Provider } from '../shared/protocol.js';
 
 export interface TurnUsage {
   /**
-   * 'context': a snapshot of one request (Claude) — the last one in a turn wins; never summed.
-   * 'turn': usage billed by the whole turn (Codex) — summable across turns.
+   * 'context': context occupancy (Claude/Antigravity) — the last snapshot wins; never summed.
+   * 'turn': usage billed by the whole turn (Codex/Antigravity) — summable across turns.
    */
   kind: 'context' | 'turn';
   contextTokens: number | null;
@@ -71,6 +77,24 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
       cacheCreationTokens: num(budget.cacheCreationTokens),
     };
   }
+  if (provider === 'antigravity') {
+    // ACP usage_update has no billing fields, and size may be absent (total=0). A real session/prompt bill is the
+    // only Antigravity event carrying inputTokens/outputTokens, irrespective of total.
+    const total = num(budget.total);
+    const inputTokens = num(budget.inputTokens);
+    const outputTokens = num(budget.outputTokens);
+    if (inputTokens === null && outputTokens === null) {
+      return {
+        kind: 'context', contextTokens: num(budget.used), contextWindow: total || null,
+        inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null,
+      };
+    }
+    return {
+      kind: 'turn', contextTokens: null, contextWindow: null,
+      inputTokens, outputTokens,
+      cacheReadTokens: num(budget.cacheReadTokens), cacheCreationTokens: num(budget.cacheCreationTokens),
+    };
+  }
   if (provider === 'codex') {
     return {
       kind: 'turn',
@@ -83,4 +107,21 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
     };
   }
   return null;
+}
+
+/** A late ACP context snapshot updates occupancy without erasing the turn bill already observed. */
+export function mergeUsage(previous: TurnUsage | null, next: TurnUsage): TurnUsage {
+  // Defense in depth for malformed/older ACP normalizers: a turn-shaped event with no bill cannot erase a real bill.
+  if (next.kind === 'turn' && next.inputTokens === null && next.outputTokens === null) {
+    return previous ? mergeUsage(previous, { ...next, kind: 'context' }) : { ...next, kind: 'context' };
+  }
+  if (!previous) return next;
+  const bill = next.kind === 'turn' ? next : previous.kind === 'turn' ? previous : null;
+  const context = next.kind === 'context' ? next : previous.kind === 'context' ? previous : null;
+  if (!bill) return next;
+  return {
+    ...bill,
+    contextTokens: context?.contextTokens ?? bill.contextTokens,
+    contextWindow: context?.contextWindow ?? bill.contextWindow,
+  };
 }

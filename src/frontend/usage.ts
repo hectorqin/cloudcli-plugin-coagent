@@ -80,7 +80,7 @@ export function budgetHtml(u: RunUsageDTO | undefined, limit: number | null | un
   const pct = Math.min(100, Math.round(used / limit * 100));
   const state = used >= limit ? 'exceeded' : used >= limit * .8 ? 'warning' : 'ok';
   const color = state === 'exceeded' ? 'var(--bad)' : state === 'warning' ? 'var(--warn)' : 'var(--ok)';
-  return `<div class="sub" title="Summed Codex per-turn input + output tokens; Claude context snapshots are excluded.">
+  return `<div class="sub" title="Summed Codex/Antigravity per-turn input + output tokens; Claude context snapshots are excluded.">
     Budget ${esc(fmtTokens(used))}/${esc(fmtTokens(limit))} · ${state}
     <span style="display:inline-block;width:100px;height:6px;border:1px solid var(--line);border-radius:4px;overflow:hidden;vertical-align:middle"><span style="display:block;width:${pct}%;height:100%;background:${color}"></span></span></div>`;
 }

@@ -31,6 +31,22 @@ const DIFF = 'diff --git a/a.ts b/a.ts\n--- a/a.ts\n+++ b/a.ts\n@@ -1 +1 @@\n-co
 afterEach(() => { unmount(); vi.useRealTimers(); });
 
 describe('tab gate drawer', () => {
+  it('shows the Antigravity warning and persists provider participation toggles', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    const state = stateWith('idle');
+    state.setup.providersEnabled = { claude: true, codex: true, antigravity: true };
+    state.current!.run.antigravityWarned = true;
+    state.current!.events = []; // the warning may already be outside the paged event window
+    const rpc = vi.fn(async () => state);
+    const container = document.createElement('div');
+    document.body.append(container);
+    mount(container, { context: { theme: 'dark', project: null, session: { id: 's', title: '' } }, onContextChange: () => () => {}, rpc });
+    await vi.waitFor(() => expect(container.textContent).toContain('Antigravity risk'));
+    const toggle = container.querySelector<HTMLInputElement>('[data-act="provider-toggle"][data-provider="antigravity"]')!;
+    toggle.click();
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('PUT', 'config', { providersEnabled: { antigravity: false } }));
+  });
+
   it('keeps an opened diff mounted across state redraws (no re-render for the same gate and theme)', async () => {
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
     let state = stateWith('reported');

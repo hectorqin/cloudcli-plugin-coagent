@@ -35,7 +35,7 @@ describe('plan templates', () => {
     ['invalid booleans', markdown('bad').replace('auto_review: true', 'auto_review: yes'), /auto_review must be true or false/],
     ['invalid names', markdown('../bad'), /name must use lowercase/],
     ['missing body', markdown('bad').replace('Plan bad.', ''), /body must not be empty/],
-    ['invalid provider', markdown('bad').replace('provider: claude', 'provider: other'), /provider must be claude or codex/],
+    ['invalid provider', markdown('bad').replace('provider: claude', 'provider: other'), /provider must be claude, codex, or antigravity/],
     ['duplicate steps', markdown('bad').replace('auto_review:', 'steps:\n  - role: tester\nauto_review:'), /duplicate field steps/],
     ['inline comments', markdown('bad').replace('description: bad', 'description: bad # comment'), /inline YAML comments are not supported/],
     ['fractional budget', markdown('bad', 'bad', 'budget: 1.5\n'), /budget must be a positive integer/],

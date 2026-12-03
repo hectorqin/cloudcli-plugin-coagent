@@ -1,7 +1,9 @@
 /** Wire types shared by the broker, the MCP shim and the tab UI. */
 
-export type Provider = 'claude' | 'codex';
-export const SUPPORTED_PROVIDERS: readonly Provider[] = ['claude', 'codex'];
+export type Provider = 'claude' | 'codex' | 'antigravity';
+export const SUPPORTED_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'antigravity'];
+export type PermissionMode = 'bypassPermissions' | 'default' | 'acceptEdits' | 'plan';
+export interface WorkerConfig { model?: string | null; permissionMode?: PermissionMode | null; effort?: string | null }
 
 export type ToolName =
   | 'list_templates'
@@ -28,7 +30,7 @@ export type ToolName =
 /** Who is calling a coagent tool, as observed by the MCP shim (not self-reported). */
 export interface Caller {
   provider: Provider | null;
-  /** Provider-native session id: CLAUDE_CODE_SESSION_ID or Codex `_meta` thread_id. */
+  /** Provider-native session id: Antigravity conversation id, Codex `_meta` thread_id, or CLAUDE_CODE_SESSION_ID. */
   providerSessionId: string | null;
   cwd: string | null;
 }
@@ -154,9 +156,11 @@ export interface RunDTO {
   providerCaps?: Partial<Record<Provider, number>>;
   /** Minutes a usage-limited pause waits before a cross-provider handoff; null disables it. */
   autoHandoffAfterMinutes?: number | null;
-  /** Soft budget of reliably summable tokens (currently Codex per-turn input + output only). */
+  /** Soft budget of reliably summable tokens (Codex/Antigravity per-turn input + output only). */
   budgetTokens?: number | null;
   budgetWarned?: boolean;
+  /** Stable run fact; unlike paged events this remains true after the warning scrolls out of the timeline window. */
+  antigravityWarned?: boolean;
   createdAt: string;
   endedAt?: string | null;
   /** Totals over every turn the broker ran in this run (lead and workers). */
@@ -172,7 +176,7 @@ export type TurnOutcome = 'ok' | 'error' | 'aborted' | 'interrupted';
 
 /**
  * Usage of the turns the broker ran for one agent (turns the user drives in the UI are not seen). null = unknown.
- * Token sums only include turns whose usage is a per-turn bill (Codex); Claude reports context snapshots, which are
+ * Token sums only include turns whose usage is a per-turn bill (Codex/Antigravity); Claude reports context snapshots, which are
  * never summed (see src/broker/usage.ts).
  */
 export interface AgentUsageDTO {
@@ -207,6 +211,9 @@ export interface AgentDTO {
   worktreePath: string | null;
   status: AgentStatus;
   task: string | null;
+  model?: string | null;
+  permissionMode?: PermissionMode | null;
+  effort?: string | null;
   result: string | null;
   resultFiles?: string[];
   resultVerification?: string | null;
@@ -272,7 +279,7 @@ export type EventType =
   | 'wait_start' | 'wait_end' | 'recovered' | 'agent_ended'
   | 'agent_reopened'
   | 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed' | 'branches_deleted'
-  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning';
+  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning' | 'provider_warning';
 
 /** Timeline facts that are not messages. `agentId` is the lane the event belongs to (null = the user). */
 export interface EventDTO {
@@ -323,7 +330,8 @@ export type SessionRunDTO = Pick<RunDTO, 'id' | 'status' | 'archived' | 'created
 
 /** Response of GET /state for the tab. */
 export interface StateDTO {
-  setup: { apiKeyConfigured: boolean; registration: Record<string, string>; autoRegister: boolean };
+  setup: { apiKeyConfigured: boolean; registration: Record<string, string>; autoRegister: boolean;
+    providersEnabled?: Record<Provider, boolean> };
   /** Agent id of the session the user is currently viewing, if it belongs to a run. */
   me: string | null;
   current: RunDetailDTO | null;

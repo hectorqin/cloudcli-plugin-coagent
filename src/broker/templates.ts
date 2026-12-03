@@ -74,7 +74,7 @@ export function parseTemplate(markdown: string, origin = '<template>'): PlanTemp
     const role = current.role && stringValue(current.role, origin, 'steps.role');
     if (!role || !ROLE.test(role)) error(origin, 'each step role must use lowercase letters, digits, _ or -');
     const provider = current.provider === undefined ? undefined : stringValue(current.provider, origin, 'steps.provider') as Provider;
-    if (provider !== undefined && provider !== 'claude' && provider !== 'codex') error(origin, 'steps.provider must be claude or codex');
+    if (provider !== undefined && !['claude', 'codex', 'antigravity'].includes(provider)) error(origin, 'steps.provider must be claude, codex, or antigravity');
     const note = current.note === undefined ? undefined : stringValue(current.note, origin, 'steps.note');
     steps.push({ role, ...(provider ? { provider } : {}), ...(note ? { note } : {}) });
     current = null;

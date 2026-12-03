@@ -3,13 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { HttpCloudCli } from '../src/broker/cloudcli.js';
-import { extractUsage } from '../src/broker/usage.js';
+import { Store } from '../src/broker/store.js';
+import { extractUsage, mergeUsage, type TurnUsage } from '../src/broker/usage.js';
 import { cardHtml, type ToolContext } from '../src/frontend/toolCards.js';
 import {
   agentUsageShort, ctxText, drawerUsageHtml, fmtDuration, fmtTokens, laneUsageHtml, runUsageText,
 } from '../src/frontend/usage.js';
 import type { AgentDTO, AgentUsageDTO, RunDetailDTO, StateDTO } from '../src/shared/protocol.js';
-import { assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
+import { antigravityBudget, antigravityContext, assistantText, CLAUDE_TURN, CODEX_TURN, claudeBudget, codexBudget, sseBody } from './fixtures/usage.js';
 
 /** Runs one turn through the real SSE loop of HttpCloudCli.send against a canned /api/agent response. */
 async function streamTurn(events: unknown[]) {
@@ -37,6 +38,24 @@ const lastUsage = (events: Record<string, unknown>[]) =>
   events.map((e) => extractUsage(e)).filter((u) => u !== null).at(-1) ?? null;
 
 describe('usage extraction from the SSE stream', () => {
+  it('passes per-worker model, permissionMode and effort to /api/agent', async () => {
+    let body: Record<string, unknown> = {};
+    const fetchImpl = (async (_url: unknown, init?: RequestInit) => {
+      body = JSON.parse(String(init?.body));
+      return new Response(sseBody([{ type: 'session-id', sessionId: 'app-agy' }, { kind: 'complete', success: true }]));
+    }) as unknown as typeof fetch;
+    const previous = process.env.COAGENT_API_KEY;
+    process.env.COAGENT_API_KEY = 'ck_test';
+    try {
+      const cc = new HttpCloudCli({ fetchImpl, localServerPath: '/missing' });
+      await cc.send({ projectPath: '/x', provider: 'antigravity', message: 'hi', model: 'hydrogen',
+        permissionMode: 'acceptEdits', effort: 'xhigh' });
+      expect(body).toMatchObject({ provider: 'antigravity', model: 'hydrogen', permissionMode: 'acceptEdits', effort: 'xhigh' });
+    } finally {
+      if (previous === undefined) delete process.env.COAGENT_API_KEY; else process.env.COAGENT_API_KEY = previous;
+    }
+  });
+
   it('Claude: token_budget events are context snapshots; the last one describes the turn', async () => {
     const { res, seen } = await streamTurn(CLAUDE_TURN);
     expect(res).toEqual({ status: 'ok', appSessionId: 'app-claude' });
@@ -52,6 +71,42 @@ describe('usage extraction from the SSE stream', () => {
     expect(lastUsage(seen)).toEqual({
       kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 15_000, outputTokens: 300,
       cacheReadTokens: null, cacheCreationTokens: null,
+    });
+  });
+
+  it('Antigravity: its per-turn bill is summable like Codex', () => {
+    expect(extractUsage(antigravityBudget(12_000, 700))).toEqual({
+      kind: 'turn', contextTokens: null, contextWindow: null, inputTokens: 12_000, outputTokens: 700,
+      cacheReadTokens: 10, cacheCreationTokens: 2,
+    });
+  });
+
+  it('Antigravity: context snapshots around a bill update occupancy without replacing the summable bill', () => {
+    const events = [antigravityContext(40_000, 1_048_576), antigravityBudget(12_000, 700),
+      antigravityContext(45_000, 0)]; // missing ACP size still produces total=0, but is not a bill
+    let merged: TurnUsage | null = null;
+    for (const event of events) merged = mergeUsage(merged, extractUsage(event)!);
+    expect(merged).toMatchObject({ kind: 'turn', contextTokens: 45_000, contextWindow: 1_048_576,
+      inputTokens: 12_000, outputTokens: 700 });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agy-usage-'));
+    const store = new Store(path.join(dir, 'db.sqlite'));
+    try {
+      store.createRun('r', 'lead', '/x');
+      store.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'antigravity', cwd: '/x', status: 'lead' });
+      const turn = store.startTurn('lead', 'r');
+      store.setTurnUsage(turn, merged!);
+      store.finishTurn(turn, 'ok');
+      expect(store.runUsage('r')).toMatchObject({ inputTokens: 12_000, outputTokens: 700 });
+      expect(store.agentUsage('lead')).toMatchObject({ lastContextTokens: 45_000, contextWindow: 1_048_576 });
+    } finally { store.close(); fs.rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it('mergeUsage defensively preserves a bill when a later turn-shaped event has no billing fields', () => {
+    const bill = extractUsage(antigravityBudget(900, 50))!;
+    expect(mergeUsage(bill, { kind: 'turn', contextTokens: 123, contextWindow: null, inputTokens: null,
+      outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null })).toMatchObject({
+      kind: 'turn', inputTokens: 900, outputTokens: 50, contextTokens: 123,
     });
   });
 

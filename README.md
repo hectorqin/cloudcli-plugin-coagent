@@ -2,21 +2,23 @@
 
 Multi-agent collaboration as a [CloudCLI](https://github.com/siteboon/claudecodeui) plugin: any Claude or Codex session
 can become a **lead** that plans, spawns worker sessions (each writer in its own git worktree), exchanges messages with
-them, and merges their branches. The user approves the plan and every merge in the CoAgent tab. No CloudCLI patches.
+them, and merges their branches. Workers may also use Antigravity CLI (`agy`). The user approves the plan and every
+merge in the CoAgent tab.
 
 ![CoAgent walkthrough: plan approval, worker cards, timeline, merge approval with diff, cleanup](docs/demo.gif)
 
 ```
  lead session ──MCP──▶ coagent shim ──HTTP──▶ broker (plugin server, SQLite)
      ▲                                          │  POST /api/agent (API key)
-     └──────── inbox delivery / new sessions ◀──┘──▶ worker sessions (claude | codex)
+     └──────── inbox delivery / new sessions ◀──┘──▶ worker sessions (claude | codex | antigravity)
 ```
 
 ## How it works
 
-- **MCP shim** (`dist/mcp-shim.js`) is registered user-wide for Claude (`claude mcp add -s user`) and Codex
-  (`~/.codex/config.toml`). It identifies the calling session without trusting the model: `CLAUDE_CODE_SESSION_ID`
-  for Claude, the `x-codex-turn-metadata.thread_id` request metadata for Codex.
+- **MCP shim** (`dist/mcp-shim.js`) is registered user-wide for Claude (`claude mcp add -s user`), Codex
+  (`~/.codex/config.toml`) and Antigravity (`~/.gemini/config/mcp_config.json`). It identifies the calling session
+  without trusting the model, in this priority order: Antigravity's `_meta["antigravity.google/conversation_id"]`,
+  Codex's `x-codex-turn-metadata.thread_id`, then Claude's `CLAUDE_CODE_SESSION_ID`.
 - **Broker** (`dist/server.js`) is the plugin server. It holds runs, agents, messages and gates in
   `~/.cloudcli-coagent/coagent.db`, starts and continues sessions through CloudCLI's Agent API, and delivers queued
   messages when a recipient is idle (retrying on 409).
@@ -57,23 +59,30 @@ PR approval publishes (but never remotely merges) the reviewed SHA: CoAgent push
 `pr_status` or “Refresh PR status” in the tab to refresh checks and GitHub mergeability/state. Once GitHub reports the PR
 merged, the worker becomes merged and its worktree is cleaned up.
 
-`submit_plan` also accepts optional run controls: `provider_caps: { claude?, codex? }`,
+`submit_plan` also accepts optional run controls: `provider_caps: { claude?, codex?, antigravity? }`,
 `auto_handoff_after_minutes`, and `budget_tokens`. Provider caps count only workers currently starting/running (including
 detached live turns); idle, reported, finished, and paused workers do not count. Missing caps are unlimited unless the
-global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually launched broker) supplies one. Reviews
+global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually launched broker) supplies one.
+Antigravity defaults to one concurrent worker; an over-cap spawn/handoff is rejected (not queued) and should be retried
+after `wait_for_agents`. The tab can disable any provider globally; disabled providers reject new spawn/handoff calls.
+`spawn_agent` and `handoff_agent` accept per-worker `model`, `permissionMode`, and `effort`. Reviews
 fall back to the other provider when possible. Rework/resume messages remain queued while another turn fills that
 provider's cap. Auto-handoff is off by default; when enabled, a worker paused on a usage limit for the configured time
 is handed to the other available, uncapped provider unless it has a pending merge gate. An automatic handoff never
 opens or consumes a budget approval; above budget it waits for a manual handoff. A failed automatic handoff tells the
 lead once and backs off for 30 minutes before retrying the same pause episode.
 
-The soft token budget counts only the reliable summable unit CloudCLI exposes today: Codex per-turn input plus output
-tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
+The soft token budget counts the reliable summable unit CloudCLI exposes: Codex and Antigravity per-turn input plus
+output tokens for broker-run turns. Claude token events are context snapshots and are deliberately excluded. At 80% the lead
 and tab get a one-time warning. At 100%, each new `spawn_agent` or `handoff_agent` needs a budget gate approval; that
 approval permits exactly one spawn. It is consumed atomically with agent creation, so a failed spawn/handoff can be
 retried without another approval. Changing `budget_tokens` clears old one-shot approvals and expires pending budget
 gates, since they referred to the previous limit; `submit_plan` reports which gates expired. Existing workers keep
 running and no dollar estimates are shown.
+
+Permission modes are validated before worker creation: Claude and Antigravity accept `bypassPermissions`, `default`,
+`acceptEdits`, and `plan`; Codex accepts only `bypassPermissions` and `acceptEdits`. Antigravity `usage_update` events
+are context snapshots and never enter token sums; only the final per-turn `session/prompt` bill is accumulated.
 
 ## Install / Upgrade / Uninstall
 
@@ -106,6 +115,9 @@ CoAgent writes the following user-level state:
 
 - `~/.claude.json`: `mcpServers.coagent`, managed through `claude mcp add-json -s user` / `claude mcp remove -s user`.
 - `~/.codex/config.toml`: `[mcp_servers.coagent]` (the original file is backed up once as `config.toml.coagent.bak`).
+- `~/.gemini/config/mcp_config.json`: `mcpServers.coagent` for Antigravity. CoAgent preserves all other entries and
+  marks its entry with `env.COAGENT_MCP_OWNER = "cloudcli-coagent"`; registration and unregistration skip an unmarked
+  same-name entry. The original file is backed up once as `mcp_config.json.coagent.bak`.
 - `~/.claude/skills/coagent/SKILL.md`: the Claude `/coagent` skill.
 - `~/.agents/skills/coagent/SKILL.md`: the Codex `$coagent` skill (CloudCLI and Codex also discover this global source).
 - `~/.cloudcli-coagent/`: the database, migration backups, runtime discovery file, and broker log.
@@ -117,10 +129,11 @@ left untouched. Unregistration removes only the managed `SKILL.md` and marker, p
 
 To uninstall safely, first click **Unregister MCP + skill** in the CoAgent tab. Then remove the plugin in **Settings → Plugins**.
 If the tab is no longer available, run `claude mcp remove -s user coagent` and remove only the
-`[mcp_servers.coagent]` section from `~/.codex/config.toml`. You may also remove
+`[mcp_servers.coagent]` section from `~/.codex/config.toml`. From `~/.gemini/config/mcp_config.json`, remove only
+`mcpServers.coagent` when its `env.COAGENT_MCP_OWNER` is `cloudcli-coagent`. You may also remove
 `~/.claude/skills/coagent/` and `~/.agents/skills/coagent/` if their `.coagent-owned` marker is present. Never remove
 an unmarked directory, because it belongs to the user. You can also delete the one-time
-`~/.codex/config.toml.coagent.bak` after confirming the remaining config is correct. Finally, after preserving anything
+`~/.codex/config.toml.coagent.bak` and `~/.gemini/config/mcp_config.json.coagent.bak` after confirming the remaining config is correct. Finally, after preserving anything
 you need, delete `~/.cloudcli-coagent/` to remove all run data and backups. Restart existing Claude and Codex sessions
 so their tool lists are refreshed.
 
@@ -203,8 +216,9 @@ boundary.
 
 - Sessions started through CloudCLI's Agent API run with permissions bypassed. That covers every worker turn and
   every lead turn the broker delivers. Writers are confined only by convention to their worktree.
-- The MCP server is registered user-wide, so every Claude/Codex session sees the coagent tools (they do nothing
+- The MCP server is registered user-wide, so every Claude/Codex/Antigravity session sees the coagent tools (they do nothing
   until a session submits a plan).
+- The first Antigravity worker creation in each run (spawn, handoff, or review) shows this warning in the tool result and tab: “Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。”
 
 See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 

@@ -2,7 +2,8 @@ import { describe, expect, it } from 'vitest';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
-import { codexBlock, installSkill, removeCodexSection, removeSkill, SKILL_MARKER, skillSourcePath, upsertCodexToml } from '../src/broker/registration.js';
+import { ANTIGRAVITY_OWNER, ANTIGRAVITY_OWNER_ENV, codexBlock, installSkill, removeAntigravityJson, removeCodexSection,
+  removeSkill, SKILL_MARKER, skillSourcePath, upsertAntigravityJson, upsertCodexToml } from '../src/broker/registration.js';
 import { pendingMigrations, SKIP_BACKUP_MARKER, Store } from '../src/broker/store.js';
 import { sseEvents } from '../src/broker/cloudcli.js';
 import { callerFrom, protocolMismatch } from '../src/shim/mcp-shim.js';
@@ -34,6 +35,40 @@ describe('codex config.toml registration', () => {
     expect(next).not.toContain('coagent');
     expect(next).toContain('[mcp_servers.other]');
     expect(removeCodexSection(existing)).toBeNull();
+  });
+});
+
+describe('Antigravity mcp_config.json registration', () => {
+  it('preserves other entries, owns its entry, and is idempotent', () => {
+    const current = JSON.stringify({ mcpServers: { user: { command: 'user-command', args: [] } }, preference: true });
+    const once = upsertAntigravityJson(current, '/usr/bin/node', '/p/dist/mcp-shim.js');
+    expect(once.status).toBe('registered (updated)');
+    const parsed = JSON.parse(once.text!);
+    expect(parsed.preference).toBe(true);
+    expect(parsed.mcpServers.user.command).toBe('user-command');
+    expect(parsed.mcpServers.coagent).toMatchObject({ command: '/usr/bin/node', args: ['/p/dist/mcp-shim.js'],
+      env: { [ANTIGRAVITY_OWNER_ENV]: ANTIGRAVITY_OWNER } });
+    expect(upsertAntigravityJson(once.text!, '/usr/bin/node', '/p/dist/mcp-shim.js'))
+      .toEqual({ text: null, status: 'registered' });
+  });
+
+  it('does not overwrite or remove a user-managed coagent entry', () => {
+    const current = JSON.stringify({ mcpServers: { coagent: { command: 'mine' }, keep: { command: 'keep' } } });
+    expect(upsertAntigravityJson(current, 'node', 'shim')).toEqual({ text: null, status: 'skipped: user-managed entry' });
+    expect(removeAntigravityJson(current)).toEqual({ text: null, status: 'skipped: user-managed entry' });
+  });
+
+  it('unregisters only its owned entry from a temporary HOME-shaped config', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-agy-home-'));
+    try {
+      const file = path.join(home, '.gemini', 'config', 'mcp_config.json');
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const installed = upsertAntigravityJson('{"mcpServers":{"keep":{"command":"x"}}}', 'node', 'shim').text!;
+      fs.writeFileSync(file, installed);
+      const removed = removeAntigravityJson(fs.readFileSync(file, 'utf8'));
+      fs.writeFileSync(file, removed.text!);
+      expect(JSON.parse(fs.readFileSync(file, 'utf8'))).toEqual({ mcpServers: { keep: { command: 'x' } } });
+    } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 });
 
@@ -163,6 +198,15 @@ describe('shim caller identity', () => {
   it('uses the Codex turn metadata thread id', () => {
     const meta = { 'x-codex-turn-metadata': { thread_id: 't-1', session_id: 't-1' }, threadId: 't-1' };
     expect(callerFrom({}, meta, '/w')).toEqual({ provider: 'codex', providerSessionId: 't-1', cwd: '/w' });
+  });
+  it('uses the Antigravity conversation id', () => {
+    expect(callerFrom({}, { 'antigravity.google/conversation_id': 'agy-1' }, '/w'))
+      .toEqual({ provider: 'antigravity', providerSessionId: 'agy-1', cwd: '/w' });
+  });
+  it('prefers Antigravity metadata over Codex metadata and a leaked Claude env var', () => {
+    const meta = { 'antigravity.google/conversation_id': 'agy-2', 'x-codex-turn-metadata': { thread_id: 'codex-2' } };
+    expect(callerFrom({ CLAUDE_CODE_SESSION_ID: 'claude-leak' }, meta, '/w'))
+      .toEqual({ provider: 'antigravity', providerSessionId: 'agy-2', cwd: '/w' });
   });
   it('prefers Codex metadata over a leaked Claude env var', () => {
     const meta = { 'x-codex-turn-metadata': { thread_id: 't-2' } };

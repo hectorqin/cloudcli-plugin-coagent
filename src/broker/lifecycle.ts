@@ -1,13 +1,14 @@
 /** Worker lifecycle: capacity, pause/resume, handoff, ending, cleanup, and run shutdown. */
 import fs from 'node:fs';
 import path from 'node:path';
-import type { AgentDTO, Provider, ToolRequest } from '../shared/protocol.js';
+import type { AgentDTO, Provider, ToolRequest, WorkerConfig } from '../shared/protocol.js';
 import type { WorkingTreeSnapshot } from './git.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from './helpers.js';
 import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, reliableTokenTotal, type QuotaHit } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
-import { ENDING_RETRY_MS, GONE, MAX_WORKERS, READONLY_ROLES, RESUMABLE, type FailedWorktree } from './constants.js';
+import { ANTIGRAVITY_TOS_WARNING, ENDING_RETRY_MS, GONE, MAX_WORKERS, READONLY_ROLES, RESUMABLE, type FailedWorktree } from './constants.js';
+import { markAntigravityWarning } from './provider-policy.js';
 
 export interface LifecycleContext extends BaseFeatureContext {
   deliver(agentId: string): void;
@@ -170,9 +171,10 @@ export class LifecycleService {
       if (failure && failure.pausedAt !== (worker.pausedAt ?? null)) this.context.runtime.autoHandoffFailures.delete(id);
       else if (failure && failure.until > this.context.now()) continue;
       if (store.pendingGate(runId, 'merge', id)) continue;
-      const provider: Provider = worker.provider === 'claude' ? 'codex' : 'claude';
-      if (store.agents(runId).some((a) => a.provider === provider && a.status === 'paused')) continue;
-      if (this.context.providerCapError(runId, provider)) continue;
+      const provider = SUPPORTED_PROVIDERS.find((candidate) => candidate !== worker.provider
+        && !store.agents(runId).some((a) => a.provider === candidate && a.status === 'paused')
+        && this.context.providerCapError(runId, candidate) === null);
+      if (!provider) continue;
       // Timer work never opens or consumes a user's one-shot budget approval. A manual handoff can open that gate.
       if (budgetState(reliableTokenTotal(run.usage), run.budgetTokens ?? null) === 'exceeded') continue;
       const lead = store.agent(run.leadAgentId)!;
@@ -265,7 +267,7 @@ export class LifecycleService {
  * pending merge gate rejected) and the new one is created with a hand-over task. Event `handoff` {from, to, provider}.
  */
   async handoffAgent(runId: string, lead: AgentDTO, wid: string, provider: Provider, note: string | null,
-    automatic = false): Promise<string> {
+    automatic = false, config: WorkerConfig = {}): Promise<string> {
     const { store, git } = this.context.deps;
     if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
     const capped = this.context.providerCapError(runId, provider);
@@ -301,7 +303,8 @@ export class LifecycleService {
     if (busy) fail(busy);
     const old = check(); // re-checked after the await; from here until the end no turn can start for it
     this.context.runtime.handingOff.add(wid);
-    let out: { id: string; cwd: string; branch: string | null; snap: WorkingTreeSnapshot | null; gate: number | null; carriedMessages: number; };
+    let out: { id: string; cwd: string; branch: string | null; snap: WorkingTreeSnapshot | null; gate: number | null;
+      carriedMessages: number; antigravityWarning: boolean; };
     try {
       out = await this.context.withLeadRepo(lead, async () => {
         check(true);
@@ -378,11 +381,12 @@ export class LifecycleService {
               fail('over budget; waiting for manual handoff', 409);
             }
             if (!automatic) this.context.consumeBudgetSpawnAuthorization(runId);
-            store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task });
+            store.createAgent({ id, runId, role: cur.role, provider, cwd, branch, worktreePath, status: 'starting', task, ...config });
             store.addEvent(runId, id, 'spawned', { by: lead.id, role: cur.role, provider, branch, handoffFrom: cur.id });
+            const antigravityWarning = markAntigravityWarning(store, runId, id, provider);
             store.addEvent(runId, cur.id, 'handoff', { from: cur.id, to: id, provider, carried: snap?.changed.length ?? 0 });
             store.addMessage(runId, lead.id, id, 'message', task);
-            return { id, cwd, branch, snap, gate, carriedMessages: undelivered.length };
+            return { id, cwd, branch, snap, gate, carriedMessages: undelivered.length, antigravityWarning };
           });
           if (worktreePath) store.completeOperation(operationId);
           return result;
@@ -402,7 +406,7 @@ export class LifecycleService {
     this.context.runtime.autoHandoffFailures.delete(wid);
     this.context.deliver(out.id);
     this.context.kick();
-    const { id, cwd, branch, snap, gate, carriedMessages } = out;
+    const { id, cwd, branch, snap, gate, carriedMessages, antigravityWarning } = out;
     const carried = snap
       ? ` Its worktree starts at ${wid}'s HEAD ${snap.head.slice(0, 10)}${snap.changed.length
         ? `, with its ${snap.changed.length} uncommitted path(s) carried over (verified identical)` : ' (it had no uncommitted changes)'}.`
@@ -412,7 +416,7 @@ export class LifecycleService {
       + `${wid} is ended and frees its slot${old.worktreePath ? `; its worktree ${old.worktreePath} and branch ${old.branch} are kept` : ''}.`
       + `${gate !== null ? ` Its pending merge request (gate #${gate}) was rejected; request_merge ${id} when it reports.` : ''}`
       + `${carriedMessages ? ` ${carriedMessages} undelivered message(s) to ${wid} were included in the hand-over.` : ''}`
-      + ' Call wait_for_agents.';
+      + ` Call wait_for_agents.${antigravityWarning ? `\n\n${ANTIGRAVITY_TOS_WARNING}` : ''}`;
   }
 
   /** endAgent's worktree removal (caller holds the lead repository lock). Returns the sentence for the reply. */

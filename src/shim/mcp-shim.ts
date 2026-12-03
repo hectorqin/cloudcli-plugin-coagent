@@ -1,6 +1,7 @@
 /**
- * coagent MCP shim: a thin stdio MCP server that Claude/Codex spawn per session.
+ * coagent MCP shim: a thin stdio MCP server that Claude/Codex/Antigravity spawn per session.
  * It observes who is calling (never trusting the model for that) and forwards each tool call to the broker.
+ *   - Antigravity: every tools/call carries _meta["antigravity.google/conversation_id"].
  *   - Claude: the MCP process inherits CLAUDE_CODE_SESSION_ID.
  *   - Codex: the MCP env is scrubbed, but every tools/call carries _meta["x-codex-turn-metadata"].thread_id.
  * Two calls stay open the way a native subagent call does: wait_for_agents (polls the broker until the workers
@@ -50,7 +51,12 @@ export function protocolMismatch(protocol: number | undefined): string | null {
 }
 
 export function callerFrom(env: NodeJS.ProcessEnv, meta: Record<string, unknown> | undefined, cwd: string): Caller {
-  // Codex metadata is per request, so it wins over an env var that could have leaked in from an outer Claude session.
+  // Antigravity passes its parent's environment through to MCP, so its metadata must beat a leaked Claude id.
+  const conversation = meta?.['antigravity.google/conversation_id'];
+  if (typeof conversation === 'string' && conversation) {
+    return { provider: 'antigravity', providerSessionId: conversation, cwd };
+  }
+  // Codex metadata is per request, so it also wins over an env var leaked from an outer Claude session.
   const turn = (meta?.['x-codex-turn-metadata'] ?? {}) as Record<string, unknown>;
   const thread = turn.thread_id ?? turn.session_id ?? meta?.threadId;
   if (typeof thread === 'string' && thread) {
@@ -294,7 +300,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       auto_review: z.boolean().optional().describe('Automatically review every writer after report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
       merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Run merge strategy; local is the default.'),
-      provider_caps: z.object({ claude: z.number().int().nonnegative().optional(), codex: z.number().int().nonnegative().optional() }).optional()
+      provider_caps: z.object({ claude: z.number().int().nonnegative().optional(), codex: z.number().int().nonnegative().optional(), antigravity: z.number().int().nonnegative().optional() }).optional()
         .describe('Per-provider concurrent working-worker caps; omitted providers use the global default.'),
       auto_handoff_after_minutes: z.number().positive().nullable().optional().describe('Auto-handoff usage-limited paused workers after this many minutes; null/off by default.'),
       budget_tokens: z.number().int().positive().nullable().optional().describe('Soft run budget in reliably summable tokens; null disables it.'),
@@ -319,7 +325,11 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
     shape: {
       role: z.string().describe('planner | coder | reviewer | tester | custom role name'),
       task: z.string().describe('Self-contained task: goal, relevant files, constraints, definition of done.'),
-      provider: z.enum(['claude', 'codex']).optional().describe('Defaults per role (writer and reviewer differ).'),
+      provider: z.enum(['claude', 'codex', 'antigravity']).optional().describe('Defaults per role (writer and reviewer differ).'),
+      model: z.string().optional().describe('Provider model identifier for this worker.'),
+      permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
+        .describe('Provider permission mode for this worker.'),
+      effort: z.string().optional().describe('Provider reasoning effort for this worker.'),
       auto_review: z.boolean().optional().describe('Automatically request review after each report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
     },
@@ -370,7 +380,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
     description: 'LEAD ONLY: snapshot a reported writer and start a structured review round, normally on the other provider.',
     shape: {
       worker: z.string().describe('Reported writer agent id'), focus: z.string().optional(),
-      provider: z.enum(['claude', 'codex']).optional().describe('Override the default other-provider reviewer.'),
+      provider: z.enum(['claude', 'codex', 'antigravity']).optional().describe('Override the default other-provider reviewer.'),
     },
   },
   {
@@ -419,7 +429,11 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       + 'session is idle, or when a submodule holds work that cannot be carried over.',
     shape: {
       worker: z.string().describe('Worker agent id to hand off'),
-      provider: z.enum(['claude', 'codex']).describe('Provider for the new worker (usually the other one)'),
+      provider: z.enum(['claude', 'codex', 'antigravity']).describe('Provider for the new worker (usually another one)'),
+      model: z.string().optional().describe('Provider model identifier for the replacement worker.'),
+      permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
+        .describe('Provider permission mode for the replacement worker.'),
+      effort: z.string().optional().describe('Provider reasoning effort for the replacement worker.'),
       note: z.string().optional().describe('Anything the new worker should know, e.g. review feedback to address.'),
     },
   },
