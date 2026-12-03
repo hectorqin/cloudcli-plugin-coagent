@@ -1,0 +1,202 @@
+From 54e8c0098f3f9e77d62e18ad3c3425cedc67f1b8 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:58:38 +0000
+Subject: [PATCH 28/28] fix(antigravity): delete the sign-in probe's saved
+ conversation
+
+agy saves every ACP session as a conversation, even one that never ran a
+turn, and session/close keeps it. Each sign-in probe therefore left an
+empty "(untitled)" conversation of about 400 KB behind. The probe now
+waits for the agent to exit and removes its own session with
+`agy conversations clean --yes <id>`; a failed delete does not fail the
+probe.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../list/antigravity/antigravity-account.ts   | 40 ++++++++++++++-
+ .../tests/antigravity-account.test.ts         | 50 +++++++++++++++++--
+ 2 files changed, 85 insertions(+), 5 deletions(-)
+
+diff --git a/server/modules/providers/list/antigravity/antigravity-account.ts b/server/modules/providers/list/antigravity/antigravity-account.ts
+index 28be2b1a..9d402a14 100644
+--- a/server/modules/providers/list/antigravity/antigravity-account.ts
++++ b/server/modules/providers/list/antigravity/antigravity-account.ts
+@@ -1,7 +1,7 @@
+ import { mkdtemp, rm } from 'node:fs/promises';
+ import os from 'node:os';
+ import path from 'node:path';
+-import type { ChildProcess } from 'node:child_process';
++import { execFile, type ChildProcess } from 'node:child_process';
+ 
+ import spawn from 'cross-spawn';
+ 
+@@ -17,6 +17,11 @@ import { antigravityPreset } from './antigravity-preset.js';
+  * it is signed in. The one reliable check is the agent itself: `session/new`
+  * succeeds (and names the account tier) only for a signed-in agent. Creating a
+  * session runs no model turn, so the check costs no quota.
++ *
++ * agy saves every session as a conversation, even one that never ran a turn,
++ * and `session/close` does not remove it. The probe's session is therefore
++ * deleted with `agy conversations clean` once the agent has exited, or each
++ * probe would leave an empty "(untitled)" conversation behind.
+  */
+ export type AntigravityAccount = {
+   authenticated: boolean;
+@@ -33,8 +38,33 @@ type ProbeDependencies = {
+   }) => ChildProcess;
+   now?: () => number;
+   timeoutMs?: number;
++  /** Deletes one saved agy conversation by id. */
++  deleteConversation?: (conversationId: string) => Promise<void>;
+ };
+ 
++const deleteAgyConversation = (conversationId: string): Promise<void> => new Promise((resolve, reject) => {
++  execFile(
++    antigravityPreset.command(),
++    ['conversations', 'clean', '--yes', conversationId],
++    { timeout: 15_000, env: process.env },
++    (error) => (error ? reject(error) : resolve()),
++  );
++});
++
++/** Resolves once the child has exited, or after `ms` if it never says so. */
++const waitForExit = (child: ChildProcess, ms: number): Promise<void> => new Promise((resolve) => {
++  if (child.exitCode !== null && child.exitCode !== undefined) {
++    resolve();
++    return;
++  }
++  const timer = setTimeout(resolve, ms);
++  timer.unref?.();
++  child.once('exit', () => {
++    clearTimeout(timer);
++    resolve();
++  });
++});
++
+ /** A signed-in result stays good for a while; a signed-out one is retried soon so a fresh login shows up quickly. */
+ const SIGNED_IN_TTL_MS = 5 * 60_000;
+ const SIGNED_OUT_TTL_MS = 15_000;
+@@ -58,6 +88,7 @@ async function runProbe(dependencies: ProbeDependencies): Promise<AntigravityAcc
+   client.on('request', (message: { id?: string | number; method?: string }) => {
+     if (message.id !== undefined) client.respondError(message.id, -32601, `Not supported: ${message.method ?? ''}`);
+   });
++  let probeSessionId: string | null = null;
+   try {
+     const init = await client.call('initialize', {
+       protocolVersion: 1,
+@@ -67,6 +98,7 @@ async function runProbe(dependencies: ProbeDependencies): Promise<AntigravityAcc
+     const session = await client.call('session/new', { cwd, mcpServers: [] }, timeoutMs) as AcpSessionResult & {
+       _meta?: { antigravity?: { tier?: { name?: unknown } } };
+     };
++    probeSessionId = typeof session.sessionId === 'string' && session.sessionId ? session.sessionId : null;
+     extractAcpModels(session, antigravityPreset);
+     const tierName = session._meta?.antigravity?.tier?.name;
+     if (session.sessionId && init.agentCapabilities?.sessionCapabilities?.close) {
+@@ -82,7 +114,13 @@ async function runProbe(dependencies: ProbeDependencies): Promise<AntigravityAcc
+     };
+   } finally {
+     client.close();
++    const exited = waitForExit(child, 3_000);
+     child.kill();
++    await exited;
++    if (probeSessionId) {
++      // Best effort: a conversation left behind is clutter, not a failed probe.
++      await (dependencies.deleteConversation ?? deleteAgyConversation)(probeSessionId).catch(() => undefined);
++    }
+     await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+   }
+ }
+diff --git a/server/modules/providers/tests/antigravity-account.test.ts b/server/modules/providers/tests/antigravity-account.test.ts
+index 6869838b..dbe09005 100644
+--- a/server/modules/providers/tests/antigravity-account.test.ts
++++ b/server/modules/providers/tests/antigravity-account.test.ts
+@@ -23,7 +23,16 @@ function fakeAgent(answer: (method: string) => Reply) {
+     const child = new EventEmitter() as ChildProcess;
+     const stdin = new PassThrough();
+     const stdout = new PassThrough();
+-    Object.assign(child, { stdin, stdout, stderr: new PassThrough(), kill: () => true });
++    Object.assign(child, {
++      stdin,
++      stdout,
++      stderr: new PassThrough(),
++      exitCode: null,
++      kill: () => {
++        setImmediate(() => child.emit('exit', 0, null));
++        return true;
++      },
++    });
+     readline.createInterface({ input: stdin }).on('line', (line) => {
+       const frame = JSON.parse(line) as Frame;
+       if (frame.id === undefined || !frame.method) return;
+@@ -35,6 +44,9 @@ function fakeAgent(answer: (method: string) => Reply) {
+   return { spawnProcess, calls, spawns: () => spawns };
+ }
+ 
++/** Tests never touch the real agy's saved conversations. */
++const noDelete = async () => undefined;
++
+ const signedIn = (method: string): Reply => {
+   if (method === 'initialize') {
+     return { result: { protocolVersion: 1, agentCapabilities: { sessionCapabilities: { close: {} } } } };
+@@ -57,7 +69,7 @@ const signedIn = (method: string): Reply => {
+ test('a signed-in agent reports its plan, refreshes models, and closes the probe session', async () => {
+   resetAntigravityAccountCache();
+   const agent = fakeAgent(signedIn);
+-  const account = await getAntigravityAccount({ force: true }, { spawnProcess: agent.spawnProcess });
++  const account = await getAntigravityAccount({ force: true }, { spawnProcess: agent.spawnProcess, deleteConversation: noDelete });
+   assert.deepEqual(account, { authenticated: true, tier: 'Google AI Pro', error: null });
+   assert.deepEqual(agent.calls, ['initialize', 'session/new', 'session/close']);
+   assert.equal(antigravityModelCache.get().DEFAULT, 'gemini-9-probe-high');
+@@ -69,7 +81,7 @@ test('a session/new auth error reads as signed out, with a short cache', async (
+   const agent = fakeAgent((method) => (method === 'session/new'
+     ? { error: { code: -32000, message: 'You are not logged into Antigravity.' } }
+     : signedIn(method)));
+-  const deps = { spawnProcess: agent.spawnProcess, now: () => clock };
++  const deps = { spawnProcess: agent.spawnProcess, now: () => clock, deleteConversation: noDelete };
+   const account = await getAntigravityAccount({}, deps);
+   assert.equal(account.authenticated, false);
+   assert.equal(account.error, 'Not signed in; run agy and sign in first');
+@@ -84,9 +96,39 @@ test('a session/new auth error reads as signed out, with a short cache', async (
+ test('concurrent callers share one probe, and a signed-in result is cached', async () => {
+   resetAntigravityAccountCache();
+   const agent = fakeAgent(signedIn);
+-  const deps = { spawnProcess: agent.spawnProcess, now: () => 0 };
++  const deps = { spawnProcess: agent.spawnProcess, now: () => 0, deleteConversation: noDelete };
+   const [a, b] = await Promise.all([getAntigravityAccount({}, deps), getAntigravityAccount({}, deps)]);
+   assert.equal(a, b);
+   await getAntigravityAccount({}, deps);
+   assert.equal(agent.spawns(), 1);
+ });
++
++test('the probe deletes its own saved conversation after the agent exits, and only when one was created', async () => {
++  resetAntigravityAccountCache();
++  const deleted: string[] = [];
++  const deleteConversation = async (id: string) => {
++    deleted.push(id);
++  };
++  const agent = fakeAgent(signedIn);
++  const account = await getAntigravityAccount({ force: true }, { spawnProcess: agent.spawnProcess, deleteConversation });
++  assert.equal(account.authenticated, true);
++  assert.deepEqual(deleted, ['probe-1']);
++
++  // A signed-out agent created no session, so there is nothing to delete.
++  resetAntigravityAccountCache();
++  const signedOut = fakeAgent((method) => (method === 'session/new'
++    ? { error: { code: -32000, message: 'Authentication required' } }
++    : signedIn(method)));
++  await getAntigravityAccount({ force: true }, { spawnProcess: signedOut.spawnProcess, deleteConversation });
++  assert.deepEqual(deleted, ['probe-1']);
++
++  // A failed delete does not fail the probe.
++  resetAntigravityAccountCache();
++  const again = await getAntigravityAccount({ force: true }, {
++    spawnProcess: fakeAgent(signedIn).spawnProcess,
++    deleteConversation: async () => {
++      throw new Error('agy busy');
++    },
++  });
++  assert.equal(again.authenticated, true);
++});
+-- 
+2.53.0
+

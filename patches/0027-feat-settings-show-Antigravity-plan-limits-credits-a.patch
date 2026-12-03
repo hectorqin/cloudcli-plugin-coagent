@@ -1,0 +1,588 @@
+From 8fec3c0a2c454c6dabd7d9490a93d470bb18d6ee Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:53:11 +0000
+Subject: [PATCH 27/28] feat(settings): show Antigravity plan limits, credits
+ and token stats
+
+agy answers its read-only /usage and /credits slash commands in print
+mode without a model turn or a saved conversation, so the panel reads
+them as JSON: each model group's 5-hour and weekly buckets (reported as
+the fraction remaining) and the AI credit balance. The plan name comes
+from the existing sign-in probe.
+
+Statistics come from the per-turn token_budget rows CloudCLI writes to
+its ACP transcripts, so only sessions run through CloudCLI are counted;
+the panel says so.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../antigravity/antigravity-usage.provider.ts |  69 +++++++++
+ .../services/provider-usage.service.ts        | 143 ++++++++++++++++--
+ .../tests/provider-usage.service.test.ts      |  91 +++++++++++
+ server/shared/types.ts                        |   2 +
+ src/modules/i18n/locales/en/settings.json     |   4 +-
+ src/modules/i18n/locales/zh-CN/settings.json  |   4 +-
+ .../sections/content/AccountContent.tsx       |   2 +-
+ .../sections/content/ProviderUsagePanel.tsx   |  17 ++-
+ .../tests/providerUsagePanel.test.tsx         |  12 ++
+ src/shared/types.ts                           |   2 +
+ 10 files changed, 326 insertions(+), 20 deletions(-)
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-usage.provider.ts
+
+diff --git a/server/modules/providers/list/antigravity/antigravity-usage.provider.ts b/server/modules/providers/list/antigravity/antigravity-usage.provider.ts
+new file mode 100644
+index 00000000..2d3d8970
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-usage.provider.ts
+@@ -0,0 +1,69 @@
++import { execFile } from 'node:child_process';
++import { mkdtemp, rm } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++
++import { resolveAntigravityBinary } from '@/modules/providers/list/antigravity/antigravity-preset.js';
++
++/**
++ * Reads Antigravity's plan limits with agy's own read-only slash commands in
++ * print mode: `agy -p /usage --output-format json` (per-group 5-hour and
++ * weekly buckets, as a remaining fraction) and `/credits` (AI credit
++ * balance). agy answers these itself without a model turn (`num_turns: 0`, no
++ * tokens, no conversation saved), and uses its own stored sign-in.
++ *
++ * Run from an empty temporary directory so agy has no workspace to pick up.
++ */
++
++const COMMAND_TIMEOUT_MS = 30_000;
++
++export type AntigravityUsageCommand = { name: string; data: unknown };
++
++type RunCommand = (slashCommand: string, cwd: string) => Promise<string>;
++
++const runAgy: RunCommand = (slashCommand, cwd) => new Promise((resolve, reject) => {
++  execFile(
++    resolveAntigravityBinary(),
++    ['-p', slashCommand, '--output-format', 'json'],
++    { cwd, timeout: COMMAND_TIMEOUT_MS, maxBuffer: 4 * 1024 * 1024, env: process.env },
++    (error, stdout, stderr) => {
++      if (error) {
++        reject(new Error(`agy ${slashCommand} failed: ${(stderr || error.message).trim().split('\n').slice(-1)[0]}`));
++        return;
++      }
++      resolve(stdout);
++    },
++  );
++});
++
++/** The `command` object of agy's JSON print output, or an error naming why there is none. */
++export function parseAgyCommandOutput(stdout: string, slashCommand: string): AntigravityUsageCommand {
++  // Anything agy logs before the JSON document is not part of it.
++  const start = stdout.indexOf('{');
++  let parsed: Record<string, unknown>;
++  try {
++    parsed = JSON.parse(start >= 0 ? stdout.slice(start) : stdout) as Record<string, unknown>;
++  } catch {
++    throw new Error(`agy ${slashCommand} did not print JSON`);
++  }
++  const command = parsed.command as Record<string, unknown> | undefined;
++  if (parsed.status !== 'SUCCESS' || !command || typeof command !== 'object') {
++    const response = typeof parsed.response === 'string' ? parsed.response.trim() : '';
++    throw new Error(response || `agy ${slashCommand} reported ${String(parsed.status ?? 'no result')}`);
++  }
++  return { name: String(command.name ?? ''), data: command.data };
++}
++
++/** Runs `/usage` and `/credits`. A failed `/credits` leaves `credits` null rather than failing the read. */
++export async function readAntigravityUsage(run: RunCommand = runAgy): Promise<{ usage: unknown; credits: unknown }> {
++  const cwd = await mkdtemp(path.join(os.tmpdir(), 'cloudcli-agy-usage-'));
++  try {
++    const [usage, credits] = await Promise.all([
++      run('/usage', cwd).then((stdout) => parseAgyCommandOutput(stdout, '/usage').data),
++      run('/credits', cwd).then((stdout) => parseAgyCommandOutput(stdout, '/credits').data).catch(() => null),
++    ]);
++    return { usage, credits };
++  } finally {
++    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
++  }
++}
+diff --git a/server/modules/providers/services/provider-usage.service.ts b/server/modules/providers/services/provider-usage.service.ts
+index 787f36bc..c6f66a14 100644
+--- a/server/modules/providers/services/provider-usage.service.ts
++++ b/server/modules/providers/services/provider-usage.service.ts
+@@ -4,6 +4,8 @@ import os from 'node:os';
+ import path from 'node:path';
+ import readline from 'node:readline';
+ 
++import { getAntigravityAccount } from '@/modules/providers/list/antigravity/antigravity-account.js';
++import { readAntigravityUsage } from '@/modules/providers/list/antigravity/antigravity-usage.provider.js';
+ import { claudeRateLimits } from '@/modules/providers/list/claude/claude-rate-limits.js';
+ import { ClaudeUsageUnsupportedError, readClaudeUsageViaSdk } from '@/modules/providers/list/claude/claude-usage.provider.js';
+ import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
+@@ -26,14 +28,22 @@ import { readObjectRecord, readOptionalString } from '@/shared/utils.js';
+  *
+  * Limits are read through each provider's own CLI, never with credentials
+  * this server reads itself: Claude through the Agent SDK's `/usage` control
+- * request, Codex through `codex app-server`. Each read starts a CLI process,
++ * request, Codex through `codex app-server`, Antigravity through agy's
++ * read-only `/usage` and `/credits` print-mode commands. Each read starts a CLI process,
+  * so results are cached. Claude's cache is longer because the windows seen
+  * in chat `rate_limit_event`s are laid over it as they arrive.
+  * Statistics are read from the transcripts and cached per file by mtime and
+  * size, so only files written since the last request are parsed again.
+  */
+ 
+-const LIMITS_CACHE_MS: Record<'claude' | 'codex', number> = { claude: 5 * 60_000, codex: 60_000 };
++type UsageProvider = 'claude' | 'codex' | 'antigravity';
++const USAGE_PROVIDERS = new Set<LLMProvider>(['claude', 'codex', 'antigravity']);
++const LIMITS_CACHE_MS: Record<UsageProvider, number> = { claude: 5 * 60_000, codex: 60_000, antigravity: 60_000 };
++/** agy names its windows by length; these map them to the ids the panel labels. */
++const AGY_WINDOWS: Record<string, { id: string; windowMinutes: number }> = {
++  '5h': { id: 'session', windowMinutes: 300 },
++  weekly: { id: 'weekly', windowMinutes: 10_080 },
++};
+ /** A forced refresh still waits this long after the last read, so a button mashed in a loop cannot hammer the provider. */
+ const LIMITS_MIN_REFRESH_MS = 10_000;
+ export const USAGE_STATS_MAX_DAYS = 31;
+@@ -63,6 +73,9 @@ type ProviderUsageServiceDependencies = {
+   readClaudeUsage: () => Promise<unknown>;
+   getAuthMethod: (provider: LLMProvider) => Promise<string | null>;
+   readCodexRateLimits: () => Promise<{ account: unknown; rateLimits: unknown; rateLimitsError: string | null }>;
++  readAntigravityUsage: () => Promise<{ usage: unknown; credits: unknown }>;
++  /** agy's plan (tier) name from its sign-in probe; null when signed out. */
++  getAntigravityPlan: () => Promise<string | null>;
+ };
+ 
+ type GetUsageOptions = {
+@@ -180,6 +193,74 @@ export function parseCodexRateLimits(snapshot: unknown): { windows: ProviderUsag
+   return { windows, plan: readOptionalString(record.planType) ?? readOptionalString(record.plan_type) ?? null };
+ }
+ 
++/**
++ * Maps agy's `/usage` data (model groups, each with buckets reporting the
++ * fraction *remaining*) to windows of the fraction used. With one group its
++ * 5-hour and weekly buckets get the shared window ids; with several, each
++ * bucket is labelled with its group.
++ */
++export function parseAntigravityUsage(data: unknown): ProviderUsageWindow[] {
++  const groups = Array.isArray(readObjectRecord(data)?.groups) ? (readObjectRecord(data)?.groups as unknown[]) : [];
++  const windows: ProviderUsageWindow[] = [];
++  for (const groupValue of groups) {
++    const group = readObjectRecord(groupValue);
++    const groupName = readOptionalString(group?.name) ?? '';
++    const buckets = Array.isArray(group?.buckets) ? group.buckets : [];
++    for (const bucketValue of buckets) {
++      const bucket = readObjectRecord(bucketValue);
++      const remaining = readNumber(bucket?.remaining_fraction);
++      if (!bucket || remaining === null) continue;
++      const known = AGY_WINDOWS[readOptionalString(bucket.window) ?? ''];
++      const bucketName = readOptionalString(bucket.name) ?? readOptionalString(bucket.id) ?? 'limit';
++      const shared = groups.length === 1 && known;
++      windows.push({
++        id: shared ? known.id : `${groupName}:${readOptionalString(bucket.id) ?? bucketName}`,
++        ...(shared ? {} : { label: groupName ? `${groupName} · ${bucketName}` : bucketName }),
++        percent: clampPercent((1 - remaining) * 100),
++        resetsAt: toIso(bucket.reset_time),
++        windowMinutes: known?.windowMinutes ?? null,
++      });
++    }
++  }
++  // Shortest window first, as for the other providers.
++  return windows.sort((a, b) => (a.windowMinutes ?? Infinity) - (b.windowMinutes ?? Infinity));
++}
++
++/**
++ * Reads the per-turn token usage CloudCLI records in its own ACP transcripts
++ * (`~/.cloudcli/acp-sessions/*.jsonl`) for one ACP provider. agy keeps its
++ * own conversations as protobuf, so only sessions run through CloudCLI are
++ * counted. Each `token_budget` status with token counts is one prompt turn;
++ * the ones without are context-window snapshots.
++ */
++export async function readAcpTranscriptUsage(filePath: string, provider: string): Promise<UsageRecord[]> {
++  const records: UsageRecord[] = [];
++  await forEachLine(filePath, (line) => {
++    if (!line.includes('"token_budget"') || !line.includes('"inputTokens"')) return;
++    let entry: Record<string, unknown> | null;
++    try {
++      entry = readObjectRecord(JSON.parse(line));
++    } catch {
++      return;
++    }
++    const budget = readObjectRecord(entry?.tokenBudget);
++    const timestamp = Date.parse(String(entry?.timestamp ?? ''));
++    if (!entry || entry.provider !== provider || !budget || Number.isNaN(timestamp)) return;
++    records.push({
++      key: readOptionalString(entry.id) ?? `${filePath}|${timestamp}`,
++      timestamp,
++      model: readOptionalString(entry.model) ?? provider,
++      sessionId: readOptionalString(entry.sessionId) ?? filePath,
++      inputTokens: readNumber(budget.inputTokens) ?? 0,
++      outputTokens: readNumber(budget.outputTokens) ?? 0,
++      cacheReadTokens: readNumber(budget.cacheReadTokens) ?? 0,
++      cacheCreationTokens: readNumber(budget.cacheCreationTokens) ?? 0,
++      requests: 1,
++    });
++  });
++  return records;
++}
++
+ /**
+  * Reads Claude Code transcript lines and returns one record per model
+  * request. A streamed reply is written as several lines sharing a message id,
+@@ -363,6 +444,11 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     readClaudeUsage: () => readClaudeUsageViaSdk(),
+     getAuthMethod: async (provider) => (await providerAuthService.getProviderAuthStatus(provider)).method,
+     readCodexRateLimits: () => codexAppServer.readRateLimits(),
++    readAntigravityUsage: () => readAntigravityUsage(),
++    getAntigravityPlan: async () => {
++      const account = await getAntigravityAccount();
++      return account.authenticated ? account.tier ?? null : null;
++    },
+     ...overrides,
+   };
+ 
+@@ -440,7 +526,27 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     }
+   };
+ 
+-  const getLimits = async (provider: 'claude' | 'codex', refresh: boolean) => {
++  const readAntigravityLimits = async (): Promise<{ plan: string | null; limits: ProviderUsageLimits }> => {
++    const [plan, read] = await Promise.all([
++      deps.getAntigravityPlan().catch(() => null),
++      deps.readAntigravityUsage().then(
++        (value) => ({ value, error: null as string | null }),
++        (error: unknown) => ({ value: null, error: error instanceof Error ? error.message : String(error) }),
++      ),
++    ]);
++    if (!read.value) return { plan, limits: limitsResult('error', read.error) };
++    const windows = parseAntigravityUsage(read.value.usage);
++    const credits = readNumber(readObjectRecord(read.value.credits)?.remaining_credits);
++    return { plan, limits: { ...limitsResult('ok', null, windows), credits } };
++  };
++
++  const readLimits = (provider: UsageProvider) => {
++    if (provider === 'claude') return readClaudeLimits();
++    if (provider === 'codex') return readCodexLimits();
++    return readAntigravityLimits();
++  };
++
++  const getLimits = async (provider: UsageProvider, refresh: boolean) => {
+     const cached = limitsCache.get(provider);
+     const age = cached ? deps.now() - cached.at : Infinity;
+     if (cached && (age < LIMITS_MIN_REFRESH_MS || (!refresh && age < LIMITS_CACHE_MS[provider]))) {
+@@ -448,7 +554,7 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     }
+     let pending = inflightLimits.get(provider);
+     if (!pending) {
+-      pending = (provider === 'claude' ? readClaudeLimits() : readCodexLimits()).finally(() => {
++      pending = readLimits(provider).finally(() => {
+         inflightLimits.delete(provider);
+       });
+       inflightLimits.set(provider, pending);
+@@ -458,15 +564,25 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     return value;
+   };
+ 
+-  const getStats = async (provider: 'claude' | 'codex', days: number, tzOffsetMinutes: number): Promise<ProviderUsageStats> => {
++  /** Where each provider's transcripts live, how deep to look and how to read one. */
++  const transcriptSource = (provider: UsageProvider, home: string) => {
++    if (provider === 'claude') return { root: path.join(home, '.claude', 'projects'), depth: 3, read: readClaudeTranscriptUsage };
++    if (provider === 'codex') return { root: path.join(home, '.codex', 'sessions'), depth: 3, read: readCodexTranscriptUsage };
++    return {
++      root: path.join(home, '.cloudcli', 'acp-sessions'),
++      depth: 0,
++      read: (filePath: string) => readAcpTranscriptUsage(filePath, provider),
++    };
++  };
++
++  const getStats = async (provider: UsageProvider, days: number, tzOffsetMinutes: number): Promise<ProviderUsageStats> => {
+     const now = deps.now();
+     // One extra day so a zone ahead of the server still gets its whole first day.
+     const since = now - (days + 1) * 86_400_000;
+     const home = deps.getHomeDirectory();
+-    const files = provider === 'claude'
+-      ? await findRecentJsonl(path.join(home, '.claude', 'projects'), since, 3)
+-      : await findRecentJsonl(path.join(home, '.codex', 'sessions'), since, 3);
+-    const reader = provider === 'claude' ? readClaudeTranscriptUsage : readCodexTranscriptUsage;
++    const source = transcriptSource(provider, home);
++    const files = await findRecentJsonl(source.root, since, source.depth);
++    const reader = source.read;
+ 
+     const records: UsageRecord[] = [];
+     for (const file of files) {
+@@ -484,7 +600,7 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     // Files that fell out of the window are dropped so the cache does not grow forever.
+     const live = new Set(files.map((file) => file.path));
+     for (const key of fileCache.keys()) {
+-      if (!live.has(key) && key.startsWith(provider === 'claude' ? path.join(home, '.claude') : path.join(home, '.codex'))) {
++      if (!live.has(key) && key.startsWith(source.root)) {
+         fileCache.delete(key);
+       }
+     }
+@@ -493,14 +609,15 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+ 
+   return {
+     async getUsage(provider: LLMProvider, options: GetUsageOptions = {}): Promise<ProviderUsage> {
+-      if (provider !== 'claude' && provider !== 'codex') {
++      if (!USAGE_PROVIDERS.has(provider)) {
+         return { provider, supported: false, plan: null, limits: null, stats: null };
+       }
++      const usageProvider = provider as UsageProvider;
+       const days = Math.max(1, Math.min(USAGE_STATS_MAX_DAYS, Math.floor(options.days ?? 7)));
+       const tzOffsetMinutes = Math.max(-14 * 60, Math.min(14 * 60, Math.round(options.tzOffsetMinutes ?? 0)));
+       const [limitsResultValue, stats] = await Promise.all([
+-        getLimits(provider, options.refresh === true),
+-        getStats(provider, days, tzOffsetMinutes).catch(() => null),
++        getLimits(usageProvider, options.refresh === true),
++        getStats(usageProvider, days, tzOffsetMinutes).catch(() => null),
+       ]);
+       return { provider, supported: true, plan: limitsResultValue.plan, limits: limitsResultValue.limits, stats };
+     },
+diff --git a/server/modules/providers/tests/provider-usage.service.test.ts b/server/modules/providers/tests/provider-usage.service.test.ts
+index 4e97eb9d..a720db98 100644
+--- a/server/modules/providers/tests/provider-usage.service.test.ts
++++ b/server/modules/providers/tests/provider-usage.service.test.ts
+@@ -284,3 +284,94 @@ test('providers without a usage source report unsupported', async () => {
+   const service = createProviderUsageService();
+   assert.deepEqual(await service.getUsage('cursor'), { provider: 'cursor', supported: false, plan: null, limits: null, stats: null });
+ });
++
++test('parseAntigravityUsage turns remaining fractions into used windows, shortest first', async () => {
++  const { parseAntigravityUsage } = await import('@/modules/providers/services/provider-usage.service.js');
++  const single = parseAntigravityUsage({
++    groups: [{
++      name: 'Gemini Models',
++      buckets: [
++        { id: 'gemini-weekly', name: 'Weekly Limit Remaining', window: 'weekly', remaining_fraction: 0.75, reset_time: '2026-12-09T05:59:04Z' },
++        { id: 'gemini-5h', name: 'Five Hour Limit Remaining', window: '5h', remaining_fraction: 1, reset_time: '2026-12-03T13:48:18Z' },
++      ],
++    }],
++  });
++  assert.deepEqual(single, [
++    { id: 'session', percent: 0, resetsAt: '2026-12-03T13:48:18.000Z', windowMinutes: 300 },
++    { id: 'weekly', percent: 25, resetsAt: '2026-12-09T05:59:04.000Z', windowMinutes: 10_080 },
++  ]);
++
++  // Several groups keep their names, since one "weekly" would be ambiguous.
++  const several = parseAntigravityUsage({
++    groups: [
++      { name: 'Gemini', buckets: [{ id: 'g-5h', name: '5h', window: '5h', remaining_fraction: 0.5 }] },
++      { name: 'Other', buckets: [{ id: 'o-5h', name: '5h', window: '5h', remaining_fraction: 0.9 }] },
++    ],
++  });
++  assert.deepEqual(several.map((window) => [window.id, window.label, Math.round(window.percent)]), [
++    ['Gemini:g-5h', 'Gemini · 5h', 50],
++    ['Other:o-5h', 'Other · 5h', 10],
++  ]);
++});
++
++test('readAntigravityUsage runs /usage and /credits in print mode and tolerates a failed /credits', async () => {
++  const { readAntigravityUsage, parseAgyCommandOutput } = await import('@/modules/providers/list/antigravity/antigravity-usage.provider.js');
++  const commands: string[] = [];
++  const result = await readAntigravityUsage(async (command) => {
++    commands.push(command);
++    if (command === '/credits') throw new Error('offline');
++    return `log line\n${JSON.stringify({ status: 'SUCCESS', num_turns: 0, command: { name: 'usage', data: { groups: [] } } })}`;
++  });
++  assert.deepEqual(commands.sort(), ['/credits', '/usage']);
++  assert.deepEqual(result, { usage: { groups: [] }, credits: null });
++
++  assert.throws(() => parseAgyCommandOutput(JSON.stringify({ status: 'ERROR', response: 'Not signed in' }), '/usage'), /Not signed in/);
++});
++
++test('Antigravity usage reads limits, credits and per-turn tokens from CloudCLI ACP transcripts', async () => {
++  await withHome(async (home) => {
++    const dir = path.join(home, '.cloudcli', 'acp-sessions');
++    await mkdir(dir, { recursive: true });
++    const status = (id: string, budget: Record<string, number>, provider = 'antigravity') => JSON.stringify({
++      kind: 'status', text: 'token_budget', sessionId: 'agy-1', provider, id, timestamp: '2026-12-03T09:00:00.000Z', tokenBudget: budget,
++    });
++    const file = path.join(dir, 'agy-1.jsonl');
++    await writeFile(file, [
++      // A context snapshot, not a turn.
++      status('s0', { used: 10891, total: 1048576 }),
++      status('s1', { used: 313170, total: 0, inputTokens: 47757, outputTokens: 4322, cacheReadTokens: 261091, cacheCreationTokens: 0 }),
++      status('s2', { used: 10, total: 0, inputTokens: 5, outputTokens: 5 }, 'other-acp'),
++    ].join('\n'));
++    await utimes(file, new Date(NOW), new Date(NOW));
++
++    const service = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      getAntigravityPlan: async () => 'Google AI Pro',
++      readAntigravityUsage: async () => ({
++        usage: { groups: [{ name: 'Gemini Models', buckets: [{ id: 'gemini-5h', window: '5h', remaining_fraction: 0.6 }] }] },
++        credits: { remaining_credits: 120 },
++      }),
++    });
++    const usage = await service.getUsage('antigravity', { days: 1 });
++    assert.equal(usage.supported, true);
++    assert.equal(usage.plan, 'Google AI Pro');
++    assert.equal(usage.limits?.credits, 120);
++    assert.deepEqual(usage.limits?.windows.map((window) => [window.id, Math.round(window.percent)]), [['session', 40]]);
++    assert.deepEqual(usage.stats?.totals, {
++      inputTokens: 47757, outputTokens: 4322, cacheReadTokens: 261091, cacheCreationTokens: 0, requests: 1, sessions: 1,
++    });
++
++    const failing = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      getAntigravityPlan: async () => null,
++      readAntigravityUsage: async () => {
++        throw new Error('agy /usage failed: not signed in');
++      },
++    });
++    const failed = await failing.getUsage('antigravity', { days: 1 });
++    assert.equal(failed.limits?.status, 'error');
++    assert.match(failed.limits?.message ?? '', /not signed in/);
++  });
++});
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index 66500a58..98fec671 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -1917,6 +1917,8 @@ export type ProviderUsageLimits = {
+   message: string | null;
+   /** When the limits were read from the provider (they are cached briefly). */
+   fetchedAt: string | null;
++  /** Prepaid credit balance that can be spent past the windows (Antigravity's AI credits); absent when the provider has none. */
++  credits?: number | null;
+ };
+ 
+ /** Token counts summed over model requests. `inputTokens` excludes cached input. */
+diff --git a/src/modules/i18n/locales/en/settings.json b/src/modules/i18n/locales/en/settings.json
+index 6b752208..7311cb9b 100644
+--- a/src/modules/i18n/locales/en/settings.json
++++ b/src/modules/i18n/locales/en/settings.json
+@@ -564,7 +564,9 @@
+       "noActivity_one": "No activity in the last {{count}} day.",
+       "noActivity_other": "No activity in the last {{count}} days.",
+       "statsUnavailable": "Could not read local transcripts.",
+-      "statsNote": "Counted from the session transcripts on this server, including sessions not started from CloudCLI."
++      "statsNote": "Counted from the session transcripts on this server, including sessions not started from CloudCLI.",
++      "credits": "AI credits remaining",
++      "statsNoteCloudcliOnly": "Counted from the Antigravity sessions run through CloudCLI on this server; agy sessions started elsewhere are not included."
+     }
+   },
+   "permissions": {
+diff --git a/src/modules/i18n/locales/zh-CN/settings.json b/src/modules/i18n/locales/zh-CN/settings.json
+index afed8ae1..b9409a8e 100644
+--- a/src/modules/i18n/locales/zh-CN/settings.json
++++ b/src/modules/i18n/locales/zh-CN/settings.json
+@@ -564,7 +564,9 @@
+       "noActivity_one": "近 {{count}} 天没有使用记录。",
+       "noActivity_other": "近 {{count}} 天没有使用记录。",
+       "statsUnavailable": "无法读取本机会话记录。",
+-      "statsNote": "根据本服务器上的会话记录统计，包括不是从 CloudCLI 启动的会话。"
++      "statsNote": "根据本服务器上的会话记录统计，包括不是从 CloudCLI 启动的会话。",
++      "credits": "AI 积分余额",
++      "statsNoteCloudcliOnly": "根据本服务器上通过 CloudCLI 运行的 Antigravity 会话统计，不包括在别处启动的 agy 会话。"
+     }
+   },
+   "permissions": {
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+index 791b3698..0fff3b54 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+@@ -206,7 +206,7 @@ export default function AccountContent({ agent, authStatus, onLogin }: AccountCo
+         </div>
+       </div>
+ 
+-      {authStatus.authenticated && (agent === 'claude' || agent === 'codex') && (
++      {authStatus.authenticated && (agent === 'claude' || agent === 'codex' || agent === 'antigravity') && (
+         <ProviderUsagePanel key={agent} agent={agent} />
+       )}
+     </div>
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+index e249dd64..b1a1e289 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+@@ -85,7 +85,7 @@ function LimitsSection({ limits }: { limits: ProviderUsageLimits }) {
+     );
+   }
+ 
+-  if (limits.windows.length === 0 && !limits.extra?.enabled) {
++  if (limits.windows.length === 0 && !limits.extra?.enabled && limits.credits == null) {
+     return <p className="text-sm text-muted-foreground">{t('agents.usage.noLimits')}</p>;
+   }
+ 
+@@ -117,6 +117,13 @@ function LimitsSection({ limits }: { limits: ProviderUsageLimits }) {
+         </div>
+       ))}
+ 
++      {limits.credits != null && (
++        <div className="flex items-baseline justify-between gap-3 text-sm" data-testid="provider-usage-credits">
++          <span className="font-medium text-foreground">{t('agents.usage.credits')}</span>
++          <span className="tabular-nums text-foreground">{format.integer(limits.credits)}</span>
++        </div>
++      )}
++
+       {limits.extra?.enabled && (
+         <div className="text-sm" data-testid="provider-usage-extra">
+           <div className="mb-1.5 flex items-baseline justify-between gap-3">
+@@ -146,7 +153,7 @@ function StatTile({ label, value, title }: { label: string; value: string; title
+   );
+ }
+ 
+-function StatsSection({ stats }: { stats: ProviderUsageStats }) {
++function StatsSection({ stats, agent }: { stats: ProviderUsageStats; agent: AgentProvider }) {
+   const { t } = useTranslation('settings');
+   const format = useFormatters();
+   const peak = Math.max(1, ...stats.daily.map(totalTokens));
+@@ -227,7 +234,9 @@ function StatsSection({ stats }: { stats: ProviderUsageStats }) {
+           </table>
+         </div>
+       )}
+-      <p className="text-xs text-muted-foreground">{t('agents.usage.statsNote')}</p>
++      <p className="text-xs text-muted-foreground">
++        {t(agent === 'antigravity' ? 'agents.usage.statsNoteCloudcliOnly' : 'agents.usage.statsNote')}
++      </p>
+     </div>
+   );
+ }
+@@ -298,7 +307,7 @@ export default function ProviderUsagePanel({ agent }: ProviderUsagePanelProps) {
+             </div>
+           </div>
+           {usage.stats
+-            ? <StatsSection stats={usage.stats} />
++            ? <StatsSection stats={usage.stats} agent={agent} />
+             : <p className="text-sm text-muted-foreground">{t('agents.usage.statsUnavailable')}</p>}
+         </section>
+       )}
+diff --git a/src/modules/settings/tests/providerUsagePanel.test.tsx b/src/modules/settings/tests/providerUsagePanel.test.tsx
+index d496f6c1..6aa2d73c 100644
+--- a/src/modules/settings/tests/providerUsagePanel.test.tsx
++++ b/src/modules/settings/tests/providerUsagePanel.test.tsx
+@@ -90,6 +90,18 @@ describe('ProviderUsagePanel', () => {
+     expect(await screen.findByText('Plan limits are only available when Codex is signed in with ChatGPT.')).toBeTruthy();
+   });
+ 
++  it('shows Antigravity credits and says its statistics cover CloudCLI sessions only', async () => {
++    answer = claudeUsage({
++      provider: 'antigravity',
++      plan: 'Google AI Pro',
++      limits: { status: 'ok', windows: [{ id: 'weekly', percent: 1, resetsAt: null, windowMinutes: 10_080 }], extra: null, message: null, fetchedAt: new Date().toISOString(), credits: 0 },
++    });
++    render(<ProviderUsagePanel agent="antigravity" />);
++    expect(await screen.findByText('AI credits remaining')).toBeTruthy();
++    expect(screen.getByTestId('provider-usage-credits').textContent).toContain('0');
++    expect(screen.getByText(/run through CloudCLI on this server/)).toBeTruthy();
++  });
++
+   it('renders nothing for a provider without a usage source', async () => {
+     answer = { provider: 'cursor', supported: false, plan: null, limits: null, stats: null };
+     const { container } = render(<ProviderUsagePanel agent="cursor" />);
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 8a21dc57..11506c8d 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -2105,6 +2105,8 @@ export type ProviderUsageLimits = {
+   message: string | null;
+   /** When the limits were read from the provider (they are cached briefly). */
+   fetchedAt: string | null;
++  /** Prepaid credit balance that can be spent past the windows (Antigravity's AI credits); absent when the provider has none. */
++  credits?: number | null;
+ };
+ 
+ /** Token counts summed over model requests. `inputTokens` excludes cached input. */
+-- 
+2.53.0
+

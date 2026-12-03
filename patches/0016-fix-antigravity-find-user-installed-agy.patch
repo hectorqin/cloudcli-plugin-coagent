@@ -1,7 +1,7 @@
 From cdfd3bfd8106e1f0256fc60f4aba502518fad6ac Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:21:26 +0000
-Subject: [PATCH 16/26] fix(antigravity): find user-installed agy
+Subject: [PATCH 16/28] fix(antigravity): find user-installed agy
 
 ---
  .../list/antigravity/antigravity-preset.ts    | 32 +++++++++++-

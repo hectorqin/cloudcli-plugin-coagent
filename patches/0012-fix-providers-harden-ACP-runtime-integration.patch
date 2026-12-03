@@ -1,7 +1,7 @@
 From 46ce43dd5e9ad98b59b02bb33f9aead34f69a7e3 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 16:50:35 +0000
-Subject: [PATCH 12/26] fix(providers): harden ACP runtime integration
+Subject: [PATCH 12/28] fix(providers): harden ACP runtime integration
 
 ---
  server/modules/agent/agent.routes.ts          |  12 +-

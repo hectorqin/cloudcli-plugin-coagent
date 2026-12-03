@@ -22,6 +22,10 @@ All notable changes to this project are documented in this file. The format is b
   account page. Claude plan limits are read through the Agent SDK's `/usage` data (the CLI keeps the login token) and
   updated from chat `rate_limit_event`s; Codex limits come from `codex app-server`. Both show per-day and per-model
   token statistics from this host's transcripts.
+- CloudCLI fork `1.37.11-coagent.12` patches (`patches/0027`–`0028`): Antigravity plan limits and AI credits in the
+  usage panel, read with agy's read-only `/usage` and `/credits` print-mode commands (no model turn), plus token
+  statistics from CloudCLI's ACP transcripts. The agy sign-in probe now deletes the empty conversation it used to
+  leave behind on every check.
 
 ### Changed
 

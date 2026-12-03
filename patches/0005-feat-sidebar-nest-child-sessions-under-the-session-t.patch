@@ -1,7 +1,7 @@
 From 881a33018c09fbae41db9f6fdb16c542ce3236f7 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 03:22:08 +0000
-Subject: [PATCH 5/26] feat(sidebar): nest child sessions under the session
+Subject: [PATCH 5/28] feat(sidebar): nest child sessions under the session
  that started them
 
 Render a session's childSessions under its row with their own provider

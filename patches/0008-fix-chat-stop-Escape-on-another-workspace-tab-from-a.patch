@@ -1,7 +1,7 @@
 From e80ca9eda758c12bc57ea6c053e6fa62024daa39 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 03:57:39 +0000
-Subject: [PATCH 8/26] fix(chat): stop Escape on another workspace tab from
+Subject: [PATCH 8/28] fix(chat): stop Escape on another workspace tab from
  aborting the hidden chat's turn
 
 The chat stays mounted, hidden, while Shell, Files, Git or a plugin tab is

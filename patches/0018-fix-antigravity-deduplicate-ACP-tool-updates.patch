@@ -1,7 +1,7 @@
 From b5a4e457282922f625028ba7e98622b6de857be9 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:32:47 +0000
-Subject: [PATCH 18/26] fix(antigravity): deduplicate ACP tool updates
+Subject: [PATCH 18/28] fix(antigravity): deduplicate ACP tool updates
 
 ---
  server/modules/providers/acp/acp-runtime.ts   | 19 ++++++++---

@@ -116,3 +116,8 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 - **工具卡片一直显示 Running**：卡片最后一次上报的状态是 `in_progress`，而前端的 `deriveToolStatus` 会优先采用上报的状态。现在实时显示时，终态更新会先发一条只带状态的 tool_use，再发结果；读取历史记录时，用对应结果的状态更新旧记录里卡片的状态。
 - **图标**：换成 Antigravity 官方标志，来自 lobe-icons（MIT 许可，署名写在 SVG 里）。SVG 里的 mask 和 filter 使用固定 id，内联后同一页面会出现重复 id，所以作为静态文件 `/icons/antigravity.svg` 引用。
 
+## 12. coagent.12：用量额度与空白会话（2026-12-03）
+
+- **额度**：`agy -p /usage --output-format json` 和 `/credits` 是 agy 自带的只读斜杠命令，在 print 模式下由 agy 直接作答。返回里 `num_turns: 0`、token 全为 0，也不保存会话，所以不消耗额度。`/usage` 按模型组列出 5 小时和每周两个桶，给的是剩余比例（`remaining_fraction`）和 `reset_time`；`/credits` 给 `remaining_credits`。设置页的用量面板把剩余比例换算成已用百分比，结果缓存 60 秒，单次读取约 2.7 秒。
+- **本机统计**：agy 自己的会话记录是 protobuf，不解析。CloudCLI 在 `~/.cloudcli/acp-sessions/*.jsonl` 里为每轮写了一条带 token 数的 `token_budget` 状态，统计只汇总这些，所以只包括通过 CloudCLI 运行的会话。
+- **空白会话**：agy 会把每个 ACP session 都存成会话，即使一轮都没跑，`session/close` 之后也不会删除。所以 §11 的登录探测每次都会留下一个约 416 KB 的 “(untitled)” 会话。现在探测结束、等 agy 进程退出后，用 `agy conversations clean --yes <sessionId>` 删掉它；删除失败不影响探测结果。已手动清理之前留下的 5 个空白会话。
