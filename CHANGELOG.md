@@ -5,6 +5,25 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+### Added
+
+- Antigravity CLI (`agy`) worker support (`provider: 'antigravity'`) for `spawn_agent`, `handoff_agent`, and role
+  provider overrides in the tab, with per-worker `model`, `permissionMode` (`bypassPermissions`, `default`,
+  `acceptEdits`, `plan`), and `effort` options.
+- Antigravity worker guardrails: default concurrency cap of 1, global per-provider enable/disable controls in the tab,
+  and a once-per-run notice when spawning an Antigravity worker.
+- MCP shim registration in `~/.gemini/config/mcp_config.json` (marked with `COAGENT_MCP_OWNER`, preserving existing
+  entries with a one-time backup) and caller identification via `_meta["antigravity.google/conversation_id"]` before
+  Codex and Claude session fallbacks.
+- Per-turn Antigravity `session/prompt` token usage counted toward worker totals and `budget_tokens`, while excluding
+  `usage_update` context snapshots.
+- CloudCLI fork `1.37.11-coagent.8` patches (`patches/0009`–`0012`) for the generic ACP runtime, Antigravity preset, and
+  tab provider UI.
+
+### Changed
+
+- Schema v15: adds `model`, `permission_mode`, and `effort` columns to `agents`.
+
 ## [0.6.0] - 2026-12-01
 
 ### Added
