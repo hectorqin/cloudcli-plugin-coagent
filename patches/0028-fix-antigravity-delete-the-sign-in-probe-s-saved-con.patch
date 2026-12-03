@@ -1,7 +1,7 @@
 From 54e8c0098f3f9e77d62e18ad3c3425cedc67f1b8 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 08:58:38 +0000
-Subject: [PATCH 28/28] fix(antigravity): delete the sign-in probe's saved
+Subject: [PATCH 28/29] fix(antigravity): delete the sign-in probe's saved
  conversation
 
 agy saves every ACP session as a conversation, even one that never ran a

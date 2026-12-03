@@ -1,7 +1,7 @@
 From d6b87f44982a8e6376a5675b01ea44ddf1ceb922 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 12:00:37 +0000
-Subject: [PATCH 11/28] feat(ui): add Antigravity provider
+Subject: [PATCH 11/29] feat(ui): add Antigravity provider
 
 ---
  src/modules/chat/export/buildTranscriptMarkdown.ts   |  1 +

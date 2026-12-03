@@ -1,7 +1,7 @@
 From 7f56e9b6bbf2a9ebc1753663dd94fe82060f8e24 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:18:17 +0000
-Subject: [PATCH 13/28] fix(antigravity): normalize ACP tool results
+Subject: [PATCH 13/29] fix(antigravity): normalize ACP tool results
 
 ---
  server/modules/providers/acp/acp-runtime.ts   |  9 ++++----

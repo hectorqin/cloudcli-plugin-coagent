@@ -1,7 +1,7 @@
 From 521e79cffc12c409ffb68e5e842fbaa0cd35187d Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Wed, 2 Dec 2026 12:00:29 +0000
-Subject: [PATCH 9/28] feat(providers): add generic ACP runtime
+Subject: [PATCH 9/29] feat(providers): add generic ACP runtime
 
 ---
  .../providers/acp/acp-json-rpc.client.ts      | 118 +++++

@@ -1,0 +1,85 @@
+From 9428b3fcadcc51bab6415e2b0ba44923248f03e0 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 09:04:17 +0000
+Subject: [PATCH 29/29] fix(version): ignore pre-release suffixes when checking
+ for updates
+
+compareVersions split on dots and ran Number() on each part, so the
+patch part of 1.37.11-coagent.12 became NaN, read as 0, and every
+suffixed build looked older than the release it was built from. The
+sidebar then offered an update to the very version it was running. Only
+the numeric major.minor.patch cores are compared now.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/shared/hooks/useVersionCheck.ts      | 23 +++++++++++++++--------
+ src/shared/tests/compareVersions.test.ts | 21 +++++++++++++++++++++
+ 2 files changed, 36 insertions(+), 8 deletions(-)
+ create mode 100644 src/shared/tests/compareVersions.test.ts
+
+diff --git a/src/shared/hooks/useVersionCheck.ts b/src/shared/hooks/useVersionCheck.ts
+index 0ad4f0a9..7e57c0af 100644
+--- a/src/shared/hooks/useVersionCheck.ts
++++ b/src/shared/hooks/useVersionCheck.ts
+@@ -4,16 +4,23 @@ import { APP_VERSION } from '@/shared/constants';
+ import type { InstallMode, ReleaseInfo } from '@/shared/types';
+ 
+ /**
+- * Compare two semantic version strings
+- * Works only with numeric versions separated by dots (e.g. "1.2.3")
+- * @param {string} v1 
+- * @param {string} v2
++ * Compares the numeric `major.minor.patch` cores of two version strings.
++ * A pre-release or build suffix (`1.37.11-coagent.12`, `1.38.0+sha`) is
++ * ignored: a fork build or a local pre-release of the same core is not older
++ * than that release. Parsing the suffix into a part used to turn `11-coagent`
++ * into NaN, read as 0, so every suffixed build looked out of date.
+  * @returns positive if v1 > v2, negative if v1 < v2, 0 if equal
+  */
+-const compareVersions = (v1: string, v2: string) => {
+-  const parts1 = v1.split('.').map(Number);
+-  const parts2 = v2.split('.').map(Number);
+-  
++export const compareVersions = (v1: string, v2: string) => {
++  const core = (version: string) => version
++    .trim()
++    .replace(/^v/i, '')
++    .split(/[-+]/, 1)[0]
++    .split('.')
++    .map((part) => Number.parseInt(part, 10) || 0);
++  const parts1 = core(v1);
++  const parts2 = core(v2);
++
+   for (let i = 0; i < Math.max(parts1.length, parts2.length); i++) {
+     const p1 = parts1[i] || 0;
+     const p2 = parts2[i] || 0;
+diff --git a/src/shared/tests/compareVersions.test.ts b/src/shared/tests/compareVersions.test.ts
+new file mode 100644
+index 00000000..5c8bc4a6
+--- /dev/null
++++ b/src/shared/tests/compareVersions.test.ts
+@@ -0,0 +1,21 @@
++import { describe, expect, it } from 'vitest';
++
++import { compareVersions } from '@/shared/hooks/useVersionCheck';
++
++describe('compareVersions', () => {
++  it('treats a suffixed build of the same release as up to date', () => {
++    expect(compareVersions('1.37.11', '1.37.11-coagent.12')).toBe(0);
++    expect(compareVersions('v1.37.11', '1.37.11+abc')).toBe(0);
++  });
++
++  it('still reports a newer release over a suffixed build', () => {
++    expect(compareVersions('1.37.12', '1.37.11-coagent.12')).toBeGreaterThan(0);
++    expect(compareVersions('1.38.0', '1.37.11-coagent.12')).toBeGreaterThan(0);
++    expect(compareVersions('1.37.10', '1.37.11-coagent.12')).toBeLessThan(0);
++  });
++
++  it('compares plain versions numerically', () => {
++    expect(compareVersions('1.10.0', '1.9.9')).toBeGreaterThan(0);
++    expect(compareVersions('2.0', '2.0.0')).toBe(0);
++  });
++});
+-- 
+2.53.0
+

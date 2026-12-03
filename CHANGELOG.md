@@ -26,6 +26,8 @@ All notable changes to this project are documented in this file. The format is b
   usage panel, read with agy's read-only `/usage` and `/credits` print-mode commands (no model turn), plus token
   statistics from CloudCLI's ACP transcripts. The agy sign-in probe now deletes the empty conversation it used to
   leave behind on every check.
+- CloudCLI fork `1.37.11-coagent.13` patch (`patches/0029`): the update check ignores the fork's version suffix, so a
+  `1.37.11-coagent.N` build no longer shows "update available" for upstream `v1.37.11`.
 
 ### Changed
 

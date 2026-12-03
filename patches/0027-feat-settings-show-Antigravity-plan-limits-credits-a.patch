@@ -1,7 +1,7 @@
 From 8fec3c0a2c454c6dabd7d9490a93d470bb18d6ee Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 08:53:11 +0000
-Subject: [PATCH 27/28] feat(settings): show Antigravity plan limits, credits
+Subject: [PATCH 27/29] feat(settings): show Antigravity plan limits, credits
  and token stats
 
 agy answers its read-only /usage and /credits slash commands in print
