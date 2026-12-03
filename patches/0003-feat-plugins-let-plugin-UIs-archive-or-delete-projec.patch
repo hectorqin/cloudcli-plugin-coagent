@@ -1,8 +1,8 @@
 From 31ae3d8d29fefe69038220d34a3197192edf9fbf Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Sat, 28 Nov 2026 03:09:34 +0000
-Subject: [PATCH 3/24] feat(plugins): let plugin UIs archive or delete projects and
- sessions
+Subject: [PATCH 3/26] feat(plugins): let plugin UIs archive or delete projects
+ and sessions
 
 Plugin tabs and tool renderers get archiveProject(path),
 deleteProject(path), archiveSession(id) and deleteSession(id) on their

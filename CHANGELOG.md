@@ -18,6 +18,10 @@ All notable changes to this project are documented in this file. The format is b
   `usage_update` context snapshots.
 - CloudCLI fork `1.37.11-coagent.8` patches (`patches/0009`–`0012`) for the generic ACP runtime, Antigravity preset, and
   CloudCLI UI provider support.
+- CloudCLI fork `1.37.11-coagent.11` patches (`patches/0025`–`0026`): a subscription usage panel on the Settings
+  account page. Claude plan limits are read through the Agent SDK's `/usage` data (the CLI keeps the login token) and
+  updated from chat `rate_limit_event`s; Codex limits come from `codex app-server`. Both show per-day and per-model
+  token statistics from this host's transcripts.
 
 ### Changed
 

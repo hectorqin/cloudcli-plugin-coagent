@@ -1,0 +1,1594 @@
+From a643a8e61d8bd815fcea57937c9058f8c1d63aa0 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:25:45 +0000
+Subject: [PATCH 25/26] feat(settings): show subscription usage, limits and
+ local stats on the account page
+
+Claude reads its plan windows from the OAuth usage endpoint with the
+claude /login token (never refreshing it, so the CLI's refresh token is
+left alone); Codex reads account/rateLimits/read through the app-server.
+Both count tokens per day and per model from this host's transcripts,
+deduplicating streamed and copied lines, with a per-file mtime cache.
+Limits are cached for a minute and the refresh button is debounced.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../list/codex/codex-app-server.client.ts     |  18 +
+ server/modules/providers/provider.routes.ts   |  16 +
+ .../services/provider-usage.service.ts        | 511 ++++++++++++++++++
+ .../tests/provider-usage.service.test.ts      | 196 +++++++
+ server/shared/types.ts                        |  60 ++
+ src/modules/i18n/locales/en/settings.json     |  53 +-
+ src/modules/i18n/locales/zh-CN/settings.json  |  53 +-
+ .../settings/hooks/useProviderUsage.ts        |  52 ++
+ .../sections/content/AccountContent.tsx       |   5 +
+ .../sections/content/ProviderUsagePanel.tsx   | 306 +++++++++++
+ .../tests/providerUsagePanel.test.tsx         |  98 ++++
+ src/shared/api.ts                             |   2 +
+ src/shared/types.ts                           |  60 ++
+ 13 files changed, 1428 insertions(+), 2 deletions(-)
+ create mode 100644 server/modules/providers/services/provider-usage.service.ts
+ create mode 100644 server/modules/providers/tests/provider-usage.service.test.ts
+ create mode 100644 src/modules/settings/hooks/useProviderUsage.ts
+ create mode 100644 src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+ create mode 100644 src/modules/settings/tests/providerUsagePanel.test.tsx
+
+diff --git a/server/modules/providers/list/codex/codex-app-server.client.ts b/server/modules/providers/list/codex/codex-app-server.client.ts
+index 87a1f1e6..e6f4f186 100644
+--- a/server/modules/providers/list/codex/codex-app-server.client.ts
++++ b/server/modules/providers/list/codex/codex-app-server.client.ts
+@@ -281,6 +281,24 @@ export const codexAppServer = {
+     return { command: cli.command, args: cli.commandArgs, env: createCodexProcessEnv(cli) };
+   },
+ 
++  /**
++   * Reads the signed-in account's plan and ChatGPT rate-limit snapshot
++   * (`account/read` + `account/rateLimits/read`). The app-server rejects the
++   * rate-limit call for API-key logins; that rejection is the caller's to
++   * report, the account read still answers.
++   */
++  async readRateLimits(): Promise<{ account: unknown; rateLimits: unknown; rateLimitsError: string | null }> {
++    return withAppServer(async ({ call }) => {
++      const account = await call('account/read', {}).catch(() => null);
++      try {
++        const result = await call('account/rateLimits/read', undefined) as { rateLimits?: unknown } | undefined;
++        return { account, rateLimits: result?.rateLimits ?? null, rateLimitsError: null };
++      } catch (error) {
++        return { account, rateLimits: null, rateLimitsError: error instanceof Error ? error.message : String(error) };
++      }
++    });
++  },
++
+   /**
+    * Copies a thread into a new one that ends at `lastTurnId`, or copies the
+    * whole thread when it is omitted.
+diff --git a/server/modules/providers/provider.routes.ts b/server/modules/providers/provider.routes.ts
+index afe6c7ee..0e44a24d 100644
+--- a/server/modules/providers/provider.routes.ts
++++ b/server/modules/providers/provider.routes.ts
+@@ -6,6 +6,7 @@ import { providerCapabilitiesService } from '@/modules/providers/services/provid
+ import { providerCliService } from '@/modules/providers/services/provider-cli.service.js';
+ import { providerMcpService } from '@/modules/providers/services/mcp.service.js';
+ import { providerModelsService } from '@/modules/providers/services/provider-models.service.js';
++import { providerUsageService } from '@/modules/providers/services/provider-usage.service.js';
+ import { providerTokenUsageService } from '@/modules/providers/services/provider-token-usage.service.js';
+ import { providerSkillsService } from '@/modules/providers/services/skills.service.js';
+ import { sessionConversationsSearchService } from '@/modules/providers/services/session-conversations-search.service.js';
+@@ -664,6 +665,21 @@ router.get(
+   }),
+ );
+ 
++/** Subscription plan, rate-limit windows and local token statistics. `days` (1-31), `tz` (minutes east of UTC), `refresh=1` to bypass the short limits cache. */
++router.get(
++  '/:provider/usage',
++  asyncHandler(async (req: Request, res: Response) => {
++    const provider = parseProvider(req.params.provider);
++    const days = Number(req.query.days);
++    const tzOffsetMinutes = Number(req.query.tz);
++    res.json(createApiSuccessResponse(await providerUsageService.getUsage(provider, {
++      days: Number.isFinite(days) ? days : undefined,
++      tzOffsetMinutes: Number.isFinite(tzOffsetMinutes) ? tzOffsetMinutes : undefined,
++      refresh: req.query.refresh === '1',
++    })));
++  }),
++);
++
+ /** Runs the CLI's own updater; refused while the provider is busy in a session. */
+ router.post(
+   '/:provider/cli/update',
+diff --git a/server/modules/providers/services/provider-usage.service.ts b/server/modules/providers/services/provider-usage.service.ts
+new file mode 100644
+index 00000000..b58abaab
+--- /dev/null
++++ b/server/modules/providers/services/provider-usage.service.ts
+@@ -0,0 +1,511 @@
++import { createReadStream, type Dirent } from 'node:fs';
++import fsp from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import readline from 'node:readline';
++
++import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
++import { providerAuthService } from '@/modules/providers/services/provider-auth.service.js';
++import type {
++  LLMProvider,
++  ProviderUsage,
++  ProviderUsageExtra,
++  ProviderUsageLimits,
++  ProviderUsageStats,
++  ProviderUsageTokens,
++  ProviderUsageWindow,
++} from '@/shared/types.js';
++import { readObjectRecord, readOptionalString } from '@/shared/utils.js';
++
++/**
++ * Subscription usage for the settings account view: the plan, the provider's
++ * own rate-limit windows (what `/usage` in Claude Code and `/status` in Codex
++ * show) and token statistics counted from this host's transcripts.
++ *
++ * Limits come from the provider and are cached for `LIMITS_CACHE_MS`, because
++ * the endpoints are themselves rate limited and the page is opened often.
++ * Statistics are read from the transcripts and cached per file by mtime and
++ * size, so only files written since the last request are parsed again.
++ */
++
++const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
++const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20';
++const LIMITS_CACHE_MS = 60_000;
++/** A forced refresh still waits this long after the last read, so a button mashed in a loop cannot hammer the provider. */
++const LIMITS_MIN_REFRESH_MS = 10_000;
++const FETCH_TIMEOUT_MS = 15_000;
++export const USAGE_STATS_MAX_DAYS = 31;
++
++/** Claude windows read from the usage endpoint, in display order. Unknown and code-named fields are ignored. */
++const CLAUDE_WINDOWS: Array<{ field: string; id: string; windowMinutes: number }> = [
++  { field: 'five_hour', id: 'session', windowMinutes: 300 },
++  { field: 'seven_day', id: 'weekly', windowMinutes: 10_080 },
++  { field: 'seven_day_opus', id: 'weekly_opus', windowMinutes: 10_080 },
++  { field: 'seven_day_sonnet', id: 'weekly_sonnet', windowMinutes: 10_080 },
++];
++
++/** One model request found in a transcript, before it is bucketed by day. */
++type UsageRecord = ProviderUsageTokens & {
++  /** Identifies the request across files: resumed and forked transcripts copy earlier lines. */
++  key: string;
++  timestamp: number;
++  model: string;
++  sessionId: string;
++};
++
++type CachedFile = { mtimeMs: number; size: number; records: UsageRecord[] };
++
++type ProviderUsageServiceDependencies = {
++  getHomeDirectory: () => string;
++  now: () => number;
++  fetch: typeof fetch;
++  getAuthMethod: (provider: LLMProvider) => Promise<string | null>;
++  readCodexRateLimits: () => Promise<{ account: unknown; rateLimits: unknown; rateLimitsError: string | null }>;
++};
++
++type GetUsageOptions = {
++  days?: number;
++  /** Minutes east of UTC that "a day" is counted in (the browser's zone). */
++  tzOffsetMinutes?: number;
++  refresh?: boolean;
++};
++
++const readNumber = (value: unknown): number | null => (
++  typeof value === 'number' && Number.isFinite(value) ? value : null
++);
++
++const clampPercent = (value: number): number => Math.max(0, Math.min(100, value));
++
++const emptyTokens = (): ProviderUsageTokens => ({
++  inputTokens: 0,
++  outputTokens: 0,
++  cacheReadTokens: 0,
++  cacheCreationTokens: 0,
++  requests: 0,
++});
++
++const addTokens = (target: ProviderUsageTokens, source: ProviderUsageTokens) => {
++  target.inputTokens += source.inputTokens;
++  target.outputTokens += source.outputTokens;
++  target.cacheReadTokens += source.cacheReadTokens;
++  target.cacheCreationTokens += source.cacheCreationTokens;
++  target.requests += source.requests;
++};
++
++const toIso = (value: unknown): string | null => {
++  if (typeof value === 'string' && value) {
++    const time = Date.parse(value);
++    return Number.isNaN(time) ? null : new Date(time).toISOString();
++  }
++  const seconds = readNumber(value);
++  // Codex reports unix seconds.
++  return seconds !== null ? new Date(seconds * 1000).toISOString() : null;
++};
++
++/** `YYYY-MM-DD` of `time` in a zone `offsetMinutes` east of UTC. */
++const dayKey = (time: number, offsetMinutes: number): string => (
++  new Date(time + offsetMinutes * 60_000).toISOString().slice(0, 10)
++);
++
++const humanizePlan = (plan: string | null): string | null => {
++  if (!plan) return null;
++  return plan
++    .replace(/^claude_/, '')
++    .split(/[_\s-]+/)
++    .filter(Boolean)
++    .map((part) => part.charAt(0).toUpperCase() + part.slice(1))
++    .join(' ');
++};
++
++// ---------------------------------------------------------------------------
++// Parsing — exported for tests
++// ---------------------------------------------------------------------------
++
++/** Maps Claude's `/api/oauth/usage` response to windows and extra usage. */
++export function parseClaudeUsageResponse(body: unknown): Pick<ProviderUsageLimits, 'windows' | 'extra'> {
++  const record = readObjectRecord(body) ?? {};
++  const windows: ProviderUsageWindow[] = [];
++  for (const { field, id, windowMinutes } of CLAUDE_WINDOWS) {
++    const window = readObjectRecord(record[field]);
++    const percent = readNumber(window?.utilization_precise) ?? readNumber(window?.utilization);
++    if (!window || percent === null) continue;
++    windows.push({ id, percent: clampPercent(percent), resetsAt: toIso(window.resets_at), windowMinutes });
++  }
++
++  let extra: ProviderUsageExtra | null = null;
++  const extraRecord = readObjectRecord(record.extra_usage);
++  if (extraRecord) {
++    const decimals = readNumber(extraRecord.decimal_places) ?? 2;
++    const scale = 10 ** decimals;
++    const used = readNumber(extraRecord.used_credits);
++    const limit = readNumber(extraRecord.monthly_limit);
++    const percent = readNumber(extraRecord.utilization);
++    extra = {
++      enabled: extraRecord.is_enabled === true,
++      used: used === null ? null : used / scale,
++      limit: limit === null ? null : limit / scale,
++      currency: readOptionalString(extraRecord.currency) ?? null,
++      percent: percent === null ? null : clampPercent(percent),
++    };
++  }
++  return { windows, extra };
++}
++
++/** Maps Codex's `account/rateLimits/read` snapshot to windows. */
++export function parseCodexRateLimits(snapshot: unknown): { windows: ProviderUsageWindow[]; plan: string | null } {
++  const record = readObjectRecord(snapshot) ?? {};
++  const windows: ProviderUsageWindow[] = [];
++  for (const id of ['primary', 'secondary'] as const) {
++    const window = readObjectRecord(record[id]);
++    const percent = readNumber(window?.usedPercent) ?? readNumber(window?.used_percent);
++    if (!window || percent === null) continue;
++    windows.push({
++      id,
++      percent: clampPercent(percent),
++      resetsAt: toIso(window.resetsAt ?? window.resets_at),
++      windowMinutes: readNumber(window.windowDurationMins) ?? readNumber(window.window_minutes),
++    });
++  }
++  return { windows, plan: readOptionalString(record.planType) ?? readOptionalString(record.plan_type) ?? null };
++}
++
++/**
++ * Reads Claude Code transcript lines and returns one record per model
++ * request. A streamed reply is written as several lines sharing a message id,
++ * each carrying the same usage, so they are counted once.
++ */
++export async function readClaudeTranscriptUsage(filePath: string): Promise<UsageRecord[]> {
++  const records = new Map<string, UsageRecord>();
++  await forEachLine(filePath, (line) => {
++    if (!line.includes('"usage"') || !line.includes('"assistant"')) return;
++    let entry: Record<string, unknown> | null;
++    try {
++      entry = readObjectRecord(JSON.parse(line));
++    } catch {
++      return;
++    }
++    if (entry?.type !== 'assistant') return;
++    const message = readObjectRecord(entry.message);
++    const usage = readObjectRecord(message?.usage);
++    const model = readOptionalString(message?.model);
++    const timestamp = Date.parse(String(entry.timestamp ?? ''));
++    if (!usage || !model || model === '<synthetic>' || Number.isNaN(timestamp)) return;
++    const key = `${readOptionalString(message?.id) ?? ''}|${readOptionalString(entry.requestId) ?? timestamp}`;
++    records.set(key, {
++      key,
++      timestamp,
++      model,
++      sessionId: readOptionalString(entry.sessionId) ?? filePath,
++      inputTokens: readNumber(usage.input_tokens) ?? 0,
++      outputTokens: readNumber(usage.output_tokens) ?? 0,
++      cacheReadTokens: readNumber(usage.cache_read_input_tokens) ?? 0,
++      cacheCreationTokens: readNumber(usage.cache_creation_input_tokens) ?? 0,
++      requests: 1,
++    });
++  });
++  return [...records.values()];
++}
++
++/**
++ * Reads a Codex rollout and returns one record per `token_count` event, using
++ * its `last_token_usage`. Codex repeats an event without a new request in
++ * between (same running total); those repeats are skipped. Its input count
++ * includes cached input, which is split out here.
++ */
++export async function readCodexTranscriptUsage(filePath: string): Promise<UsageRecord[]> {
++  const records: UsageRecord[] = [];
++  let sessionId = filePath;
++  let model = 'unknown';
++  let previousTotal: number | null = null;
++  await forEachLine(filePath, (line) => {
++    const isTokenCount = line.includes('"token_count"');
++    if (!isTokenCount && !line.includes('"turn_context"') && !line.includes('"session_meta"')) return;
++    let entry: Record<string, unknown> | null;
++    try {
++      entry = readObjectRecord(JSON.parse(line));
++    } catch {
++      return;
++    }
++    const payload = readObjectRecord(entry?.payload);
++    if (!entry || !payload) return;
++    if (entry.type === 'session_meta') {
++      sessionId = readOptionalString(payload.id) ?? sessionId;
++      return;
++    }
++    if (entry.type === 'turn_context') {
++      model = readOptionalString(payload.model) ?? model;
++      return;
++    }
++    if (payload.type !== 'token_count') return;
++    const info = readObjectRecord(payload.info);
++    const last = readObjectRecord(info?.last_token_usage);
++    const total = readNumber(readObjectRecord(info?.total_token_usage)?.total_tokens);
++    const timestamp = Date.parse(String(entry.timestamp ?? ''));
++    if (!last || Number.isNaN(timestamp) || (total !== null && total === previousTotal)) return;
++    previousTotal = total;
++    const input = readNumber(last.input_tokens) ?? 0;
++    const cached = readNumber(last.cached_input_tokens) ?? 0;
++    records.push({
++      key: `${sessionId}|${total ?? timestamp}|${timestamp}`,
++      timestamp,
++      model,
++      sessionId,
++      inputTokens: Math.max(0, input - cached),
++      outputTokens: readNumber(last.output_tokens) ?? 0,
++      cacheReadTokens: cached,
++      cacheCreationTokens: readNumber(last.cache_write_input_tokens) ?? 0,
++      requests: 1,
++    });
++  });
++  return records;
++}
++
++/** Buckets records into per-day and per-model totals over the last `days` days ending today. */
++export function summarizeUsageRecords(
++  records: Iterable<UsageRecord>,
++  options: { days: number; now: number; tzOffsetMinutes: number },
++): ProviderUsageStats {
++  const { days, now, tzOffsetMinutes } = options;
++  const dayKeys: string[] = [];
++  for (let index = days - 1; index >= 0; index -= 1) {
++    dayKeys.push(dayKey(now - index * 86_400_000, tzOffsetMinutes));
++  }
++  const daily = new Map(dayKeys.map((date) => [date, { date, ...emptyTokens() }]));
++  const models = new Map<string, ProviderUsageTokens & { model: string }>();
++  const totals = emptyTokens();
++  const sessions = new Set<string>();
++  const seen = new Set<string>();
++
++  for (const record of records) {
++    if (seen.has(record.key)) continue;
++    const bucket = daily.get(dayKey(record.timestamp, tzOffsetMinutes));
++    if (!bucket || record.timestamp > now + 60_000) continue;
++    seen.add(record.key);
++    addTokens(bucket, record);
++    addTokens(totals, record);
++    sessions.add(record.sessionId);
++    let model = models.get(record.model);
++    if (!model) {
++      model = { model: record.model, ...emptyTokens() };
++      models.set(record.model, model);
++    }
++    addTokens(model, record);
++  }
++
++  const weight = (entry: ProviderUsageTokens) => entry.inputTokens + entry.outputTokens + entry.cacheCreationTokens;
++  return {
++    days,
++    totals: { ...totals, sessions: sessions.size },
++    daily: [...daily.values()],
++    models: [...models.values()].sort((a, b) => weight(b) - weight(a)),
++  };
++}
++
++async function forEachLine(filePath: string, onLine: (line: string) => void): Promise<void> {
++  const stream = createReadStream(filePath, { encoding: 'utf8' });
++  const reader = readline.createInterface({ input: stream, crlfDelay: Infinity });
++  try {
++    for await (const line of reader) onLine(line);
++  } finally {
++    reader.close();
++    stream.destroy();
++  }
++}
++
++/** `.jsonl` files under `root` (up to `depth` levels) modified at or after `since`. */
++async function findRecentJsonl(root: string, since: number, depth: number): Promise<Array<{ path: string; mtimeMs: number; size: number }>> {
++  const found: Array<{ path: string; mtimeMs: number; size: number }> = [];
++  const walk = async (directory: string, level: number) => {
++    let entries: Dirent[];
++    try {
++      entries = await fsp.readdir(directory, { withFileTypes: true });
++    } catch {
++      return;
++    }
++    await Promise.all(entries.map(async (entry) => {
++      const fullPath = path.join(directory, entry.name);
++      if (entry.isDirectory()) {
++        if (level < depth) await walk(fullPath, level + 1);
++        return;
++      }
++      if (!entry.isFile() || !entry.name.endsWith('.jsonl')) return;
++      try {
++        const info = await fsp.stat(fullPath);
++        if (info.mtimeMs >= since) found.push({ path: fullPath, mtimeMs: info.mtimeMs, size: info.size });
++      } catch {
++        // Removed between readdir and stat.
++      }
++    }));
++  };
++  await walk(root, 0);
++  return found;
++}
++
++// ---------------------------------------------------------------------------
++// Service
++// ---------------------------------------------------------------------------
++
++export function createProviderUsageService(overrides: Partial<ProviderUsageServiceDependencies> = {}) {
++  const deps: ProviderUsageServiceDependencies = {
++    getHomeDirectory: () => os.homedir(),
++    now: () => Date.now(),
++    fetch: (...args) => fetch(...args),
++    getAuthMethod: async (provider) => (await providerAuthService.getProviderAuthStatus(provider)).method,
++    readCodexRateLimits: () => codexAppServer.readRateLimits(),
++    ...overrides,
++  };
++
++  const limitsCache = new Map<LLMProvider, { at: number; value: { plan: string | null; limits: ProviderUsageLimits } }>();
++  const inflightLimits = new Map<LLMProvider, Promise<{ plan: string | null; limits: ProviderUsageLimits }>>();
++  const fileCache = new Map<string, CachedFile>();
++
++  const limitsResult = (
++    status: ProviderUsageLimits['status'],
++    message: string | null,
++    windows: ProviderUsageWindow[] = [],
++    extra: ProviderUsageExtra | null = null,
++  ): ProviderUsageLimits => ({
++    status,
++    windows,
++    extra,
++    message,
++    fetchedAt: status === 'ok' ? new Date(deps.now()).toISOString() : null,
++  });
++
++  const readClaudeCredentials = async () => {
++    try {
++      const content = await fsp.readFile(path.join(deps.getHomeDirectory(), '.claude', '.credentials.json'), 'utf8');
++      return readObjectRecord(readObjectRecord(JSON.parse(content))?.claudeAiOauth);
++    } catch {
++      return null;
++    }
++  };
++
++  const readClaudeLimits = async (): Promise<{ plan: string | null; limits: ProviderUsageLimits }> => {
++    const oauth = await readClaudeCredentials();
++    const plan = humanizePlan(readOptionalString(oauth?.subscriptionType) ?? null);
++    const method = await deps.getAuthMethod('claude').catch(() => null);
++    if (method !== 'credentials_file') {
++      return {
++        plan: null,
++        limits: limitsResult('unavailable', method === 'api_key' ? 'api_key' : 'no_subscription'),
++      };
++    }
++    const accessToken = readOptionalString(oauth?.accessToken);
++    const expiresAt = readNumber(oauth?.expiresAt);
++    if (!accessToken) return { plan, limits: limitsResult('unavailable', 'no_subscription') };
++    // Renewing the token here would rotate the refresh token under the CLI's
++    // feet, so an expired one is left for Claude Code to renew on its next run.
++    if (expiresAt !== null && expiresAt <= deps.now()) {
++      return { plan, limits: limitsResult('error', 'token_expired') };
++    }
++
++    try {
++      const response = await deps.fetch(CLAUDE_USAGE_URL, {
++        headers: {
++          Authorization: `Bearer ${accessToken}`,
++          'anthropic-beta': CLAUDE_OAUTH_BETA,
++          'Content-Type': 'application/json',
++        },
++        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
++      });
++      if (!response.ok) {
++        return { plan, limits: limitsResult('error', `HTTP ${response.status}`) };
++      }
++      const { windows, extra } = parseClaudeUsageResponse(await response.json());
++      return { plan, limits: limitsResult('ok', null, windows, extra) };
++    } catch (error) {
++      return { plan, limits: limitsResult('error', error instanceof Error ? error.message : String(error)) };
++    }
++  };
++
++  const readCodexLimits = async (): Promise<{ plan: string | null; limits: ProviderUsageLimits }> => {
++    try {
++      const { account, rateLimits, rateLimitsError } = await deps.readCodexRateLimits();
++      const accountRecord = readObjectRecord(readObjectRecord(account)?.account);
++      const accountPlan = readOptionalString(accountRecord?.planType) ?? null;
++      if (rateLimitsError || !rateLimits) {
++        const isApiKey = !accountRecord || accountRecord.type === 'apiKey'
++          || /chatgpt authentication required/i.test(rateLimitsError ?? '');
++        return {
++          plan: humanizePlan(accountPlan),
++          limits: isApiKey
++            ? limitsResult('unavailable', 'no_chatgpt')
++            : limitsResult('error', rateLimitsError ?? 'No rate limits reported'),
++        };
++      }
++      const { windows, plan } = parseCodexRateLimits(rateLimits);
++      return { plan: humanizePlan(plan ?? accountPlan), limits: limitsResult('ok', null, windows) };
++    } catch (error) {
++      return { plan: null, limits: limitsResult('error', error instanceof Error ? error.message : String(error)) };
++    }
++  };
++
++  const getLimits = async (provider: LLMProvider, refresh: boolean) => {
++    const cached = limitsCache.get(provider);
++    const age = cached ? deps.now() - cached.at : Infinity;
++    if (cached && (age < LIMITS_MIN_REFRESH_MS || (!refresh && age < LIMITS_CACHE_MS))) {
++      return cached.value;
++    }
++    let pending = inflightLimits.get(provider);
++    if (!pending) {
++      pending = (provider === 'claude' ? readClaudeLimits() : readCodexLimits()).finally(() => {
++        inflightLimits.delete(provider);
++      });
++      inflightLimits.set(provider, pending);
++    }
++    const value = await pending;
++    limitsCache.set(provider, { at: deps.now(), value });
++    return value;
++  };
++
++  const getStats = async (provider: 'claude' | 'codex', days: number, tzOffsetMinutes: number): Promise<ProviderUsageStats> => {
++    const now = deps.now();
++    // One extra day so a zone ahead of the server still gets its whole first day.
++    const since = now - (days + 1) * 86_400_000;
++    const home = deps.getHomeDirectory();
++    const files = provider === 'claude'
++      ? await findRecentJsonl(path.join(home, '.claude', 'projects'), since, 3)
++      : await findRecentJsonl(path.join(home, '.codex', 'sessions'), since, 3);
++    const reader = provider === 'claude' ? readClaudeTranscriptUsage : readCodexTranscriptUsage;
++
++    const records: UsageRecord[] = [];
++    for (const file of files) {
++      let cached = fileCache.get(file.path);
++      if (!cached || cached.mtimeMs !== file.mtimeMs || cached.size !== file.size) {
++        try {
++          cached = { mtimeMs: file.mtimeMs, size: file.size, records: await reader(file.path) };
++        } catch {
++          continue;
++        }
++        fileCache.set(file.path, cached);
++      }
++      records.push(...cached.records);
++    }
++    // Files that fell out of the window are dropped so the cache does not grow forever.
++    const live = new Set(files.map((file) => file.path));
++    for (const key of fileCache.keys()) {
++      if (!live.has(key) && key.startsWith(provider === 'claude' ? path.join(home, '.claude') : path.join(home, '.codex'))) {
++        fileCache.delete(key);
++      }
++    }
++    return summarizeUsageRecords(records, { days, now, tzOffsetMinutes });
++  };
++
++  return {
++    async getUsage(provider: LLMProvider, options: GetUsageOptions = {}): Promise<ProviderUsage> {
++      if (provider !== 'claude' && provider !== 'codex') {
++        return { provider, supported: false, plan: null, limits: null, stats: null };
++      }
++      const days = Math.max(1, Math.min(USAGE_STATS_MAX_DAYS, Math.floor(options.days ?? 7)));
++      const tzOffsetMinutes = Math.max(-14 * 60, Math.min(14 * 60, Math.round(options.tzOffsetMinutes ?? 0)));
++      const [limitsResultValue, stats] = await Promise.all([
++        getLimits(provider, options.refresh === true),
++        getStats(provider, days, tzOffsetMinutes).catch(() => null),
++      ]);
++      return { provider, supported: true, plan: limitsResultValue.plan, limits: limitsResultValue.limits, stats };
++    },
++  };
++}
++
++export const providerUsageService = createProviderUsageService();
+diff --git a/server/modules/providers/tests/provider-usage.service.test.ts b/server/modules/providers/tests/provider-usage.service.test.ts
+new file mode 100644
+index 00000000..f735f7d3
+--- /dev/null
++++ b/server/modules/providers/tests/provider-usage.service.test.ts
+@@ -0,0 +1,196 @@
++import assert from 'node:assert/strict';
++import { mkdir, mkdtemp, rm, utimes, writeFile } from 'node:fs/promises';
++import { tmpdir } from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++
++import {
++  createProviderUsageService,
++  parseClaudeUsageResponse,
++  parseCodexRateLimits,
++} from '@/modules/providers/services/provider-usage.service.js';
++
++const NOW = Date.parse('2026-12-03T12:00:00.000Z');
++
++const claudeLine = (overrides: { id: string; requestId?: string; timestamp: string; model?: string; output?: number; sessionId?: string }) => JSON.stringify({
++  type: 'assistant',
++  timestamp: overrides.timestamp,
++  sessionId: overrides.sessionId ?? 's1',
++  requestId: overrides.requestId ?? `req-${overrides.id}`,
++  message: {
++    id: overrides.id,
++    model: overrides.model ?? 'claude-opus-5-5',
++    usage: {
++      input_tokens: 10,
++      output_tokens: overrides.output ?? 100,
++      cache_read_input_tokens: 1000,
++      cache_creation_input_tokens: 50,
++    },
++  },
++});
++
++async function withHome(run: (home: string) => Promise<void>) {
++  const home = await mkdtemp(path.join(tmpdir(), 'provider-usage-'));
++  try {
++    await run(home);
++  } finally {
++    await rm(home, { recursive: true, force: true });
++  }
++}
++
++test('parseClaudeUsageResponse maps the known windows and extra usage, ignoring unknown fields', () => {
++  const parsed = parseClaudeUsageResponse({
++    five_hour: { utilization: 23, utilization_precise: 22.6, resets_at: '2026-12-03T11:09:59.640433+00:00' },
++    seven_day: { utilization: 28, resets_at: '2026-12-07T19:59:59.640461+00:00' },
++    seven_day_opus: null,
++    some_codename: { utilization: 99 },
++    extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1234, utilization: 24.68, currency: 'USD', decimal_places: 2 },
++  });
++
++  assert.deepEqual(parsed.windows, [
++    { id: 'session', percent: 22.6, resetsAt: '2026-12-03T11:09:59.640Z', windowMinutes: 300 },
++    { id: 'weekly', percent: 28, resetsAt: '2026-12-07T19:59:59.640Z', windowMinutes: 10_080 },
++  ]);
++  assert.deepEqual(parsed.extra, { enabled: true, used: 12.34, limit: 50, currency: 'USD', percent: 24.68 });
++});
++
++test('parseCodexRateLimits reads primary/secondary windows with unix-second resets', () => {
++  const parsed = parseCodexRateLimits({
++    primary: { usedPercent: 42, windowDurationMins: 300, resetsAt: 1796300000 },
++    secondary: { usedPercent: 120, windowDurationMins: 10080, resetsAt: null },
++    planType: 'plus',
++  });
++  assert.equal(parsed.plan, 'plus');
++  assert.deepEqual(parsed.windows, [
++    { id: 'primary', percent: 42, resetsAt: new Date(1796300000 * 1000).toISOString(), windowMinutes: 300 },
++    { id: 'secondary', percent: 100, resetsAt: null, windowMinutes: 10080 },
++  ]);
++});
++
++test('Claude usage reads limits with the OAuth token and counts each request once across files', async () => {
++  await withHome(async (home) => {
++    await mkdir(path.join(home, '.claude', 'projects', 'p1', 's2', 'subagents'), { recursive: true });
++    await writeFile(path.join(home, '.claude', '.credentials.json'), JSON.stringify({
++      claudeAiOauth: { accessToken: 'tok', expiresAt: NOW + 3_600_000, subscriptionType: 'max' },
++    }));
++    // A streamed reply repeats its usage on every line of the same message.
++    await writeFile(path.join(home, '.claude', 'projects', 'p1', 's1.jsonl'), [
++      claudeLine({ id: 'm1', timestamp: '2026-12-03T08:00:00.000Z' }),
++      claudeLine({ id: 'm1', timestamp: '2026-12-03T08:00:00.000Z' }),
++      claudeLine({ id: 'm2', timestamp: '2026-12-02T08:00:00.000Z', model: 'claude-haiku-5-5', output: 5 }),
++      claudeLine({ id: 'old', timestamp: '2026-11-01T08:00:00.000Z' }),
++      JSON.stringify({ type: 'user', message: { content: 'hi' } }),
++      'not json',
++    ].join('\n'));
++    // A resumed session copies m1 into its own transcript.
++    await writeFile(path.join(home, '.claude', 'projects', 'p1', 's2', 'subagents', 'a.jsonl'), [
++      claudeLine({ id: 'm1', timestamp: '2026-12-03T08:00:00.000Z' }),
++      claudeLine({ id: 'm3', timestamp: '2026-12-03T09:00:00.000Z', sessionId: 's2' }),
++    ].join('\n'));
++
++    const requests: Array<{ url: string; auth: string | null }> = [];
++    const service = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      getAuthMethod: async () => 'credentials_file',
++      fetch: (async (url: string, init?: RequestInit) => {
++        requests.push({ url, auth: new Headers(init?.headers).get('authorization') });
++        return new Response(JSON.stringify({ five_hour: { utilization: 10, resets_at: '2026-12-03T14:00:00Z' } }));
++      }) as typeof fetch,
++    });
++
++    const usage = await service.getUsage('claude', { days: 7, tzOffsetMinutes: 0 });
++    assert.equal(usage.plan, 'Max');
++    assert.equal(usage.limits?.status, 'ok');
++    assert.deepEqual(usage.limits?.windows.map((window) => [window.id, window.percent]), [['session', 10]]);
++    assert.deepEqual(requests, [{ url: 'https://api.anthropic.com/api/oauth/usage', auth: 'Bearer tok' }]);
++
++    assert.equal(usage.stats?.totals.requests, 3);
++    assert.equal(usage.stats?.totals.sessions, 2);
++    assert.equal(usage.stats?.daily.length, 7);
++    assert.deepEqual(usage.stats?.daily.slice(-2).map((day) => [day.date, day.requests]), [['2026-12-02', 1], ['2026-12-03', 2]]);
++    assert.deepEqual(usage.stats?.models.map((model) => [model.model, model.requests]), [['claude-opus-5-5', 2], ['claude-haiku-5-5', 1]]);
++
++    // Limits are cached; a second read does not call the provider again.
++    await service.getUsage('claude', { days: 7 });
++    assert.equal(requests.length, 1);
++  });
++});
++
++test('Claude limits are unavailable for an API key and wait for the CLI to renew an expired token', async () => {
++  await withHome(async (home) => {
++    await mkdir(path.join(home, '.claude'), { recursive: true });
++    await writeFile(path.join(home, '.claude', '.credentials.json'), JSON.stringify({
++      claudeAiOauth: { accessToken: 'tok', expiresAt: NOW - 1, refreshToken: 'r', subscriptionType: 'pro' },
++    }));
++    const fetchNever = (async () => {
++      throw new Error('should not fetch');
++    }) as typeof fetch;
++
++    const apiKey = createProviderUsageService({ getHomeDirectory: () => home, now: () => NOW, getAuthMethod: async () => 'api_key', fetch: fetchNever });
++    const keyUsage = await apiKey.getUsage('claude');
++    assert.equal(keyUsage.limits?.status, 'unavailable');
++    assert.equal(keyUsage.limits?.message, 'api_key');
++
++    const expired = createProviderUsageService({ getHomeDirectory: () => home, now: () => NOW, getAuthMethod: async () => 'credentials_file', fetch: fetchNever });
++    const expiredUsage = await expired.getUsage('claude');
++    assert.equal(expiredUsage.limits?.status, 'error');
++    assert.equal(expiredUsage.limits?.message, 'token_expired');
++    assert.equal(expiredUsage.plan, 'Pro');
++  });
++});
++
++test('Codex usage counts token_count events once and reports a non-ChatGPT login as unavailable', async () => {
++  await withHome(async (home) => {
++    const dir = path.join(home, '.codex', 'sessions', '2026', '12', '03');
++    await mkdir(dir, { recursive: true });
++    const tokenCount = (timestamp: string, total: number, input: number, cached: number, output: number) => JSON.stringify({
++      timestamp,
++      type: 'event_msg',
++      payload: {
++        type: 'token_count',
++        info: {
++          total_token_usage: { total_tokens: total },
++          last_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output },
++        },
++      },
++    });
++    const file = path.join(dir, 'rollout.jsonl');
++    await writeFile(file, [
++      JSON.stringify({ timestamp: '2026-12-03T08:00:00Z', type: 'session_meta', payload: { id: 'thread-1' } }),
++      JSON.stringify({ timestamp: '2026-12-03T08:00:00Z', type: 'turn_context', payload: { model: 'gpt-5.6-sol' } }),
++      tokenCount('2026-12-03T08:00:01Z', 1100, 1000, 800, 100),
++      tokenCount('2026-12-03T08:00:02Z', 1100, 1000, 800, 100),
++      tokenCount('2026-12-03T08:00:05Z', 2300, 1150, 1000, 50),
++    ].join('\n'));
++    await utimes(file, new Date(NOW), new Date(NOW));
++
++    const service = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      readCodexRateLimits: async () => ({
++        account: { account: null, requiresOpenaiAuth: false },
++        rateLimits: null,
++        rateLimitsError: 'chatgpt authentication required to read rate limits',
++      }),
++    });
++
++    const usage = await service.getUsage('codex', { days: 1 });
++    assert.equal(usage.limits?.status, 'unavailable');
++    assert.equal(usage.limits?.message, 'no_chatgpt');
++    assert.deepEqual(usage.stats?.totals, {
++      inputTokens: 350,
++      outputTokens: 150,
++      cacheReadTokens: 1800,
++      cacheCreationTokens: 0,
++      requests: 2,
++      sessions: 1,
++    });
++    assert.equal(usage.stats?.models[0]?.model, 'gpt-5.6-sol');
++  });
++});
++
++test('providers without a usage source report unsupported', async () => {
++  const service = createProviderUsageService();
++  assert.deepEqual(await service.getUsage('cursor'), { provider: 'cursor', supported: false, plan: null, limits: null, stats: null });
++});
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index a00e158b..1d49e203 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -1885,3 +1885,63 @@ export type CliApplication = {
+ export type SandboxCommandService = {
+   execute(argumentsList: string[]): Promise<number>;
+ };
++
++//----------------- PROVIDER SUBSCRIPTION USAGE ------------
++
++/** One rate-limit window of a subscription (Claude's 5-hour session or weekly cap, Codex's primary/secondary window), as a percentage used. `id` is stable per provider so the UI can label it; `windowMinutes` lets it label windows it does not know. */
++export type ProviderUsageWindow = {
++  id: string;
++  percent: number;
++  /** ISO time the window resets; null when the provider did not say. */
++  resetsAt: string | null;
++  windowMinutes: number | null;
++};
++
++/** Pay-as-you-go credits a subscription can fall back on once its windows are used up. Amounts are in major currency units. */
++export type ProviderUsageExtra = {
++  enabled: boolean;
++  used: number | null;
++  limit: number | null;
++  currency: string | null;
++  percent: number | null;
++};
++
++/** The provider's own report of how much of the subscription is used. `unavailable` means this login has no subscription limits to read (an API key, a non-ChatGPT Codex login); `error` means reading them failed. */
++export type ProviderUsageLimits = {
++  status: 'ok' | 'unavailable' | 'error';
++  windows: ProviderUsageWindow[];
++  extra: ProviderUsageExtra | null;
++  /** Short reason for `unavailable` / `error`. */
++  message: string | null;
++  /** When the limits were read from the provider (they are cached briefly). */
++  fetchedAt: string | null;
++};
++
++/** Token counts summed over model requests. `inputTokens` excludes cached input. */
++export type ProviderUsageTokens = {
++  inputTokens: number;
++  outputTokens: number;
++  cacheReadTokens: number;
++  cacheCreationTokens: number;
++  requests: number;
++};
++
++/** Token use counted from this host's local transcripts over the last `days` days, per local day and per model. */
++export type ProviderUsageStats = {
++  days: number;
++  totals: ProviderUsageTokens & { sessions: number };
++  /** One entry per day, oldest first, including days with no use. `date` is YYYY-MM-DD in the requested time zone. */
++  daily: Array<ProviderUsageTokens & { date: string }>;
++  /** Most-used first. */
++  models: Array<ProviderUsageTokens & { model: string }>;
++};
++
++/** Subscription plan, rate-limit windows and local token statistics of one provider, shown in the settings account view. */
++export type ProviderUsage = {
++  provider: LLMProvider;
++  /** False for providers whose usage this server cannot read; nothing else is filled in then. */
++  supported: boolean;
++  plan: string | null;
++  limits: ProviderUsageLimits | null;
++  stats: ProviderUsageStats | null;
++};
+diff --git a/src/modules/i18n/locales/en/settings.json b/src/modules/i18n/locales/en/settings.json
+index 39d02123..4379a803 100644
+--- a/src/modules/i18n/locales/en/settings.json
++++ b/src/modules/i18n/locales/en/settings.json
+@@ -513,7 +513,58 @@
+       "button": "Login",
+       "reLoginButton": "Re-login"
+     },
+-    "error": "Error: {{error}}"
++    "error": "Error: {{error}}",
++    "usage": {
++      "title": "Subscription usage",
++      "loading": "Loading usage…",
++      "loadFailed": "Could not load usage: {{error}}",
++      "refresh": "Refresh usage",
++      "updatedAt": "Updated {{time}}",
++      "limitsTitle": "Plan limits",
++      "statsTitle": "Activity on this machine",
++      "range": "Time range",
++      "lastDays_one": "Last {{count}} day",
++      "lastDays_other": "Last {{count}} days",
++      "percentUsed": "{{percent}}% used",
++      "resets": "Resets {{when}}",
++      "extra": "Extra usage",
++      "noLimits": "The provider reported no usage limits for this account.",
++      "limitsError": "Could not read plan limits: {{error}}",
++      "limitsUnavailable": {
++        "api_key": "Signed in with an API key, which is billed per token and has no plan limits.",
++        "no_subscription": "Plan limits are only available when signed in with a subscription (claude /login).",
++        "no_chatgpt": "Plan limits are only available when Codex is signed in with ChatGPT.",
++        "token_expired": "The login token has expired. It is renewed the next time the CLI runs; refresh afterwards."
++      },
++      "window": {
++        "session": "Current session (5 hours)",
++        "weekly": "Weekly (all models)",
++        "weekly_opus": "Weekly (Opus)",
++        "weekly_sonnet": "Weekly (Sonnet)",
++        "days_one": "{{count}}-day window",
++        "days_other": "{{count}}-day window",
++        "hours_one": "{{count}}-hour window",
++        "hours_other": "{{count}}-hour window"
++      },
++      "stat": {
++        "requests": "Requests",
++        "sessions": "Sessions",
++        "output": "Output tokens",
++        "total": "Total tokens"
++      },
++      "tokens": {
++        "input": "Input",
++        "output": "Output",
++        "cacheRead": "Cache read",
++        "cacheCreation": "Cache write"
++      },
++      "dailyTokens": "Tokens per day",
++      "model": "Model",
++      "noActivity_one": "No activity in the last {{count}} day.",
++      "noActivity_other": "No activity in the last {{count}} days.",
++      "statsUnavailable": "Could not read local transcripts.",
++      "statsNote": "Counted from the session transcripts on this server, including sessions not started from CloudCLI."
++    }
+   },
+   "permissions": {
+     "title": "Permission Settings",
+diff --git a/src/modules/i18n/locales/zh-CN/settings.json b/src/modules/i18n/locales/zh-CN/settings.json
+index 08e2d4b3..019d41ad 100644
+--- a/src/modules/i18n/locales/zh-CN/settings.json
++++ b/src/modules/i18n/locales/zh-CN/settings.json
+@@ -513,7 +513,58 @@
+       "button": "登录",
+       "reLoginButton": "重新登录"
+     },
+-    "error": "错误：{{error}}"
++    "error": "错误：{{error}}",
++    "usage": {
++      "title": "订阅用量",
++      "loading": "正在加载用量…",
++      "loadFailed": "无法加载用量：{{error}}",
++      "refresh": "刷新用量",
++      "updatedAt": "更新于 {{time}}",
++      "limitsTitle": "套餐额度",
++      "statsTitle": "本机使用统计",
++      "range": "时间范围",
++      "lastDays_one": "近 {{count}} 天",
++      "lastDays_other": "近 {{count}} 天",
++      "percentUsed": "已用 {{percent}}%",
++      "resets": "{{when}}重置",
++      "extra": "额外用量",
++      "noLimits": "服务商未报告此账户的用量额度。",
++      "limitsError": "无法读取套餐额度：{{error}}",
++      "limitsUnavailable": {
++        "api_key": "当前使用 API Key 登录，按 token 计费，没有套餐额度。",
++        "no_subscription": "仅在使用订阅登录（claude /login）时可查看套餐额度。",
++        "no_chatgpt": "仅在 Codex 使用 ChatGPT 账户登录时可查看套餐额度。",
++        "token_expired": "登录令牌已过期，CLI 下次运行时会自动续期，之后再刷新即可。"
++      },
++      "window": {
++        "session": "当前会话（5 小时）",
++        "weekly": "每周（所有模型）",
++        "weekly_opus": "每周（Opus）",
++        "weekly_sonnet": "每周（Sonnet）",
++        "days_one": "{{count}} 天窗口",
++        "days_other": "{{count}} 天窗口",
++        "hours_one": "{{count}} 小时窗口",
++        "hours_other": "{{count}} 小时窗口"
++      },
++      "stat": {
++        "requests": "请求数",
++        "sessions": "会话数",
++        "output": "输出 tokens",
++        "total": "总 tokens"
++      },
++      "tokens": {
++        "input": "输入",
++        "output": "输出",
++        "cacheRead": "缓存读取",
++        "cacheCreation": "缓存写入"
++      },
++      "dailyTokens": "每日 tokens",
++      "model": "模型",
++      "noActivity_one": "近 {{count}} 天没有使用记录。",
++      "noActivity_other": "近 {{count}} 天没有使用记录。",
++      "statsUnavailable": "无法读取本机会话记录。",
++      "statsNote": "根据本服务器上的会话记录统计，包括不是从 CloudCLI 启动的会话。"
++    }
+   },
+   "permissions": {
+     "title": "权限设置",
+diff --git a/src/modules/settings/hooks/useProviderUsage.ts b/src/modules/settings/hooks/useProviderUsage.ts
+new file mode 100644
+index 00000000..ad7c31bf
+--- /dev/null
++++ b/src/modules/settings/hooks/useProviderUsage.ts
+@@ -0,0 +1,52 @@
++import { useCallback, useEffect, useRef, useState } from 'react';
++
++import { api, readApiJson } from '@/shared/api';
++import type { AgentProvider, ProviderUsage } from '@/shared/types';
++
++type ProviderUsageResponse = { data: ProviderUsage };
++
++/**
++ * Used by ProviderUsagePanel (settings account view) to load one provider's
++ * plan, rate-limit windows and local token statistics for the last `days`
++ * days. `refresh()` asks the server to read the limits again instead of
++ * serving its short cache. Mount once per provider (keyed by agent).
++ */
++export function useProviderUsage(provider: AgentProvider, days: number) {
++  const [usage, setUsage] = useState<ProviderUsage | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [error, setError] = useState<string | null>(null);
++  const requestRef = useRef(0);
++
++  const load = useCallback(async (refresh: boolean) => {
++    const request = ++requestRef.current;
++    setLoading(true);
++    try {
++      const response = await api.providers.usage(provider, {
++        days,
++        tz: -new Date().getTimezoneOffset(),
++        refresh,
++      });
++      const payload = await readApiJson<ProviderUsageResponse>(response);
++      if (request !== requestRef.current) return;
++      setUsage(payload.data);
++      setError(null);
++    } catch (loadError) {
++      if (request !== requestRef.current) return;
++      setError(loadError instanceof Error ? loadError.message : String(loadError));
++    } finally {
++      if (request === requestRef.current) setLoading(false);
++    }
++  }, [provider, days]);
++
++  useEffect(() => {
++    void load(false);
++    return () => {
++      // Drop the answer of a request made for another provider or range.
++      requestRef.current += 1;
++    };
++  }, [load]);
++
++  const refresh = useCallback(() => load(true), [load]);
++
++  return { usage, loading, error, refresh };
++}
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+index 63c8e121..791b3698 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+@@ -1,6 +1,7 @@
+ import { AlertTriangle, LogIn } from 'lucide-react';
+ import { useTranslation } from 'react-i18next';
+ 
++import ProviderUsagePanel from '@/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel';
+ import ProviderCliVersion from '@/modules/settings/tabs/agents-settings/sections/content/ProviderCliVersion';
+ import { Badge, Button, LLMProviderLogo } from '@/shared/ui';
+ import type { AgentProvider, ProviderAuthStatus, ProviderAuthSubscriptionOverride } from '@/shared/types';
+@@ -204,6 +205,10 @@ export default function AccountContent({ agent, authStatus, onLogin }: AccountCo
+           )}
+         </div>
+       </div>
++
++      {authStatus.authenticated && (agent === 'claude' || agent === 'codex') && (
++        <ProviderUsagePanel key={agent} agent={agent} />
++      )}
+     </div>
+   );
+ }
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+new file mode 100644
+index 00000000..ab12f541
+--- /dev/null
++++ b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+@@ -0,0 +1,306 @@
++import { Loader2, RefreshCw } from 'lucide-react';
++import { useMemo, useState } from 'react';
++import { useTranslation } from 'react-i18next';
++
++import { useProviderUsage } from '@/modules/settings/hooks/useProviderUsage';
++import { Badge, Button } from '@/shared/ui';
++import type { AgentProvider, ProviderUsageLimits, ProviderUsageStats, ProviderUsageTokens, ProviderUsageWindow } from '@/shared/types';
++
++type ProviderUsagePanelProps = {
++  agent: AgentProvider;
++};
++
++const RANGES = [7, 30] as const;
++
++const totalTokens = (entry: ProviderUsageTokens) =>
++  entry.inputTokens + entry.outputTokens + entry.cacheReadTokens + entry.cacheCreationTokens;
++
++const barTone = (percent: number) => {
++  if (percent >= 90) return 'bg-red-500';
++  if (percent >= 70) return 'bg-amber-500';
++  return 'bg-emerald-500';
++};
++
++function useFormatters() {
++  const { i18n } = useTranslation();
++  return useMemo(() => {
++    const locale = i18n.language || undefined;
++    const compact = new Intl.NumberFormat(locale, { notation: 'compact', maximumFractionDigits: 1 });
++    const integer = new Intl.NumberFormat(locale);
++    const relative = new Intl.RelativeTimeFormat(locale, { numeric: 'auto' });
++    const dateTime = new Intl.DateTimeFormat(locale, { month: 'short', day: 'numeric', weekday: 'short', hour: '2-digit', minute: '2-digit' });
++    const time = new Intl.DateTimeFormat(locale, { hour: '2-digit', minute: '2-digit' });
++    const shortDate = new Intl.DateTimeFormat(locale, { month: 'numeric', day: 'numeric', timeZone: 'UTC' });
++    return {
++      compact: (value: number) => compact.format(value),
++      integer: (value: number) => integer.format(value),
++      time: (iso: string) => time.format(new Date(iso)),
++      shortDate: (date: string) => shortDate.format(new Date(`${date}T00:00:00Z`)),
++      currency: (value: number, currency: string | null) => {
++        try {
++          return new Intl.NumberFormat(locale, { style: 'currency', currency: currency || 'USD' }).format(value);
++        } catch {
++          return value.toFixed(2);
++        }
++      },
++      /** "in 2 hours" for a near reset, the date and time for a far one. */
++      reset: (iso: string) => {
++        const diffMs = Date.parse(iso) - Date.now();
++        const minutes = Math.round(diffMs / 60_000);
++        if (Math.abs(minutes) < 60) return relative.format(minutes, 'minute');
++        if (Math.abs(minutes) < 24 * 60) return relative.format(Math.round(minutes / 60), 'hour');
++        return dateTime.format(new Date(iso));
++      },
++    };
++  }, [i18n.language]);
++}
++
++const NAMED_WINDOWS = new Set(['session', 'weekly', 'weekly_opus', 'weekly_sonnet']);
++
++function windowLabel(t: (key: string, options?: Record<string, unknown>) => string, window: ProviderUsageWindow) {
++  if (NAMED_WINDOWS.has(window.id)) return t(`agents.usage.window.${window.id}`);
++  // Codex names its windows primary/secondary; their length says what they are.
++  const minutes = window.windowMinutes;
++  if (minutes === 300) return t('agents.usage.window.session');
++  if (minutes === 10_080) return t('agents.usage.window.weekly');
++  if (minutes && minutes % 1440 === 0) return t('agents.usage.window.days', { count: minutes / 1440 });
++  if (minutes && minutes % 60 === 0) return t('agents.usage.window.hours', { count: minutes / 60 });
++  return window.id;
++}
++
++function LimitsSection({ limits }: { limits: ProviderUsageLimits }) {
++  const { t } = useTranslation('settings');
++  const format = useFormatters();
++
++  if (limits.status !== 'ok') {
++    const message = limits.message ?? '';
++    const known = ['api_key', 'no_subscription', 'no_chatgpt', 'token_expired'].includes(message);
++    return (
++      <p className={`text-sm ${limits.status === 'error' && !known ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}`}>
++        {known
++          ? t(`agents.usage.limitsUnavailable.${message}`)
++          : t('agents.usage.limitsError', { error: message })}
++      </p>
++    );
++  }
++
++  if (limits.windows.length === 0 && !limits.extra?.enabled) {
++    return <p className="text-sm text-muted-foreground">{t('agents.usage.noLimits')}</p>;
++  }
++
++  return (
++    <div className="space-y-4">
++      {limits.windows.map((window) => (
++        <div key={window.id} data-testid={`provider-usage-window-${window.id}`}>
++          <div className="mb-1.5 flex items-baseline justify-between gap-3 text-sm">
++            <span className="font-medium text-foreground">{windowLabel(t, window)}</span>
++            <span className="tabular-nums text-foreground">
++              {t('agents.usage.percentUsed', { percent: Math.round(window.percent) })}
++            </span>
++          </div>
++          <div
++            className="h-2 overflow-hidden rounded-full bg-muted"
++            role="progressbar"
++            aria-valuemin={0}
++            aria-valuemax={100}
++            aria-valuenow={Math.round(window.percent)}
++            aria-label={windowLabel(t, window)}
++          >
++            <div className={`h-full rounded-full ${barTone(window.percent)}`} style={{ width: `${Math.max(window.percent, 1)}%` }} />
++          </div>
++          {window.resetsAt && (
++            <div className="mt-1 text-xs text-muted-foreground">
++              {t('agents.usage.resets', { when: format.reset(window.resetsAt) })}
++            </div>
++          )}
++        </div>
++      ))}
++
++      {limits.extra?.enabled && (
++        <div className="text-sm" data-testid="provider-usage-extra">
++          <div className="mb-1.5 flex items-baseline justify-between gap-3">
++            <span className="font-medium text-foreground">{t('agents.usage.extra')}</span>
++            <span className="tabular-nums text-foreground">
++              {limits.extra.used !== null && format.currency(limits.extra.used, limits.extra.currency)}
++              {limits.extra.limit !== null && ` / ${format.currency(limits.extra.limit, limits.extra.currency)}`}
++            </span>
++          </div>
++          {limits.extra.percent !== null && (
++            <div className="h-2 overflow-hidden rounded-full bg-muted">
++              <div className={`h-full rounded-full ${barTone(limits.extra.percent)}`} style={{ width: `${Math.max(limits.extra.percent, 1)}%` }} />
++            </div>
++          )}
++        </div>
++      )}
++    </div>
++  );
++}
++
++function StatTile({ label, value, title }: { label: string; value: string; title?: string }) {
++  return (
++    <div className="rounded-md border border-border/60 bg-background/60 px-3 py-2" title={title}>
++      <div className="text-xs text-muted-foreground">{label}</div>
++      <div className="mt-0.5 text-base font-semibold tabular-nums text-foreground">{value}</div>
++    </div>
++  );
++}
++
++function StatsSection({ stats }: { stats: ProviderUsageStats }) {
++  const { t } = useTranslation('settings');
++  const format = useFormatters();
++  const peak = Math.max(1, ...stats.daily.map(totalTokens));
++  const { totals } = stats;
++
++  if (totals.requests === 0) {
++    return <p className="text-sm text-muted-foreground">{t('agents.usage.noActivity', { count: stats.days })}</p>;
++  }
++
++  const tokenDetail = (entry: ProviderUsageTokens) => [
++    `${t('agents.usage.tokens.input')}: ${format.integer(entry.inputTokens)}`,
++    `${t('agents.usage.tokens.output')}: ${format.integer(entry.outputTokens)}`,
++    `${t('agents.usage.tokens.cacheRead')}: ${format.integer(entry.cacheReadTokens)}`,
++    `${t('agents.usage.tokens.cacheCreation')}: ${format.integer(entry.cacheCreationTokens)}`,
++  ].join('\n');
++
++  // Label every day for a week, about every fifth day for a month.
++  const labelEvery = stats.daily.length > 10 ? Math.ceil(stats.daily.length / 6) : 1;
++
++  return (
++    <div className="space-y-4">
++      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
++        <StatTile label={t('agents.usage.stat.requests')} value={format.compact(totals.requests)} title={format.integer(totals.requests)} />
++        <StatTile label={t('agents.usage.stat.sessions')} value={format.compact(totals.sessions)} />
++        <StatTile label={t('agents.usage.stat.output')} value={format.compact(totals.outputTokens)} title={format.integer(totals.outputTokens)} />
++        <StatTile label={t('agents.usage.stat.total')} value={format.compact(totalTokens(totals))} title={tokenDetail(totals)} />
++      </div>
++
++      <div>
++        <div className="mb-1 text-xs text-muted-foreground">{t('agents.usage.dailyTokens')}</div>
++        <div className="flex h-24 items-end gap-1" data-testid="provider-usage-daily">
++          {stats.daily.map((day) => {
++            const value = totalTokens(day);
++            return (
++              <div
++                key={day.date}
++                className="flex h-full flex-1 items-end"
++                title={`${day.date}\n${t('agents.usage.stat.requests')}: ${format.integer(day.requests)}\n${tokenDetail(day)}`}
++              >
++                <div
++                  className={`w-full rounded-t-sm ${value > 0 ? 'bg-primary/70 hover:bg-primary' : 'bg-muted'}`}
++                  style={{ height: value > 0 ? `${Math.max(4, (value / peak) * 100)}%` : '2px' }}
++                />
++              </div>
++            );
++          })}
++        </div>
++        <div className="mt-1 flex gap-1 text-[10px] text-muted-foreground">
++          {stats.daily.map((day, index) => (
++            <div key={day.date} className="flex-1 truncate text-center">
++              {(index % labelEvery === 0 || index === stats.daily.length - 1) ? format.shortDate(day.date) : ''}
++            </div>
++          ))}
++        </div>
++      </div>
++
++      {stats.models.length > 0 && (
++        <div className="overflow-x-auto">
++          <table className="w-full text-sm">
++            <thead>
++              <tr className="text-left text-xs text-muted-foreground">
++                <th className="py-1 pr-3 font-normal">{t('agents.usage.model')}</th>
++                <th className="py-1 pr-3 text-right font-normal">{t('agents.usage.stat.requests')}</th>
++                <th className="py-1 pr-3 text-right font-normal">{t('agents.usage.tokens.output')}</th>
++                <th className="py-1 text-right font-normal">{t('agents.usage.stat.total')}</th>
++              </tr>
++            </thead>
++            <tbody>
++              {stats.models.map((model) => (
++                <tr key={model.model} className="border-t border-border/50" title={tokenDetail(model)}>
++                  <td className="break-all py-1.5 pr-3 font-mono text-xs text-foreground">{model.model}</td>
++                  <td className="py-1.5 pr-3 text-right tabular-nums text-foreground">{format.integer(model.requests)}</td>
++                  <td className="py-1.5 pr-3 text-right tabular-nums text-foreground">{format.compact(model.outputTokens)}</td>
++                  <td className="py-1.5 text-right tabular-nums text-foreground">{format.compact(totalTokens(model))}</td>
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        </div>
++      )}
++      <p className="text-xs text-muted-foreground">{t('agents.usage.statsNote')}</p>
++    </div>
++  );
++}
++
++/**
++ * Rendered by AccountContent under the account card for providers whose usage
++ * the server can read (Claude, Codex): the plan, the provider's rate-limit
++ * windows with their reset times, and token statistics from this host's
++ * transcripts over the last 7 or 30 days.
++ */
++export default function ProviderUsagePanel({ agent }: ProviderUsagePanelProps) {
++  const { t } = useTranslation('settings');
++  const format = useFormatters();
++  const [days, setDays] = useState<number>(7);
++  const { usage, loading, error, refresh } = useProviderUsage(agent, days);
++
++  if (usage && !usage.supported) return null;
++
++  return (
++    <div className="rounded-lg border border-border bg-card p-4" data-testid="provider-usage">
++      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
++        <div className="flex items-center gap-2">
++          <h4 className="font-medium text-foreground">{t('agents.usage.title')}</h4>
++          {usage?.plan && <Badge variant="secondary">{usage.plan}</Badge>}
++        </div>
++        <div className="flex items-center gap-2">
++          {usage?.limits?.fetchedAt && (
++            <span className="text-xs text-muted-foreground">
++              {t('agents.usage.updatedAt', { time: format.time(usage.limits.fetchedAt) })}
++            </span>
++          )}
++          <Button variant="ghost" size="sm" onClick={() => void refresh()} disabled={loading} aria-label={t('agents.usage.refresh')}>
++            {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
++          </Button>
++        </div>
++      </div>
++
++      {error && !usage && (
++        <p className="text-sm text-red-600 dark:text-red-400">{t('agents.usage.loadFailed', { error })}</p>
++      )}
++      {!usage && !error && (
++        <p className="text-sm text-muted-foreground">{t('agents.usage.loading')}</p>
++      )}
++
++      {usage?.limits && (
++        <section className="space-y-3">
++          <h5 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t('agents.usage.limitsTitle')}</h5>
++          <LimitsSection limits={usage.limits} />
++        </section>
++      )}
++
++      {usage && (
++        <section className="mt-6 space-y-3 border-t border-border/50 pt-4">
++          <div className="flex items-center justify-between gap-2">
++            <h5 className="text-xs font-medium uppercase tracking-wide text-muted-foreground">{t('agents.usage.statsTitle')}</h5>
++            <div className="flex rounded-md border border-border/60 p-0.5" role="group" aria-label={t('agents.usage.range')}>
++              {RANGES.map((range) => (
++                <button
++                  key={range}
++                  type="button"
++                  onClick={() => setDays(range)}
++                  aria-pressed={days === range}
++                  className={`rounded px-2 py-0.5 text-xs ${days === range ? 'bg-muted font-medium text-foreground' : 'text-muted-foreground hover:text-foreground'}`}
++                >
++                  {t('agents.usage.lastDays', { count: range })}
++                </button>
++              ))}
++            </div>
++          </div>
++          {usage.stats
++            ? <StatsSection stats={usage.stats} />
++            : <p className="text-sm text-muted-foreground">{t('agents.usage.statsUnavailable')}</p>}
++        </section>
++      )}
++    </div>
++  );
++}
+diff --git a/src/modules/settings/tests/providerUsagePanel.test.tsx b/src/modules/settings/tests/providerUsagePanel.test.tsx
+new file mode 100644
+index 00000000..d496f6c1
+--- /dev/null
++++ b/src/modules/settings/tests/providerUsagePanel.test.tsx
+@@ -0,0 +1,98 @@
++import { afterEach, describe, expect, it, vi } from 'vitest';
++import React from 'react';
++import { fireEvent, render, screen, waitFor } from '@testing-library/react';
++
++import '@/modules/i18n';
++import ProviderUsagePanel from '@/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel';
++import type { ProviderUsage } from '@/shared/types';
++
++const calls: Array<{ provider: string; days: number; refresh?: boolean }> = [];
++let answer: ProviderUsage;
++
++vi.mock('@/shared/api', async (importOriginal) => {
++  const actual = await importOriginal<Record<string, unknown>>();
++  return {
++    ...actual,
++    api: {
++      providers: {
++        usage: async (provider: string, params: { days: number; tz: number; refresh?: boolean }) => {
++          calls.push({ provider, days: params.days, refresh: params.refresh });
++          return new Response(JSON.stringify({ success: true, data: answer }), { headers: { 'Content-Type': 'application/json' } });
++        },
++      },
++    },
++  };
++});
++
++const tokens = { inputTokens: 10, outputTokens: 2000, cacheReadTokens: 5000, cacheCreationTokens: 100, requests: 4 };
++
++const claudeUsage = (overrides: Partial<ProviderUsage> = {}): ProviderUsage => ({
++  provider: 'claude',
++  supported: true,
++  plan: 'Pro',
++  limits: {
++    status: 'ok',
++    windows: [
++      { id: 'session', percent: 23, resetsAt: new Date(Date.now() + 2 * 3_600_000).toISOString(), windowMinutes: 300 },
++      { id: 'weekly', percent: 91, resetsAt: null, windowMinutes: 10_080 },
++    ],
++    extra: null,
++    message: null,
++    fetchedAt: new Date().toISOString(),
++  },
++  stats: {
++    days: 7,
++    totals: { ...tokens, sessions: 2 },
++    daily: Array.from({ length: 7 }, (_, index) => ({ date: `2026-12-0${index + 1}`, ...(index === 6 ? tokens : { ...tokens, requests: 0, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreationTokens: 0 }) })),
++    models: [{ model: 'claude-opus-5-5', ...tokens }],
++  },
++  ...overrides,
++});
++
++afterEach(() => {
++  calls.length = 0;
++});
++
++describe('ProviderUsagePanel', () => {
++  it('shows the plan, each limit window and the local statistics', async () => {
++    answer = claudeUsage();
++    render(<ProviderUsagePanel agent="claude" />);
++
++    expect(await screen.findByText('Pro')).toBeTruthy();
++    expect(screen.getByText('Current session (5 hours)')).toBeTruthy();
++    expect(screen.getByText('23% used')).toBeTruthy();
++    expect(screen.getByText('Weekly (all models)')).toBeTruthy();
++    expect(screen.getAllByRole('progressbar').map((bar) => bar.getAttribute('aria-valuenow'))).toEqual(['23', '91']);
++    expect(screen.getByText('claude-opus-5-5')).toBeTruthy();
++    expect(screen.getByTestId('provider-usage-daily').children).toHaveLength(7);
++    expect(calls).toEqual([{ provider: 'claude', days: 7, refresh: false }]);
++  });
++
++  it('asks for a fresh read on refresh and for 30 days when that range is picked', async () => {
++    answer = claudeUsage();
++    render(<ProviderUsagePanel agent="claude" />);
++    await screen.findByText('Pro');
++
++    fireEvent.click(screen.getByRole('button', { name: 'Refresh usage' }));
++    await waitFor(() => expect(calls.at(-1)).toEqual({ provider: 'claude', days: 7, refresh: true }));
++
++    fireEvent.click(screen.getByRole('button', { name: 'Last 30 days' }));
++    await waitFor(() => expect(calls.at(-1)).toEqual({ provider: 'claude', days: 30, refresh: false }));
++  });
++
++  it('explains why limits are missing for a Codex API-key login', async () => {
++    answer = claudeUsage({
++      provider: 'codex',
++      plan: null,
++      limits: { status: 'unavailable', windows: [], extra: null, message: 'no_chatgpt', fetchedAt: null },
++    });
++    render(<ProviderUsagePanel agent="codex" />);
++    expect(await screen.findByText('Plan limits are only available when Codex is signed in with ChatGPT.')).toBeTruthy();
++  });
++
++  it('renders nothing for a provider without a usage source', async () => {
++    answer = { provider: 'cursor', supported: false, plan: null, limits: null, stats: null };
++    const { container } = render(<ProviderUsagePanel agent="cursor" />);
++    await waitFor(() => expect(container.innerHTML).toBe(''));
++  });
++});
+diff --git a/src/shared/api.ts b/src/shared/api.ts
+index 6f846180..69b9ac4a 100644
+--- a/src/shared/api.ts
++++ b/src/shared/api.ts
+@@ -428,6 +428,8 @@ export const api = {
+       get(`/api/providers/${encodeURIComponent(provider)}/auth/status`),
+     cliStatus: (provider: string) =>
+       get(`/api/providers/${encodeURIComponent(provider)}/cli`),
++    usage: (provider: string, params: { days: number; tz: number; refresh?: boolean }) =>
++      get(`/api/providers/${encodeURIComponent(provider)}/usage?days=${params.days}&tz=${params.tz}${params.refresh ? '&refresh=1' : ''}`),
+     updateCli: (provider: string) =>
+       post(`/api/providers/${encodeURIComponent(provider)}/cli/update`),
+     claudeSettingsPermissions: () => get('/api/providers/claude/settings-permissions'),
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 22f2fab6..09bcfc12 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -2073,3 +2073,63 @@ type TaskStatus =
+ 
+ /** A TaskMaster task's priority; high, medium and low are the known values and the string fallback tolerates anything else TaskMaster emits. */
+ type TaskPriority = 'high' | 'medium' | 'low' | string;
++
++//----------------- PROVIDER SUBSCRIPTION USAGE ------------
++
++/** One rate-limit window of a subscription (Claude's 5-hour session or weekly cap, Codex's primary/secondary window), as a percentage used. `id` is stable per provider so the UI can label it; `windowMinutes` lets it label windows it does not know. */
++export type ProviderUsageWindow = {
++  id: string;
++  percent: number;
++  /** ISO time the window resets; null when the provider did not say. */
++  resetsAt: string | null;
++  windowMinutes: number | null;
++};
++
++/** Pay-as-you-go credits a subscription can fall back on once its windows are used up. Amounts are in major currency units. */
++export type ProviderUsageExtra = {
++  enabled: boolean;
++  used: number | null;
++  limit: number | null;
++  currency: string | null;
++  percent: number | null;
++};
++
++/** The provider's own report of how much of the subscription is used. `unavailable` means this login has no subscription limits to read (an API key, a non-ChatGPT Codex login); `error` means reading them failed. */
++export type ProviderUsageLimits = {
++  status: 'ok' | 'unavailable' | 'error';
++  windows: ProviderUsageWindow[];
++  extra: ProviderUsageExtra | null;
++  /** Short reason for `unavailable` / `error`. */
++  message: string | null;
++  /** When the limits were read from the provider (they are cached briefly). */
++  fetchedAt: string | null;
++};
++
++/** Token counts summed over model requests. `inputTokens` excludes cached input. */
++export type ProviderUsageTokens = {
++  inputTokens: number;
++  outputTokens: number;
++  cacheReadTokens: number;
++  cacheCreationTokens: number;
++  requests: number;
++};
++
++/** Token use counted from this host's local transcripts over the last `days` days, per local day and per model. */
++export type ProviderUsageStats = {
++  days: number;
++  totals: ProviderUsageTokens & { sessions: number };
++  /** One entry per day, oldest first, including days with no use. `date` is YYYY-MM-DD in the requested time zone. */
++  daily: Array<ProviderUsageTokens & { date: string }>;
++  /** Most-used first. */
++  models: Array<ProviderUsageTokens & { model: string }>;
++};
++
++/** Subscription plan, rate-limit windows and local token statistics of one provider, shown in the settings account view. */
++export type ProviderUsage = {
++  provider: LLMProvider;
++  /** False for providers whose usage this server cannot read; nothing else is filled in then. */
++  supported: boolean;
++  plan: string | null;
++  limits: ProviderUsageLimits | null;
++  stats: ProviderUsageStats | null;
++};
+-- 
+2.53.0
+

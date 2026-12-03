@@ -1,0 +1,742 @@
+From a76a9a873a094df1f1aee810b8196e61a827c66e Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Thu, 3 Dec 2026 08:36:41 +0000
+Subject: [PATCH 26/26] refactor(settings): read Claude plan limits through the
+ Agent SDK
+
+The usage panel no longer reads ~/.claude/.credentials.json or calls the
+undocumented OAuth usage endpoint itself. It asks the CLI for its /usage
+data through the SDK's experimental usage control request, on an idle
+session that sends no prompt and loads no settings or MCP servers, so the
+token stays with Claude Code, which also renews it.
+
+rate_limit_event messages seen during chats are recorded and laid over
+the cached read, which lets the cache last five minutes. Per-model weekly
+buckets are shown with their server-supplied names.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../list/claude/claude-rate-limits.ts         |  78 +++++++++
+ .../list/claude/claude-runtime.provider.ts    |   5 +
+ .../list/claude/claude-usage.provider.ts      | 101 ++++++++++++
+ .../services/provider-usage.service.ts        |  99 ++++++------
+ .../tests/provider-usage.service.test.ts      | 152 ++++++++++++++----
+ server/shared/types.ts                        |   2 +
+ src/modules/i18n/locales/en/settings.json     |   5 +-
+ src/modules/i18n/locales/zh-CN/settings.json  |   5 +-
+ .../sections/content/ProviderUsagePanel.tsx   |   3 +-
+ src/shared/types.ts                           |   2 +
+ 10 files changed, 366 insertions(+), 86 deletions(-)
+ create mode 100644 server/modules/providers/list/claude/claude-rate-limits.ts
+ create mode 100644 server/modules/providers/list/claude/claude-usage.provider.ts
+
+diff --git a/server/modules/providers/list/claude/claude-rate-limits.ts b/server/modules/providers/list/claude/claude-rate-limits.ts
+new file mode 100644
+index 00000000..d3edd7ab
+--- /dev/null
++++ b/server/modules/providers/list/claude/claude-rate-limits.ts
+@@ -0,0 +1,78 @@
++/**
++ * Plan rate-limit windows seen in the `rate_limit_event` messages Claude Code
++ * emits during chats. The runtime records them here as they stream past, and
++ * the usage service lays them over its last full read, so the settings page
++ * stays current while the user is chatting without asking Claude again.
++ *
++ * Kept free of other app imports: the runtime and the usage service both use
++ * it, and either importing the other would close an import cycle.
++ */
++
++export type ObservedClaudeWindow = {
++  id: string;
++  /** 0-100. */
++  percent: number;
++  resetsAt: string | null;
++  /** When the event arrived (ms). */
++  observedAt: number;
++};
++
++/** SDK window names to the ids the usage panel labels. Others (overage, …) are not plan windows it shows. */
++const WINDOW_IDS: Record<string, string> = {
++  five_hour: 'session',
++  seven_day: 'weekly',
++  seven_day_opus: 'weekly_opus',
++  seven_day_sonnet: 'weekly_sonnet',
++};
++
++const observed = new Map<string, ObservedClaudeWindow>();
++
++const readNumber = (value: unknown): number | null => (
++  typeof value === 'number' && Number.isFinite(value) ? value : null
++);
++
++const record = (name: unknown, utilization: unknown, resetsAt: unknown, now: number) => {
++  const id = typeof name === 'string' ? WINDOW_IDS[name] : undefined;
++  const fraction = readNumber(utilization);
++  if (!id || fraction === null) return;
++  const resetSeconds = readNumber(resetsAt);
++  observed.set(id, {
++    id,
++    // Events report a fraction of the window (above 1 once past the limit).
++    percent: Math.max(0, Math.min(100, fraction * 100)),
++    resetsAt: resetSeconds === null ? null : new Date(resetSeconds * 1000).toISOString(),
++    observedAt: now,
++  });
++};
++
++export const claudeRateLimits = {
++  /**
++   * Records the windows in one `rate_limit_event`'s `rate_limit_info`: the
++   * currently limiting window at the top level and, from newer CLIs, every
++   * window in `unifiedWindows`.
++   */
++  recordEvent(info: unknown, now = Date.now()): void {
++    if (!info || typeof info !== 'object') return;
++    const data = info as Record<string, unknown>;
++    record(data.rateLimitType, data.utilization, data.resetsAt, now);
++    const windows = data.unifiedWindows;
++    if (windows && typeof windows === 'object') {
++      for (const [name, window] of Object.entries(windows as Record<string, unknown>)) {
++        if (window && typeof window === 'object') {
++          const value = window as Record<string, unknown>;
++          record(name, value.utilization, value.resetsAt, now);
++        }
++      }
++    }
++  },
++
++  /** Windows observed after `since` (ms). */
++  observedSince(since: number): ObservedClaudeWindow[] {
++    return [...observed.values()].filter((window) => window.observedAt > since);
++  },
++
++  /** For tests. */
++  clear(): void {
++    observed.clear();
++  },
++};
+diff --git a/server/modules/providers/list/claude/claude-runtime.provider.ts b/server/modules/providers/list/claude/claude-runtime.provider.ts
+index af0f63f0..19e6ae4e 100644
+--- a/server/modules/providers/list/claude/claude-runtime.provider.ts
++++ b/server/modules/providers/list/claude/claude-runtime.provider.ts
+@@ -30,6 +30,7 @@ import {
+   CLAUDE_ULTRACODE_EFFORT
+ } from '@/modules/providers/list/claude/claude-models.provider.js';
+ import { resolveClaudeCodeExecutablePath } from '@/shared/claude-cli-path.js';
++import { claudeRateLimits } from '@/modules/providers/list/claude/claude-rate-limits.js';
+ import { askClaudeSideQuestion } from '@/modules/providers/list/claude/claude-side-question.provider.js';
+ import {
+   createNotificationEvent,
+@@ -1628,6 +1629,10 @@ async function queryClaudeSDK(
+     console.log('Starting async generator loop for session:', capturedSessionId || 'NEW');
+     for await (const rawMessage of queryInstance) {
+       const message = rawMessage as AnyRecord;
++      // Plan windows for the settings usage panel; the message is not shown in chat.
++      if (message.type === 'rate_limit_event') {
++        claudeRateLimits.recordEvent(message.rate_limit_info);
++      }
+       // Capture session ID from first message
+       if (message.session_id && !capturedSessionId) {
+ 
+diff --git a/server/modules/providers/list/claude/claude-usage.provider.ts b/server/modules/providers/list/claude/claude-usage.provider.ts
+new file mode 100644
+index 00000000..a1f4d78b
+--- /dev/null
++++ b/server/modules/providers/list/claude/claude-usage.provider.ts
+@@ -0,0 +1,101 @@
++import os from 'node:os';
++
++import { query } from '@anthropic-ai/claude-agent-sdk';
++
++import { buildClaudeSdkEnv } from '@/modules/providers/list/claude/claude-runtime.provider.js';
++import { resolveClaudeCodeExecutablePath } from '@/shared/claude-cli-path.js';
++
++/**
++ * Reads the data behind Claude Code's `/usage` (plan, 5-hour and weekly
++ * windows, extra usage) through the Agent SDK, so the CLI itself reads and
++ * renews the `claude /login` token and calls Anthropic. This server never
++ * touches the credentials.
++ *
++ * The session is started with a prompt stream that never yields, so no model
++ * request is made; the usage control request is answered by the CLI on its
++ * own. Settings and MCP config are ignored so it does not start the user's
++ * MCP servers just to answer this.
++ *
++ * The SDK marks the method experimental and says its name will change when it
++ * is stabilized, so it is looked up by name pattern rather than called
++ * directly, and its absence is reported as `unsupported`.
++ */
++
++const READ_TIMEOUT_MS = 20_000;
++const KNOWN_METHODS = ['getUsage', 'usage', 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET'];
++
++type UsageMethod = (options?: { skipBehaviors?: boolean }) => Promise<unknown>;
++
++type QueryLike = {
++  close?: () => void;
++  [key: string]: unknown;
++};
++
++type CreateQuery = (input: { prompt: AsyncIterable<never>; options: Record<string, unknown> }) => QueryLike;
++
++export class ClaudeUsageUnsupportedError extends Error {}
++
++/** The usage method on a query object, under its current or any earlier/later name. */
++export function findUsageMethod(instance: QueryLike): UsageMethod | null {
++  for (const name of KNOWN_METHODS) {
++    if (typeof instance[name] === 'function') return (instance[name] as UsageMethod).bind(instance);
++  }
++  let proto: object | null = Object.getPrototypeOf(instance);
++  while (proto && proto !== Object.prototype) {
++    for (const name of Object.getOwnPropertyNames(proto)) {
++      if (/^(get)?usage/i.test(name) && typeof instance[name] === 'function') {
++        return (instance[name] as UsageMethod).bind(instance);
++      }
++    }
++    proto = Object.getPrototypeOf(proto);
++  }
++  return null;
++}
++
++export async function readClaudeUsageViaSdk(createQuery: CreateQuery = query as unknown as CreateQuery): Promise<unknown> {
++  let release!: () => void;
++  const held = new Promise<void>((resolve) => {
++    release = resolve;
++  });
++  // Ends without a message once released; until then the CLI sits idle.
++  const prompt: AsyncIterable<never> = {
++    [Symbol.asyncIterator]: () => ({
++      next: () => held.then(() => ({ done: true as const, value: undefined as never })),
++    }),
++  };
++
++  const abortController = new AbortController();
++  const options: Record<string, unknown> = {
++    persistSession: false,
++    settingSources: [],
++    strictMcpConfig: true,
++    mcpServers: {},
++    cwd: os.tmpdir(),
++    env: buildClaudeSdkEnv(),
++    abortController,
++  };
++  const executable = resolveClaudeCodeExecutablePath(process.env.CLAUDE_CLI_PATH);
++  if (executable) options.pathToClaudeCodeExecutable = executable;
++
++  const instance = createQuery({ prompt, options });
++  let timer: NodeJS.Timeout | undefined;
++  try {
++    const method = findUsageMethod(instance);
++    if (!method) throw new ClaudeUsageUnsupportedError('This Claude Agent SDK has no usage method.');
++    return await Promise.race([
++      method({ skipBehaviors: true }),
++      new Promise<never>((_, reject) => {
++        timer = setTimeout(() => reject(new Error(`Claude did not report usage within ${READ_TIMEOUT_MS / 1000}s`)), READ_TIMEOUT_MS);
++      }),
++    ]);
++  } finally {
++    clearTimeout(timer);
++    release();
++    abortController.abort();
++    try {
++      instance.close?.();
++    } catch {
++      // Already gone.
++    }
++  }
++}
+diff --git a/server/modules/providers/services/provider-usage.service.ts b/server/modules/providers/services/provider-usage.service.ts
+index b58abaab..787f36bc 100644
+--- a/server/modules/providers/services/provider-usage.service.ts
++++ b/server/modules/providers/services/provider-usage.service.ts
+@@ -4,6 +4,8 @@ import os from 'node:os';
+ import path from 'node:path';
+ import readline from 'node:readline';
+ 
++import { claudeRateLimits } from '@/modules/providers/list/claude/claude-rate-limits.js';
++import { ClaudeUsageUnsupportedError, readClaudeUsageViaSdk } from '@/modules/providers/list/claude/claude-usage.provider.js';
+ import { codexAppServer } from '@/modules/providers/list/codex/codex-app-server.client.js';
+ import { providerAuthService } from '@/modules/providers/services/provider-auth.service.js';
+ import type {
+@@ -22,21 +24,21 @@ import { readObjectRecord, readOptionalString } from '@/shared/utils.js';
+  * own rate-limit windows (what `/usage` in Claude Code and `/status` in Codex
+  * show) and token statistics counted from this host's transcripts.
+  *
+- * Limits come from the provider and are cached for `LIMITS_CACHE_MS`, because
+- * the endpoints are themselves rate limited and the page is opened often.
++ * Limits are read through each provider's own CLI, never with credentials
++ * this server reads itself: Claude through the Agent SDK's `/usage` control
++ * request, Codex through `codex app-server`. Each read starts a CLI process,
++ * so results are cached. Claude's cache is longer because the windows seen
++ * in chat `rate_limit_event`s are laid over it as they arrive.
+  * Statistics are read from the transcripts and cached per file by mtime and
+  * size, so only files written since the last request are parsed again.
+  */
+ 
+-const CLAUDE_USAGE_URL = 'https://api.anthropic.com/api/oauth/usage';
+-const CLAUDE_OAUTH_BETA = 'oauth-2025-04-20';
+-const LIMITS_CACHE_MS = 60_000;
++const LIMITS_CACHE_MS: Record<'claude' | 'codex', number> = { claude: 5 * 60_000, codex: 60_000 };
+ /** A forced refresh still waits this long after the last read, so a button mashed in a loop cannot hammer the provider. */
+ const LIMITS_MIN_REFRESH_MS = 10_000;
+-const FETCH_TIMEOUT_MS = 15_000;
+ export const USAGE_STATS_MAX_DAYS = 31;
+ 
+-/** Claude windows read from the usage endpoint, in display order. Unknown and code-named fields are ignored. */
++/** Claude windows read from `/usage`, in display order. Unknown and code-named fields are ignored. */
+ const CLAUDE_WINDOWS: Array<{ field: string; id: string; windowMinutes: number }> = [
+   { field: 'five_hour', id: 'session', windowMinutes: 300 },
+   { field: 'seven_day', id: 'weekly', windowMinutes: 10_080 },
+@@ -58,7 +60,7 @@ type CachedFile = { mtimeMs: number; size: number; records: UsageRecord[] };
+ type ProviderUsageServiceDependencies = {
+   getHomeDirectory: () => string;
+   now: () => number;
+-  fetch: typeof fetch;
++  readClaudeUsage: () => Promise<unknown>;
+   getAuthMethod: (provider: LLMProvider) => Promise<string | null>;
+   readCodexRateLimits: () => Promise<{ account: unknown; rateLimits: unknown; rateLimitsError: string | null }>;
+ };
+@@ -121,7 +123,7 @@ const humanizePlan = (plan: string | null): string | null => {
+ // Parsing — exported for tests
+ // ---------------------------------------------------------------------------
+ 
+-/** Maps Claude's `/api/oauth/usage` response to windows and extra usage. */
++/** Maps the `rate_limits` of Claude's `/usage` data to windows (including per-model weekly buckets) and extra usage. */
+ export function parseClaudeUsageResponse(body: unknown): Pick<ProviderUsageLimits, 'windows' | 'extra'> {
+   const record = readObjectRecord(body) ?? {};
+   const windows: ProviderUsageWindow[] = [];
+@@ -131,6 +133,15 @@ export function parseClaudeUsageResponse(body: unknown): Pick<ProviderUsageLimit
+     if (!window || percent === null) continue;
+     windows.push({ id, percent: clampPercent(percent), resetsAt: toIso(window.resets_at), windowMinutes });
+   }
++  if (Array.isArray(record.model_scoped)) {
++    for (const entry of record.model_scoped) {
++      const window = readObjectRecord(entry);
++      const label = readOptionalString(window?.display_name);
++      const percent = readNumber(window?.utilization);
++      if (!label || percent === null) continue;
++      windows.push({ id: `model:${label}`, label, percent: clampPercent(percent), resetsAt: toIso(window?.resets_at), windowMinutes: 10_080 });
++    }
++  }
+ 
+   let extra: ProviderUsageExtra | null = null;
+   const extraRecord = readObjectRecord(record.extra_usage);
+@@ -349,7 +360,7 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+   const deps: ProviderUsageServiceDependencies = {
+     getHomeDirectory: () => os.homedir(),
+     now: () => Date.now(),
+-    fetch: (...args) => fetch(...args),
++    readClaudeUsage: () => readClaudeUsageViaSdk(),
+     getAuthMethod: async (provider) => (await providerAuthService.getProviderAuthStatus(provider)).method,
+     readCodexRateLimits: () => codexAppServer.readRateLimits(),
+     ...overrides,
+@@ -372,53 +383,41 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     fetchedAt: status === 'ok' ? new Date(deps.now()).toISOString() : null,
+   });
+ 
+-  const readClaudeCredentials = async () => {
+-    try {
+-      const content = await fsp.readFile(path.join(deps.getHomeDirectory(), '.claude', '.credentials.json'), 'utf8');
+-      return readObjectRecord(readObjectRecord(JSON.parse(content))?.claudeAiOauth);
+-    } catch {
+-      return null;
+-    }
+-  };
+-
+   const readClaudeLimits = async (): Promise<{ plan: string | null; limits: ProviderUsageLimits }> => {
+-    const oauth = await readClaudeCredentials();
+-    const plan = humanizePlan(readOptionalString(oauth?.subscriptionType) ?? null);
+     const method = await deps.getAuthMethod('claude').catch(() => null);
+-    if (method !== 'credentials_file') {
+-      return {
+-        plan: null,
+-        limits: limitsResult('unavailable', method === 'api_key' ? 'api_key' : 'no_subscription'),
+-      };
+-    }
+-    const accessToken = readOptionalString(oauth?.accessToken);
+-    const expiresAt = readNumber(oauth?.expiresAt);
+-    if (!accessToken) return { plan, limits: limitsResult('unavailable', 'no_subscription') };
+-    // Renewing the token here would rotate the refresh token under the CLI's
+-    // feet, so an expired one is left for Claude Code to renew on its next run.
+-    if (expiresAt !== null && expiresAt <= deps.now()) {
+-      return { plan, limits: limitsResult('error', 'token_expired') };
++    // An API key always wins over a login in Claude Code; no need to start it to learn that.
++    if (method === 'api_key') {
++      return { plan: null, limits: limitsResult('unavailable', 'api_key') };
+     }
+-
+     try {
+-      const response = await deps.fetch(CLAUDE_USAGE_URL, {
+-        headers: {
+-          Authorization: `Bearer ${accessToken}`,
+-          'anthropic-beta': CLAUDE_OAUTH_BETA,
+-          'Content-Type': 'application/json',
+-        },
+-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+-      });
+-      if (!response.ok) {
+-        return { plan, limits: limitsResult('error', `HTTP ${response.status}`) };
++      const usage = readObjectRecord(await deps.readClaudeUsage()) ?? {};
++      const plan = humanizePlan(readOptionalString(usage.subscription_type) ?? null);
++      if (usage.rate_limits_available !== true || !readObjectRecord(usage.rate_limits)) {
++        return { plan, limits: limitsResult('unavailable', 'no_subscription') };
+       }
+-      const { windows, extra } = parseClaudeUsageResponse(await response.json());
++      const { windows, extra } = parseClaudeUsageResponse(usage.rate_limits);
+       return { plan, limits: limitsResult('ok', null, windows, extra) };
+     } catch (error) {
+-      return { plan, limits: limitsResult('error', error instanceof Error ? error.message : String(error)) };
++      if (error instanceof ClaudeUsageUnsupportedError) {
++        return { plan: null, limits: limitsResult('unavailable', 'sdk_unsupported') };
++      }
++      return { plan: null, limits: limitsResult('error', error instanceof Error ? error.message : String(error)) };
+     }
+   };
+ 
++  /** Lays windows seen in chat since the cached read over it, so it stays current without another read. */
++  const withObservedWindows = (cached: { at: number; value: { plan: string | null; limits: ProviderUsageLimits } }) => {
++    const { limits } = cached.value;
++    const observed = limits.status === 'ok' ? claudeRateLimits.observedSince(cached.at) : [];
++    if (observed.length === 0) return cached.value;
++    const windows = limits.windows.map((window) => {
++      const seen = observed.find((entry) => entry.id === window.id);
++      return seen ? { ...window, percent: seen.percent, resetsAt: seen.resetsAt ?? window.resetsAt } : window;
++    });
++    const latest = Math.max(...observed.map((entry) => entry.observedAt));
++    return { ...cached.value, limits: { ...limits, windows, fetchedAt: new Date(latest).toISOString() } };
++  };
++
+   const readCodexLimits = async (): Promise<{ plan: string | null; limits: ProviderUsageLimits }> => {
+     try {
+       const { account, rateLimits, rateLimitsError } = await deps.readCodexRateLimits();
+@@ -441,11 +440,11 @@ export function createProviderUsageService(overrides: Partial<ProviderUsageServi
+     }
+   };
+ 
+-  const getLimits = async (provider: LLMProvider, refresh: boolean) => {
++  const getLimits = async (provider: 'claude' | 'codex', refresh: boolean) => {
+     const cached = limitsCache.get(provider);
+     const age = cached ? deps.now() - cached.at : Infinity;
+-    if (cached && (age < LIMITS_MIN_REFRESH_MS || (!refresh && age < LIMITS_CACHE_MS))) {
+-      return cached.value;
++    if (cached && (age < LIMITS_MIN_REFRESH_MS || (!refresh && age < LIMITS_CACHE_MS[provider]))) {
++      return provider === 'claude' ? withObservedWindows(cached) : cached.value;
+     }
+     let pending = inflightLimits.get(provider);
+     if (!pending) {
+diff --git a/server/modules/providers/tests/provider-usage.service.test.ts b/server/modules/providers/tests/provider-usage.service.test.ts
+index f735f7d3..4e97eb9d 100644
+--- a/server/modules/providers/tests/provider-usage.service.test.ts
++++ b/server/modules/providers/tests/provider-usage.service.test.ts
+@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
+ import path from 'node:path';
+ import test from 'node:test';
+ 
++import { claudeRateLimits } from '@/modules/providers/list/claude/claude-rate-limits.js';
++import { ClaudeUsageUnsupportedError, findUsageMethod, readClaudeUsageViaSdk } from '@/modules/providers/list/claude/claude-usage.provider.js';
+ import {
+   createProviderUsageService,
+   parseClaudeUsageResponse,
+@@ -38,18 +40,20 @@ async function withHome(run: (home: string) => Promise<void>) {
+   }
+ }
+ 
+-test('parseClaudeUsageResponse maps the known windows and extra usage, ignoring unknown fields', () => {
++test('parseClaudeUsageResponse maps the known windows, per-model buckets and extra usage, ignoring unknown fields', () => {
+   const parsed = parseClaudeUsageResponse({
+     five_hour: { utilization: 23, utilization_precise: 22.6, resets_at: '2026-12-03T11:09:59.640433+00:00' },
+     seven_day: { utilization: 28, resets_at: '2026-12-07T19:59:59.640461+00:00' },
+     seven_day_opus: null,
+     some_codename: { utilization: 99 },
++    model_scoped: [{ display_name: 'Fable', utilization: 40, resets_at: '2026-12-07T19:59:59Z' }, { utilization: 5 }],
+     extra_usage: { is_enabled: true, monthly_limit: 5000, used_credits: 1234, utilization: 24.68, currency: 'USD', decimal_places: 2 },
+   });
+ 
+   assert.deepEqual(parsed.windows, [
+     { id: 'session', percent: 22.6, resetsAt: '2026-12-03T11:09:59.640Z', windowMinutes: 300 },
+     { id: 'weekly', percent: 28, resetsAt: '2026-12-07T19:59:59.640Z', windowMinutes: 10_080 },
++    { id: 'model:Fable', label: 'Fable', percent: 40, resetsAt: '2026-12-07T19:59:59.000Z', windowMinutes: 10_080 },
+   ]);
+   assert.deepEqual(parsed.extra, { enabled: true, used: 12.34, limit: 50, currency: 'USD', percent: 24.68 });
+ });
+@@ -67,12 +71,9 @@ test('parseCodexRateLimits reads primary/secondary windows with unix-second rese
+   ]);
+ });
+ 
+-test('Claude usage reads limits with the OAuth token and counts each request once across files', async () => {
++test('Claude usage reads limits through the SDK and counts each request once across files', async () => {
+   await withHome(async (home) => {
+     await mkdir(path.join(home, '.claude', 'projects', 'p1', 's2', 'subagents'), { recursive: true });
+-    await writeFile(path.join(home, '.claude', '.credentials.json'), JSON.stringify({
+-      claudeAiOauth: { accessToken: 'tok', expiresAt: NOW + 3_600_000, subscriptionType: 'max' },
+-    }));
+     // A streamed reply repeats its usage on every line of the same message.
+     await writeFile(path.join(home, '.claude', 'projects', 'p1', 's1.jsonl'), [
+       claudeLine({ id: 'm1', timestamp: '2026-12-03T08:00:00.000Z' }),
+@@ -88,22 +89,26 @@ test('Claude usage reads limits with the OAuth token and counts each request onc
+       claudeLine({ id: 'm3', timestamp: '2026-12-03T09:00:00.000Z', sessionId: 's2' }),
+     ].join('\n'));
+ 
+-    const requests: Array<{ url: string; auth: string | null }> = [];
++    let reads = 0;
+     const service = createProviderUsageService({
+       getHomeDirectory: () => home,
+       now: () => NOW,
+       getAuthMethod: async () => 'credentials_file',
+-      fetch: (async (url: string, init?: RequestInit) => {
+-        requests.push({ url, auth: new Headers(init?.headers).get('authorization') });
+-        return new Response(JSON.stringify({ five_hour: { utilization: 10, resets_at: '2026-12-03T14:00:00Z' } }));
+-      }) as typeof fetch,
++      readClaudeUsage: async () => {
++        reads += 1;
++        return {
++          subscription_type: 'max',
++          rate_limits_available: true,
++          rate_limits: { five_hour: { utilization: 10, resets_at: '2026-12-03T14:00:00Z' } },
++        };
++      },
+     });
+ 
+     const usage = await service.getUsage('claude', { days: 7, tzOffsetMinutes: 0 });
+     assert.equal(usage.plan, 'Max');
+     assert.equal(usage.limits?.status, 'ok');
+     assert.deepEqual(usage.limits?.windows.map((window) => [window.id, window.percent]), [['session', 10]]);
+-    assert.deepEqual(requests, [{ url: 'https://api.anthropic.com/api/oauth/usage', auth: 'Bearer tok' }]);
++    assert.equal(reads, 1);
+ 
+     assert.equal(usage.stats?.totals.requests, 3);
+     assert.equal(usage.stats?.totals.sessions, 2);
+@@ -113,33 +118,118 @@ test('Claude usage reads limits with the OAuth token and counts each request onc
+ 
+     // Limits are cached; a second read does not call the provider again.
+     await service.getUsage('claude', { days: 7 });
+-    assert.equal(requests.length, 1);
++    assert.equal(reads, 1);
++  });
++});
++
++test('Claude limits are unavailable for an API key or a login without plan limits, and missing SDK support is reported', async () => {
++  await withHome(async (home) => {
++    const neverRead = async () => {
++      throw new Error('should not start Claude');
++    };
++    const apiKey = createProviderUsageService({ getHomeDirectory: () => home, now: () => NOW, getAuthMethod: async () => 'api_key', readClaudeUsage: neverRead });
++    assert.deepEqual([(await apiKey.getUsage('claude')).limits?.status, (await apiKey.getUsage('claude')).limits?.message], ['unavailable', 'api_key']);
++
++    const noPlan = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      getAuthMethod: async () => 'environment',
++      readClaudeUsage: async () => ({ subscription_type: null, rate_limits_available: false, rate_limits: null }),
++    });
++    const noPlanUsage = await noPlan.getUsage('claude');
++    assert.equal(noPlanUsage.limits?.status, 'unavailable');
++    assert.equal(noPlanUsage.limits?.message, 'no_subscription');
++
++    const oldSdk = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => NOW,
++      getAuthMethod: async () => 'credentials_file',
++      readClaudeUsage: async () => {
++        throw new ClaudeUsageUnsupportedError('no method');
++      },
++    });
++    assert.equal((await oldSdk.getUsage('claude')).limits?.message, 'sdk_unsupported');
+   });
+ });
+ 
+-test('Claude limits are unavailable for an API key and wait for the CLI to renew an expired token', async () => {
++test('windows seen in chat rate_limit_events are laid over the cached Claude limits', async () => {
+   await withHome(async (home) => {
+-    await mkdir(path.join(home, '.claude'), { recursive: true });
+-    await writeFile(path.join(home, '.claude', '.credentials.json'), JSON.stringify({
+-      claudeAiOauth: { accessToken: 'tok', expiresAt: NOW - 1, refreshToken: 'r', subscriptionType: 'pro' },
+-    }));
+-    const fetchNever = (async () => {
+-      throw new Error('should not fetch');
+-    }) as typeof fetch;
+-
+-    const apiKey = createProviderUsageService({ getHomeDirectory: () => home, now: () => NOW, getAuthMethod: async () => 'api_key', fetch: fetchNever });
+-    const keyUsage = await apiKey.getUsage('claude');
+-    assert.equal(keyUsage.limits?.status, 'unavailable');
+-    assert.equal(keyUsage.limits?.message, 'api_key');
+-
+-    const expired = createProviderUsageService({ getHomeDirectory: () => home, now: () => NOW, getAuthMethod: async () => 'credentials_file', fetch: fetchNever });
+-    const expiredUsage = await expired.getUsage('claude');
+-    assert.equal(expiredUsage.limits?.status, 'error');
+-    assert.equal(expiredUsage.limits?.message, 'token_expired');
+-    assert.equal(expiredUsage.plan, 'Pro');
++    claudeRateLimits.clear();
++    let now = NOW;
++    let reads = 0;
++    const service = createProviderUsageService({
++      getHomeDirectory: () => home,
++      now: () => now,
++      getAuthMethod: async () => 'credentials_file',
++      readClaudeUsage: async () => {
++        reads += 1;
++        return {
++          subscription_type: 'pro',
++          rate_limits_available: true,
++          rate_limits: {
++            five_hour: { utilization: 10, resets_at: '2026-12-03T14:00:00Z' },
++            seven_day: { utilization: 20, resets_at: '2026-12-07T20:00:00Z' },
++          },
++        };
++      },
++    });
++    await service.getUsage('claude', { days: 1 });
++
++    // Older CLIs send only the limiting window; newer ones every window. Utilization is a fraction.
++    claudeRateLimits.recordEvent({ rateLimitType: 'five_hour', utilization: 0.42, resetsAt: 1796306400 }, NOW + 1000);
++    claudeRateLimits.recordEvent({ unifiedWindows: { seven_day: { utilization: 0.25, resetsAt: 1796673600 }, overage: { utilization: 1 } } }, NOW + 2000);
++    now = NOW + 60_000;
++
++    const usage = await service.getUsage('claude', { days: 1 });
++    assert.equal(reads, 1);
++    assert.deepEqual(usage.limits?.windows.map((window) => [window.id, window.percent, window.resetsAt]), [
++      ['session', 42, new Date(1796306400 * 1000).toISOString()],
++      ['weekly', 25, new Date(1796673600 * 1000).toISOString()],
++    ]);
++    assert.equal(usage.limits?.fetchedAt, new Date(NOW + 2000).toISOString());
++    claudeRateLimits.clear();
+   });
+ });
+ 
++test('readClaudeUsageViaSdk asks the query for usage without sending a prompt and closes it', async () => {
++  const seen: Array<Record<string, unknown>> = [];
++  let closed = false;
++  let prompted = false;
++  class FakeQuery {
++    close() {
++      closed = true;
++    }
++    async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(options: { skipBehaviors?: boolean }) {
++      return { options };
++    }
++  }
++  const result = await readClaudeUsageViaSdk(({ prompt, options }) => {
++    seen.push(options);
++    void (async () => {
++      for await (const _ of prompt) prompted = true;
++    })();
++    return new FakeQuery() as unknown as Record<string, unknown>;
++  });
++  assert.deepEqual(result, { options: { skipBehaviors: true } });
++  assert.equal(closed, true);
++  assert.equal(prompted, false);
++  assert.equal(seen[0]?.strictMcpConfig, true);
++  assert.deepEqual(seen[0]?.settingSources, []);
++  assert.equal(seen[0]?.persistSession, false);
++
++  // A renamed method is still found; none at all is reported as unsupported.
++  class Renamed {
++    async getUsage() {
++      return 1;
++    }
++  }
++  assert.ok(findUsageMethod(new Renamed() as unknown as Record<string, unknown>));
++  await assert.rejects(
++    readClaudeUsageViaSdk(() => ({}) as Record<string, unknown>),
++    ClaudeUsageUnsupportedError,
++  );
++});
++
+ test('Codex usage counts token_count events once and reports a non-ChatGPT login as unavailable', async () => {
+   await withHome(async (home) => {
+     const dir = path.join(home, '.codex', 'sessions', '2026', '12', '03');
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index 1d49e203..66500a58 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -1891,6 +1891,8 @@ export type SandboxCommandService = {
+ /** One rate-limit window of a subscription (Claude's 5-hour session or weekly cap, Codex's primary/secondary window), as a percentage used. `id` is stable per provider so the UI can label it; `windowMinutes` lets it label windows it does not know. */
+ export type ProviderUsageWindow = {
+   id: string;
++  /** Provider-supplied name for windows the UI has no label for (Claude's per-model weekly buckets). */
++  label?: string | null;
+   percent: number;
+   /** ISO time the window resets; null when the provider did not say. */
+   resetsAt: string | null;
+diff --git a/src/modules/i18n/locales/en/settings.json b/src/modules/i18n/locales/en/settings.json
+index 4379a803..6b752208 100644
+--- a/src/modules/i18n/locales/en/settings.json
++++ b/src/modules/i18n/locales/en/settings.json
+@@ -534,7 +534,7 @@
+         "api_key": "Signed in with an API key, which is billed per token and has no plan limits.",
+         "no_subscription": "Plan limits are only available when signed in with a subscription (claude /login).",
+         "no_chatgpt": "Plan limits are only available when Codex is signed in with ChatGPT.",
+-        "token_expired": "The login token has expired. It is renewed the next time the CLI runs; refresh afterwards."
++        "sdk_unsupported": "This Claude Agent SDK version cannot report plan limits."
+       },
+       "window": {
+         "session": "Current session (5 hours)",
+@@ -544,7 +544,8 @@
+         "days_one": "{{count}}-day window",
+         "days_other": "{{count}}-day window",
+         "hours_one": "{{count}}-hour window",
+-        "hours_other": "{{count}}-hour window"
++        "hours_other": "{{count}}-hour window",
++        "model": "Weekly ({{name}})"
+       },
+       "stat": {
+         "requests": "Requests",
+diff --git a/src/modules/i18n/locales/zh-CN/settings.json b/src/modules/i18n/locales/zh-CN/settings.json
+index 019d41ad..afed8ae1 100644
+--- a/src/modules/i18n/locales/zh-CN/settings.json
++++ b/src/modules/i18n/locales/zh-CN/settings.json
+@@ -534,7 +534,7 @@
+         "api_key": "当前使用 API Key 登录，按 token 计费，没有套餐额度。",
+         "no_subscription": "仅在使用订阅登录（claude /login）时可查看套餐额度。",
+         "no_chatgpt": "仅在 Codex 使用 ChatGPT 账户登录时可查看套餐额度。",
+-        "token_expired": "登录令牌已过期，CLI 下次运行时会自动续期，之后再刷新即可。"
++        "sdk_unsupported": "当前 Claude Agent SDK 版本无法读取套餐额度。"
+       },
+       "window": {
+         "session": "当前会话（5 小时）",
+@@ -544,7 +544,8 @@
+         "days_one": "{{count}} 天窗口",
+         "days_other": "{{count}} 天窗口",
+         "hours_one": "{{count}} 小时窗口",
+-        "hours_other": "{{count}} 小时窗口"
++        "hours_other": "{{count}} 小时窗口",
++        "model": "每周（{{name}}）"
+       },
+       "stat": {
+         "requests": "请求数",
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+index ab12f541..e249dd64 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/content/ProviderUsagePanel.tsx
+@@ -59,6 +59,7 @@ const NAMED_WINDOWS = new Set(['session', 'weekly', 'weekly_opus', 'weekly_sonne
+ 
+ function windowLabel(t: (key: string, options?: Record<string, unknown>) => string, window: ProviderUsageWindow) {
+   if (NAMED_WINDOWS.has(window.id)) return t(`agents.usage.window.${window.id}`);
++  if (window.label) return t('agents.usage.window.model', { name: window.label });
+   // Codex names its windows primary/secondary; their length says what they are.
+   const minutes = window.windowMinutes;
+   if (minutes === 300) return t('agents.usage.window.session');
+@@ -74,7 +75,7 @@ function LimitsSection({ limits }: { limits: ProviderUsageLimits }) {
+ 
+   if (limits.status !== 'ok') {
+     const message = limits.message ?? '';
+-    const known = ['api_key', 'no_subscription', 'no_chatgpt', 'token_expired'].includes(message);
++    const known = ['api_key', 'no_subscription', 'no_chatgpt', 'sdk_unsupported'].includes(message);
+     return (
+       <p className={`text-sm ${limits.status === 'error' && !known ? 'text-red-600 dark:text-red-400' : 'text-muted-foreground'}`}>
+         {known
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 09bcfc12..8a21dc57 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -2079,6 +2079,8 @@ type TaskPriority = 'high' | 'medium' | 'low' | string;
+ /** One rate-limit window of a subscription (Claude's 5-hour session or weekly cap, Codex's primary/secondary window), as a percentage used. `id` is stable per provider so the UI can label it; `windowMinutes` lets it label windows it does not know. */
+ export type ProviderUsageWindow = {
+   id: string;
++  /** Provider-supplied name for windows the UI has no label for (Claude's per-model weekly buckets). */
++  label?: string | null;
+   percent: number;
+   /** ISO time the window resets; null when the provider did not say. */
+   resetsAt: string | null;
+-- 
+2.53.0
+
