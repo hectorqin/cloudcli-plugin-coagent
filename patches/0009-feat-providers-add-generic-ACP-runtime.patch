@@ -1,0 +1,593 @@
+From 521e79cffc12c409ffb68e5e842fbaa0cd35187d Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:00:29 +0000
+Subject: [PATCH 9/12] feat(providers): add generic ACP runtime
+
+---
+ .../providers/acp/acp-json-rpc.client.ts      | 118 +++++
+ server/modules/providers/acp/acp-runtime.ts   | 411 ++++++++++++++++++
+ server/modules/providers/acp/acp.types.ts     |  29 ++
+ 3 files changed, 558 insertions(+)
+ create mode 100644 server/modules/providers/acp/acp-json-rpc.client.ts
+ create mode 100644 server/modules/providers/acp/acp-runtime.ts
+ create mode 100644 server/modules/providers/acp/acp.types.ts
+
+diff --git a/server/modules/providers/acp/acp-json-rpc.client.ts b/server/modules/providers/acp/acp-json-rpc.client.ts
+new file mode 100644
+index 00000000..1fd0daf1
+--- /dev/null
++++ b/server/modules/providers/acp/acp-json-rpc.client.ts
+@@ -0,0 +1,118 @@
++/*
++ * Portions inspired by T3 Code's ACP provider (MIT).
++ * Copyright (c) 2025 Ping Labs, Inc.
++ */
++import { EventEmitter } from 'node:events';
++import readline from 'node:readline';
++import type { ChildProcess } from 'node:child_process';
++
++type JsonRpcId = string | number;
++
++export type JsonRpcMessage = {
++  jsonrpc?: string;
++  id?: JsonRpcId;
++  method?: string;
++  params?: unknown;
++  result?: unknown;
++  error?: { code?: number; message?: string; data?: unknown };
++};
++
++type PendingCall = {
++  resolve(value: unknown): void;
++  reject(error: Error): void;
++  timer: NodeJS.Timeout;
++};
++
++/** Minimal newline-delimited JSON-RPC 2.0 connection used by ACP stdio agents. */
++export class AcpJsonRpcClient extends EventEmitter {
++  private nextId = 1;
++  private readonly pending = new Map<JsonRpcId, PendingCall>();
++  private readonly lines: readline.Interface;
++
++  constructor(readonly child: ChildProcess) {
++    super();
++    if (!child.stdout || !child.stdin) {
++      throw new Error('ACP child process must expose stdin and stdout');
++    }
++    this.lines = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
++    this.lines.on('line', (line) => this.receiveLine(line));
++    child.on('error', (error) => this.failAll(error));
++    child.on('exit', (code, signal) => {
++      this.failAll(new Error(`ACP process exited (${code ?? signal ?? 'unknown'})`));
++      this.emit('exit', code, signal);
++    });
++  }
++
++  call(method: string, params: unknown, timeoutMs = 300_000): Promise<unknown> {
++    const id = this.nextId++;
++    return new Promise((resolve, reject) => {
++      const timer = setTimeout(() => {
++        this.pending.delete(id);
++        reject(new Error(`ACP request timed out: ${method}`));
++      }, timeoutMs);
++      timer.unref?.();
++      this.pending.set(id, { resolve, reject, timer });
++      this.write({ jsonrpc: '2.0', id, method, params });
++    });
++  }
++
++  notify(method: string, params: unknown): void {
++    this.write({ jsonrpc: '2.0', method, params });
++  }
++
++  respond(id: JsonRpcId, result: unknown): void {
++    this.write({ jsonrpc: '2.0', id, result });
++  }
++
++  respondError(id: JsonRpcId, code: number, message: string): void {
++    this.write({ jsonrpc: '2.0', id, error: { code, message } });
++  }
++
++  close(): void {
++    this.lines.close();
++    this.child.stdin?.end();
++  }
++
++  private write(message: JsonRpcMessage): void {
++    if (!this.child.stdin?.writable) {
++      throw new Error('ACP process stdin is closed');
++    }
++    this.child.stdin.write(`${JSON.stringify(message)}\n`);
++  }
++
++  private receiveLine(line: string): void {
++    let message: JsonRpcMessage;
++    try {
++      message = JSON.parse(line) as JsonRpcMessage;
++    } catch {
++      this.emit('protocolError', new Error('ACP process wrote invalid JSON'));
++      return;
++    }
++    if (message.id !== undefined && (message.result !== undefined || message.error !== undefined)) {
++      const pending = this.pending.get(message.id);
++      if (pending) {
++        clearTimeout(pending.timer);
++        this.pending.delete(message.id);
++        if (message.error) {
++          const error = new Error(message.error.message || 'ACP request failed');
++          Object.assign(error, { code: message.error.code, data: message.error.data });
++          pending.reject(error);
++        } else {
++          pending.resolve(message.result);
++        }
++        return;
++      }
++    }
++    if (message.method) {
++      this.emit('request', message);
++    }
++  }
++
++  private failAll(error: Error): void {
++    for (const pending of this.pending.values()) {
++      clearTimeout(pending.timer);
++      pending.reject(error);
++    }
++    this.pending.clear();
++  }
++}
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+new file mode 100644
+index 00000000..60a122c4
+--- /dev/null
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -0,0 +1,411 @@
++/*
++ * Portions inspired by T3 Code's ACP provider (MIT).
++ * Copyright (c) 2025 Ping Labs, Inc.
++ */
++import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++
++import spawn from 'cross-spawn';
++
++import type { IProviderRuntime } from '@/shared/interfaces.js';
++import type {
++  AnyRecord,
++  LLMProvider,
++  NormalizedMessage,
++  ProviderPermissionDecision,
++  ProviderRuntimeWriter,
++} from '@/shared/types.js';
++import { createCompleteMessage, createNormalizedMessage, errorMessage } from '@/shared/utils.js';
++
++import { AcpJsonRpcClient, type JsonRpcMessage } from './acp-json-rpc.client.js';
++import type { AcpSessionResult, AcpSessionUpdate } from './acp.types.js';
++
++export type AcpProviderPreset = {
++  provider: LLMProvider;
++  command(): string;
++  args: string[];
++  minimumVersion?: string;
++  assertAvailable?(): Promise<void>;
++  mapPermissionMode(mode: unknown): { modeId: string; autoApprove: boolean };
++  mapConfigOptions?(model: unknown, effort: unknown): { model?: string; effort?: string };
++  updateModels?(values: Array<{ value: string; label: string }>, selected?: string): void;
++};
++
++type Approval = {
++  requestId: string;
++  sessionId: string;
++  toolName: string;
++  input: unknown;
++  resolve(decision: ProviderPermissionDecision): void;
++};
++
++type ActiveRun = {
++  client: AcpJsonRpcClient;
++  providerSessionId: string | null;
++  cancel(): void;
++};
++
++const pendingApprovals = new Map<string, Approval>();
++const activeRuns = new Map<string, ActiveRun>();
++const POST_SETTLE_TIMEOUT_MS = 30 * 60 * 1000;
++
++const record = (value: unknown): AnyRecord => value && typeof value === 'object' && !Array.isArray(value)
++  ? value as AnyRecord
++  : {};
++
++const contentText = (content: unknown): string => {
++  if (typeof content === 'string') return content;
++  if (Array.isArray(content)) return content.map(contentText).filter(Boolean).join('\n');
++  const value = record(content);
++  return typeof value.text === 'string' ? value.text : '';
++};
++
++export function normalizeAcpUpdate(
++  provider: LLMProvider,
++  sessionId: string,
++  update: AcpSessionUpdate,
++): NormalizedMessage[] {
++  switch (update.sessionUpdate) {
++    case 'agent_message_chunk':
++      return contentText(update.content) ? [createNormalizedMessage({
++        kind: 'stream_delta', content: contentText(update.content), sessionId, provider,
++      })] : [];
++    case 'agent_thought_chunk':
++      return contentText(update.content) ? [createNormalizedMessage({
++        kind: 'thinking', content: contentText(update.content), sessionId, provider,
++      })] : [];
++    case 'tool_call':
++      return [createNormalizedMessage({
++        kind: 'tool_use',
++        toolId: update.toolCallId,
++        toolName: update.title || update.kind || 'tool',
++        toolInput: update.rawInput,
++        status: update.status,
++        sessionId,
++        provider,
++      })];
++    case 'tool_call_update': {
++      const output = update.rawOutput ?? update.content;
++      return [createNormalizedMessage({
++        kind: update.status === 'completed' || update.status === 'failed' ? 'tool_result' : 'tool_use',
++        toolId: update.toolCallId,
++        toolName: update.title || update.kind || 'tool',
++        toolInput: update.rawInput,
++        toolResult: output === undefined ? undefined : {
++          content: contentText(output) || JSON.stringify(output),
++          isError: update.status === 'failed',
++          toolUseResult: output,
++        },
++        status: update.status,
++        sessionId,
++        provider,
++      })];
++    }
++    case 'usage_update': {
++      const usage = record(update.usage);
++      const used = Number(update.used ?? usage.used ?? usage.inputTokens ?? 0);
++      const total = Number(update.size ?? usage.size ?? usage.contextWindow ?? 0);
++      return [createNormalizedMessage({
++        kind: 'status', text: 'token_budget',
++        tokenBudget: { used, total, inputTokens: used, outputTokens: 0, breakdown: { input: used, output: 0 } },
++        sessionId, provider,
++      })];
++    }
++    case 'session_info_update':
++      return [createNormalizedMessage({
++        kind: 'status', text: 'session_info', context: update, sessionId, provider,
++      })];
++    case 'plan':
++      return [createNormalizedMessage({
++        kind: 'status', text: 'plan', context: update, sessionId, provider,
++      })];
++    default:
++      return [];
++  }
++}
++
++function extractModels(result: AcpSessionResult, preset: AcpProviderPreset): void {
++  const direct = result.models?.availableModels ?? [];
++  const modelConfig = result.configOptions?.find((entry) => entry.id === 'model');
++  const values = direct.map((entry) => ({
++    value: entry.modelId || '', label: entry.name || entry.modelId || '',
++  })).filter((entry) => entry.value);
++  for (const option of modelConfig?.options ?? []) {
++    if (option.value && !values.some((entry) => entry.value === option.value)) {
++      values.push({ value: option.value, label: option.name || option.value });
++    }
++  }
++  preset.updateModels?.(values, result.models?.currentModelId ?? modelConfig?.currentValue);
++}
++
++export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
++  const provider = preset.provider;
++
++  const permissions = {
++    resolve(requestId: string, decision: ProviderPermissionDecision): void {
++      pendingApprovals.get(requestId)?.resolve(decision);
++    },
++    listPending(sessionId: string): unknown[] {
++      return [...pendingApprovals.values()].filter((entry) => entry.sessionId === sessionId).map((entry) => ({
++        requestId: entry.requestId, sessionId: entry.sessionId, toolName: entry.toolName, input: entry.input,
++      }));
++    },
++  };
++
++  const runtime: IProviderRuntime = {
++    permissions,
++    async run(command, options, writer, context) {
++      await preset.assertAvailable?.();
++      const cwd = String(options.cwd ?? options.projectPath ?? process.cwd());
++      const appSessionId = String(options.sessionId ?? '');
++      const resumeSessionId = options.providerSessionId
++        ? String(options.providerSessionId)
++        : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '';
++      const child = spawn(preset.command(), preset.args, {
++        cwd,
++        env: process.env,
++        stdio: ['pipe', 'pipe', 'pipe'],
++      });
++      // Always drain stderr. It can contain large OAuth URLs and progress logs.
++      child.stderr?.on('data', () => undefined);
++      const client = new AcpJsonRpcClient(child);
++      let aborted = false;
++      const active: ActiveRun = {
++        client,
++        providerSessionId: null,
++        cancel() {
++          aborted = true;
++          if (active.providerSessionId) client.notify('session/cancel', { sessionId: active.providerSessionId });
++          child.kill();
++        },
++      };
++      activeRuns.set(appSessionId, active);
++      let sessionId = resumeSessionId;
++      let streamStarted = false;
++      const pendingTools = new Set<string>();
++      let sawBackgroundWork = false;
++      let continuationReplyEnded = false;
++      let settleWake: (() => void) | null = null;
++
++      const send = async (message: NormalizedMessage) => {
++        writer.send(message);
++        if (active.providerSessionId) await appendTranscript(active.providerSessionId, message);
++      };
++
++      const handlePermission = async (message: JsonRpcMessage, params: AnyRecord) => {
++        if (message.id === undefined) return;
++        const optionsList = Array.isArray(params.options) ? params.options.map(record) : [];
++        const allow = optionsList.find((entry) => entry.kind === 'allow_once' || entry.optionId === 'allow');
++        const deny = optionsList.find((entry) => entry.kind === 'reject_once' || entry.optionId === 'deny');
++        const mode = preset.mapPermissionMode(options.permissionMode);
++        const select = (allowed: boolean) => {
++          const selected = allowed ? allow : deny;
++          client.respond(message.id!, selected?.optionId
++            ? { outcome: { outcome: 'selected', optionId: selected.optionId } }
++            : { outcome: 'cancelled' });
++        };
++        if (mode.autoApprove) {
++          select(true);
++          return;
++        }
++        const requestId = String(params.requestId ?? message.id);
++        const toolCall = record(params.toolCall);
++        const approval: Approval = {
++          requestId,
++          sessionId: appSessionId || sessionId,
++          toolName: String(toolCall.title ?? toolCall.kind ?? params.toolName ?? 'ACP tool'),
++          input: toolCall.rawInput ?? params,
++          resolve(decision) {
++            pendingApprovals.delete(requestId);
++            select(decision.allow);
++            void send(createNormalizedMessage({
++              kind: decision.allow ? 'permission_resolved' : 'permission_cancelled',
++              requestId, sessionId: appSessionId || sessionId, provider,
++            }));
++          },
++        };
++        pendingApprovals.set(requestId, approval);
++        await send(createNormalizedMessage({
++          kind: 'permission_request', requestId, toolName: approval.toolName, input: approval.input,
++          sessionId: appSessionId || sessionId, provider,
++        }));
++      };
++
++      client.on('request', (message: JsonRpcMessage) => {
++        const params = record(message.params);
++        if (message.method === 'session/update') {
++          const update = record(params.update) as AcpSessionUpdate;
++          const toolId = typeof update.toolCallId === 'string' ? update.toolCallId : null;
++          if (toolId && (update.sessionUpdate === 'tool_call' || update.status === 'pending' || update.status === 'in_progress')) {
++            pendingTools.add(toolId);
++          }
++          if (toolId && (update.status === 'completed' || update.status === 'failed')) pendingTools.delete(toolId);
++          if (sawBackgroundWork && update.sessionUpdate === 'usage_update') continuationReplyEnded = true;
++          if (sawBackgroundWork) settleWake?.();
++          for (const normalized of normalizeAcpUpdate(provider, appSessionId || sessionId, update)) void send(normalized);
++          return;
++        }
++        if (message.method === 'session/request_permission') {
++          void handlePermission(message, params);
++          return;
++        }
++        if (message.method === 'fs/read_text_file' && message.id !== undefined) {
++          let target: string;
++          try {
++            target = safeWorkspacePath(cwd, String(params.path ?? ''));
++          } catch (error) {
++            client.respondError(message.id, -32602, errorMessage(error));
++            return;
++          }
++          void readFile(target, 'utf8').then(
++            (content) => client.respond(message.id!, { content }),
++            (error) => client.respondError(message.id!, -32603, errorMessage(error)),
++          );
++          return;
++        }
++        if (message.method === 'fs/write_text_file' && message.id !== undefined) {
++          let target: string;
++          try {
++            target = safeWorkspacePath(cwd, String(params.path ?? ''));
++          } catch (error) {
++            client.respondError(message.id, -32602, errorMessage(error));
++            return;
++          }
++          void writeFile(target, String(params.content ?? ''), 'utf8').then(
++            () => client.respond(message.id!, null),
++            (error) => client.respondError(message.id!, -32603, errorMessage(error)),
++          );
++          return;
++        }
++        if (message.id !== undefined) client.respondError(message.id, -32601, `Unsupported ACP request: ${message.method}`);
++      });
++
++      try {
++        await client.call('initialize', {
++          protocolVersion: 1,
++          clientCapabilities: { fs: { readTextFile: true, writeTextFile: true }, terminal: false },
++          clientInfo: { name: 'CloudCLI', version: process.env.npm_package_version ?? '0.0.0' },
++        }, 90_000);
++        const setup = await client.call(sessionId ? 'session/resume' : 'session/new', {
++          ...(sessionId ? { sessionId } : {}), cwd,
++          mcpServers: Array.isArray(options.mcpServers) ? options.mcpServers : [],
++        }, 120_000) as AcpSessionResult;
++        sessionId = setup.sessionId || sessionId;
++        if (!sessionId) throw new Error('ACP agent did not return a sessionId');
++        active.providerSessionId = sessionId;
++        writer.setSessionId?.(sessionId);
++        extractModels(setup, preset);
++        await send(createNormalizedMessage({
++          kind: 'session_created', newSessionId: sessionId, sessionId, provider,
++        }));
++        await appendTranscript(sessionId, createNormalizedMessage({
++          kind: 'text', role: 'user', content: command, sessionId, provider,
++        }));
++
++        const mapped = preset.mapPermissionMode(options.permissionMode);
++        await client.call('session/set_mode', { sessionId, modeId: mapped.modeId }, 30_000);
++        const config = preset.mapConfigOptions?.(options.model, options.effort) ?? {
++          model: options.model === 'default' ? undefined : options.model as string | undefined,
++          effort: options.effort === 'default' ? undefined : options.effort as string | undefined,
++        };
++        await setConfigOption(client, sessionId, 'model', config.model);
++        await setConfigOption(client, sessionId, 'thought_level', config.effort);
++        const result = record(await client.call('session/prompt', {
++          sessionId, prompt: [{ type: 'text', text: command }],
++        }, 30 * 60 * 1000));
++        const usage = record(result.usage);
++        if (Object.keys(usage).length > 0) {
++          const inputTokens = Number(usage.inputTokens ?? 0);
++          const outputTokens = Number(usage.outputTokens ?? 0);
++          const cachedReadTokens = Number(usage.cachedReadTokens ?? 0);
++          const cachedWriteTokens = Number(usage.cachedWriteTokens ?? 0);
++          await send(createNormalizedMessage({
++            kind: 'status', text: 'token_budget', sessionId: appSessionId || sessionId, provider,
++            tokenBudget: {
++              used: Number(usage.totalTokens ?? inputTokens + outputTokens), total: 0,
++              inputTokens, outputTokens, cacheReadTokens: cachedReadTokens,
++              cacheCreationTokens: cachedWriteTokens, cacheTokens: cachedReadTokens + cachedWriteTokens,
++              thoughtTokens: Number(usage.thoughtTokens ?? 0),
++              breakdown: { input: inputTokens, output: outputTokens },
++            },
++          }));
++        }
++        if (pendingTools.size > 0) {
++          sawBackgroundWork = true;
++          await waitForPostSettleContinuation(
++            () => pendingTools.size === 0 && continuationReplyEnded,
++            (wake) => { settleWake = wake; },
++          );
++        }
++        streamStarted = true;
++        writer.send(createNormalizedMessage({ kind: 'stream_end', sessionId: appSessionId || sessionId, provider }));
++      } catch (error) {
++        if (!aborted) {
++          await send(createNormalizedMessage({
++            kind: 'error', content: errorMessage(error), sessionId: appSessionId || sessionId, provider,
++          }));
++          throw error;
++        }
++      } finally {
++        settleWake = null;
++        activeRuns.delete(appSessionId);
++        if (sessionId) activeRuns.delete(sessionId);
++        for (const [id, approval] of pendingApprovals) {
++          if (approval.sessionId === appSessionId || approval.sessionId === sessionId) pendingApprovals.delete(id);
++        }
++        client.close();
++        if (!child.killed) child.kill();
++        if (!aborted) writer.send(createCompleteMessage({
++          provider, sessionId: appSessionId || sessionId, exitCode: 0,
++        }));
++        if (!streamStarted) writer.send(createNormalizedMessage({
++          kind: 'stream_end', sessionId: appSessionId || sessionId, provider,
++        }));
++      }
++    },
++    async abort(sessionId) {
++      const active = activeRuns.get(sessionId) ?? [...activeRuns.values()].find((entry) => entry.providerSessionId === sessionId);
++      if (!active) return false;
++      active.cancel();
++      return true;
++    },
++  };
++  return runtime;
++}
++
++async function setConfigOption(client: AcpJsonRpcClient, sessionId: string, configId: string, value: unknown): Promise<void> {
++  if (typeof value !== 'string' || !value.trim()) return;
++  await client.call('session/set_config_option', { sessionId, configId, value }, 30_000);
++}
++
++function safeWorkspacePath(cwd: string, requested: string): string {
++  const root = path.resolve(cwd);
++  const target = path.resolve(root, requested);
++  if (target !== root && !target.startsWith(`${root}${path.sep}`)) throw new Error('ACP file request is outside the workspace');
++  return target;
++}
++
++function transcriptPath(sessionId: string): string {
++  const safe = sessionId.replace(/[^a-zA-Z0-9._-]/g, '_');
++  return path.join(os.homedir(), '.cloudcli', 'acp-sessions', `${safe}.jsonl`);
++}
++
++async function appendTranscript(sessionId: string, message: NormalizedMessage): Promise<void> {
++  const filePath = transcriptPath(sessionId);
++  await mkdir(path.dirname(filePath), { recursive: true });
++  await appendFile(filePath, `${JSON.stringify(message)}\n`, 'utf8');
++}
++
++async function waitForPostSettleContinuation(done: () => boolean, register: (wake: () => void) => void): Promise<void> {
++  const deadline = Date.now() + POST_SETTLE_TIMEOUT_MS;
++  while (!done() && Date.now() < deadline) {
++    await new Promise<void>((resolve) => {
++      const timer = setTimeout(resolve, Math.min(30_000, deadline - Date.now()));
++      timer.unref?.();
++      register(() => { clearTimeout(timer); resolve(); });
++    });
++  }
++}
++
++export const acpTranscript = { path: transcriptPath };
+diff --git a/server/modules/providers/acp/acp.types.ts b/server/modules/providers/acp/acp.types.ts
+new file mode 100644
+index 00000000..4fc99b6e
+--- /dev/null
++++ b/server/modules/providers/acp/acp.types.ts
+@@ -0,0 +1,29 @@
++export type AcpContentBlock = { type?: string; text?: string; [key: string]: unknown };
++
++export type AcpSessionUpdate = {
++  sessionUpdate?: string;
++  content?: AcpContentBlock;
++  toolCallId?: string;
++  title?: string;
++  kind?: string;
++  status?: string;
++  rawInput?: unknown;
++  rawOutput?: unknown;
++  usage?: Record<string, unknown>;
++  used?: number;
++  size?: number;
++  [key: string]: unknown;
++};
++
++export type AcpSessionResult = {
++  sessionId?: string;
++  modes?: { availableModes?: Array<{ id?: string; name?: string }> };
++  models?: { currentModelId?: string; availableModels?: Array<{ modelId?: string; name?: string }> };
++  configOptions?: Array<{
++    id?: string;
++    name?: string;
++    currentValue?: string;
++    options?: Array<{ value?: string; name?: string }>;
++  }>;
++  [key: string]: unknown;
++};
+-- 
+2.53.0
+

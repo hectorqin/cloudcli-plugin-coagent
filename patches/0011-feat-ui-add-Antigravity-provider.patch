@@ -1,0 +1,389 @@
+From d6b87f44982a8e6376a5675b01ea44ddf1ceb922 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:00:37 +0000
+Subject: [PATCH 11/12] feat(ui): add Antigravity provider
+
+---
+ src/modules/chat/export/buildTranscriptMarkdown.ts   |  1 +
+ src/modules/chat/hooks/useChatProviderState.ts       |  5 ++++-
+ src/modules/chat/modals/CommandResultModal.tsx       |  1 +
+ src/modules/chat/tests/customModelsOnly.test.tsx     |  2 +-
+ .../chat/transcript/ProviderSelectionEmptyState.tsx  |  1 +
+ src/modules/mcp/McpServers.tsx                       |  1 +
+ src/modules/provider-auth/ProviderLoginModal.tsx     |  5 +++++
+ .../provider-auth/hooks/useProviderAuthStatus.ts     |  3 ++-
+ .../tabs/agents-settings/AgentsSettingsTab.tsx       |  7 ++++++-
+ .../sections/AgentSelectorSection.tsx                |  1 +
+ .../sections/content/AccountContent.tsx              |  9 +++++++++
+ .../sidebar/utils/sidebarProjectFormatting.ts        |  1 +
+ src/modules/skills/ProviderSkills.tsx                |  2 ++
+ src/shared/constants.ts                              |  5 +++++
+ src/shared/selectedProvider.ts                       |  2 +-
+ src/shared/types.ts                                  |  2 +-
+ src/shared/ui/AntigravityLogo.tsx                    | 12 ++++++++++++
+ src/shared/ui/LLMProviderLogo.tsx                    |  5 +++++
+ src/shared/userSettings.ts                           |  2 ++
+ 19 files changed, 61 insertions(+), 6 deletions(-)
+ create mode 100644 src/shared/ui/AntigravityLogo.tsx
+
+diff --git a/src/modules/chat/export/buildTranscriptMarkdown.ts b/src/modules/chat/export/buildTranscriptMarkdown.ts
+index 5e4d651d..cb7cae3c 100644
+--- a/src/modules/chat/export/buildTranscriptMarkdown.ts
++++ b/src/modules/chat/export/buildTranscriptMarkdown.ts
+@@ -15,6 +15,7 @@ const PROVIDER_LABELS: Record<string, string> = {
+   codex: 'Codex',
+   cursor: 'Cursor',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+ 
+ /** Fenced blocks need a longer fence than anything they contain. */
+diff --git a/src/modules/chat/hooks/useChatProviderState.ts b/src/modules/chat/hooks/useChatProviderState.ts
+index 38bcaa29..c0b3440a 100644
+--- a/src/modules/chat/hooks/useChatProviderState.ts
++++ b/src/modules/chat/hooks/useChatProviderState.ts
+@@ -23,6 +23,7 @@ const FALLBACK_PROVIDER_EFFORT_VALUES: Partial<Record<LLMProvider, readonly stri
+   // valid Max/Ultra selection from being reset during catalog hydration.
+   codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+   opencode: ['none', 'low', 'medium', 'high', 'xhigh', 'max'],
++  antigravity: ['low', 'medium', 'high', 'xhigh'],
+ };
+ 
+ const toProviderEffortOptions = (
+@@ -37,9 +38,10 @@ const FALLBACK_DEFAULT_MODEL: Record<LLMProvider, string> = {
+   // any other model runs on the CLI's fallback metadata.
+   codex: 'gpt-5.6-sol',
+   opencode: 'anthropic/claude-sonnet-4-5',
++  antigravity: 'gemini-4-hydrogen-high',
+ };
+ 
+-const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode'];
++const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
+ 
+ type ComposerSession = { provider: LLMProvider; sessionId: string };
+ type SeededSession = ComposerSession & { newSessionTrigger: number | undefined; projectPath: string | null };
+@@ -70,6 +72,7 @@ const FALLBACK_PERMISSION_MODES: Record<LLMProvider, PermissionMode[]> = {
+   cursor: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
+   codex: ['default', 'acceptEdits', 'bypassPermissions'],
+   opencode: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
++  antigravity: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
+ };
+ 
+ type ProviderCapabilities = {
+diff --git a/src/modules/chat/modals/CommandResultModal.tsx b/src/modules/chat/modals/CommandResultModal.tsx
+index aa32931b..c1bfb4f8 100644
+--- a/src/modules/chat/modals/CommandResultModal.tsx
++++ b/src/modules/chat/modals/CommandResultModal.tsx
+@@ -58,6 +58,7 @@ const PROVIDER_LABELS: Record<string, string> = {
+   cursor: 'Cursor',
+   codex: 'Codex',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+ 
+ const FALLBACK_COMMANDS: CommandEntry[] = [
+diff --git a/src/modules/chat/tests/customModelsOnly.test.tsx b/src/modules/chat/tests/customModelsOnly.test.tsx
+index 7c435380..05aa9fee 100644
+--- a/src/modules/chat/tests/customModelsOnly.test.tsx
++++ b/src/modules/chat/tests/customModelsOnly.test.tsx
+@@ -334,7 +334,7 @@ test('the model picker says which providers list only your models', () => {
+         provider="claude"
+         setProvider={() => {}}
+         textareaRef={{ current: null }}
+-        providerModels={{ claude: 'default', codex: 'gpt-5.6-sol', cursor: 'auto', opencode: '' }}
++        providerModels={{ claude: 'default', codex: 'gpt-5.6-sol', cursor: 'auto', opencode: '', antigravity: 'default' }}
+         setProviderModel={() => {}}
+         providerModelCatalog={providerModelCatalog}
+         providerModelActions={createActions(async () => {})}
+diff --git a/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx b/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
+index 28b778f0..17e95d10 100644
+--- a/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
++++ b/src/modules/chat/transcript/ProviderSelectionEmptyState.tsx
+@@ -329,6 +329,7 @@ export default function ProviderSelectionEmptyState({
+                   model: providerModels.opencode,
+                   defaultValue: "Ready with OpenCode {{model}}",
+                 }),
++                antigravity: `Ready with Antigravity ${providerModels.antigravity}`,
+               }[provider]
+             }
+           </p>
+diff --git a/src/modules/mcp/McpServers.tsx b/src/modules/mcp/McpServers.tsx
+index e920820e..695f28e2 100644
+--- a/src/modules/mcp/McpServers.tsx
++++ b/src/modules/mcp/McpServers.tsx
+@@ -21,6 +21,7 @@ const MCP_PROVIDER_BUTTON_CLASSES: Record<McpProvider, string> = {
+   cursor: 'bg-primary text-primary-foreground hover:bg-primary/90',
+   codex: 'bg-primary text-primary-foreground hover:bg-primary/90',
+   opencode: 'bg-primary text-primary-foreground hover:bg-primary/90',
++  antigravity: 'bg-primary text-primary-foreground hover:bg-primary/90',
+ };
+ 
+ const getTransportIcon = (transport: string | undefined) => {
+diff --git a/src/modules/provider-auth/ProviderLoginModal.tsx b/src/modules/provider-auth/ProviderLoginModal.tsx
+index 7d8186f1..f1eebc87 100644
+--- a/src/modules/provider-auth/ProviderLoginModal.tsx
++++ b/src/modules/provider-auth/ProviderLoginModal.tsx
+@@ -59,6 +59,10 @@ const getProviderCommand = ({
+     return 'opencode auth login';
+   }
+ 
++  if (provider === 'antigravity') {
++    return 'agy';
++  }
++
+   return 'claude --dangerously-skip-permissions /login';
+ };
+ 
+@@ -67,6 +71,7 @@ const getProviderTitle = (provider: LLMProvider) => {
+   if (provider === 'cursor') return 'Cursor CLI Login';
+   if (provider === 'codex') return 'Codex CLI Login';
+   if (provider === 'opencode') return 'OpenCode CLI Login';
++  if (provider === 'antigravity') return 'Antigravity CLI Login';
+   return 'Claude CLI Login';
+ };
+ 
+diff --git a/src/modules/provider-auth/hooks/useProviderAuthStatus.ts b/src/modules/provider-auth/hooks/useProviderAuthStatus.ts
+index 505f0d15..ea223130 100644
+--- a/src/modules/provider-auth/hooks/useProviderAuthStatus.ts
++++ b/src/modules/provider-auth/hooks/useProviderAuthStatus.ts
+@@ -8,13 +8,14 @@ import type {
+   ProviderAuthSubscriptionOverride,
+ } from '@/shared/types';
+ 
+-const CLI_PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode'];
++const CLI_PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
+ 
+ const createInitialProviderAuthStatusMap = (loading = true): ProviderAuthStatusMap => ({
+   claude: { authenticated: false, email: null, method: null, error: null, loading },
+   cursor: { authenticated: false, email: null, method: null, error: null, loading },
+   codex: { authenticated: false, email: null, method: null, error: null, loading },
+   opencode: { authenticated: false, email: null, method: null, error: null, loading },
++  antigravity: { authenticated: false, email: null, method: null, error: null, loading },
+ });
+ 
+ type ProviderAuthStatusPayload = {
+diff --git a/src/modules/settings/tabs/agents-settings/AgentsSettingsTab.tsx b/src/modules/settings/tabs/agents-settings/AgentsSettingsTab.tsx
+index e9d2afb7..6896b5bc 100644
+--- a/src/modules/settings/tabs/agents-settings/AgentsSettingsTab.tsx
++++ b/src/modules/settings/tabs/agents-settings/AgentsSettingsTab.tsx
+@@ -40,7 +40,7 @@ export default function AgentsSettingsTab({
+   ), [selectedAgent]);
+ 
+   const visibleAgents = useMemo<AgentProvider[]>(() => {
+-    return ['claude', 'cursor', 'codex', 'opencode'];
++    return ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
+   }, []);
+ 
+   const agentContextById = useMemo<AgentContextByProvider>(() => ({
+@@ -60,12 +60,17 @@ export default function AgentsSettingsTab({
+       authStatus: providerAuthStatus.opencode,
+       onLogin: () => onProviderLogin('opencode'),
+     },
++    antigravity: {
++      authStatus: providerAuthStatus.antigravity,
++      onLogin: () => onProviderLogin('antigravity'),
++    },
+   }), [
+     onProviderLogin,
+     providerAuthStatus.claude,
+     providerAuthStatus.codex,
+     providerAuthStatus.cursor,
+     providerAuthStatus.opencode,
++    providerAuthStatus.antigravity,
+   ]);
+ 
+   useEffect(() => {
+diff --git a/src/modules/settings/tabs/agents-settings/sections/AgentSelectorSection.tsx b/src/modules/settings/tabs/agents-settings/sections/AgentSelectorSection.tsx
+index 079a067f..acdcf58e 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/AgentSelectorSection.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/AgentSelectorSection.tsx
+@@ -13,6 +13,7 @@ const AGENT_NAMES: Record<AgentProvider, string> = {
+   cursor: 'Cursor',
+   codex: 'Codex',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+ 
+ /** Rendered by AgentsSettingsTab to pick which agent provider the tab is configuring. */
+diff --git a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+index 8b5d7cde..63c8e121 100644
+--- a/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
++++ b/src/modules/settings/tabs/agents-settings/sections/content/AccountContent.tsx
+@@ -55,6 +55,15 @@ const agentConfig: Record<AgentProvider, AgentVisualConfig> = {
+     subtextClass: 'text-zinc-700 dark:text-zinc-300',
+     buttonClass: 'bg-zinc-900 hover:bg-zinc-800 active:bg-zinc-950 dark:bg-zinc-700 dark:hover:bg-zinc-600',
+   },
++  antigravity: {
++    name: 'Antigravity',
++    description: 'Google Antigravity CLI (agy)',
++    bgClass: 'bg-sky-50 dark:bg-sky-900/20',
++    borderClass: 'border-sky-200 dark:border-sky-700',
++    textClass: 'text-sky-900 dark:text-sky-100',
++    subtextClass: 'text-sky-700 dark:text-sky-300',
++    buttonClass: 'bg-sky-700 hover:bg-sky-800 active:bg-sky-900',
++  },
+ };
+ 
+ type SubscriptionOverrideNoticeProps = {
+diff --git a/src/modules/sidebar/utils/sidebarProjectFormatting.ts b/src/modules/sidebar/utils/sidebarProjectFormatting.ts
+index 1a5bbfec..9204dec9 100644
+--- a/src/modules/sidebar/utils/sidebarProjectFormatting.ts
++++ b/src/modules/sidebar/utils/sidebarProjectFormatting.ts
+@@ -243,4 +243,5 @@ export const PROVIDER_LABELS: Record<LLMProvider, string> = {
+   codex: 'Codex',
+   cursor: 'Cursor',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+diff --git a/src/modules/skills/ProviderSkills.tsx b/src/modules/skills/ProviderSkills.tsx
+index 97459267..dae0e4d1 100644
+--- a/src/modules/skills/ProviderSkills.tsx
++++ b/src/modules/skills/ProviderSkills.tsx
+@@ -54,12 +54,14 @@ const PROVIDER_NAMES: Record<SkillsProvider, string> = {
+   codex: 'Codex',
+   cursor: 'Cursor',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+ 
+ const PROVIDER_SKILL_PATHS: Record<Exclude<SkillsProvider, 'opencode'>, string> = {
+   claude: '~/.claude/skills/<skill-name>/SKILL.md',
+   codex: '~/.agents/skills/<skill-name>/SKILL.md',
+   cursor: '~/.cursor/skills/<skill-name>/SKILL.md',
++  antigravity: '~/.agents/skills/<skill-name>/SKILL.md',
+ };
+ 
+ const SCOPE_BADGE_CLASSES: Record<SkillsScope, string> = {
+diff --git a/src/shared/constants.ts b/src/shared/constants.ts
+index 8d5125d5..e00cd7d6 100644
+--- a/src/shared/constants.ts
++++ b/src/shared/constants.ts
+@@ -133,6 +133,7 @@ export const MCP_PROVIDER_NAMES: Record<McpProvider, string> = {
+   cursor: 'Cursor',
+   codex: 'Codex',
+   opencode: 'OpenCode',
++  antigravity: 'Antigravity',
+ };
+ 
+ /** Scopes each provider can install an MCP server into; drives the scope selector and validation. */
+@@ -141,6 +142,7 @@ export const MCP_SUPPORTED_SCOPES: Record<McpProvider, McpScope[]> = {
+   cursor: ['user', 'project'],
+   codex: ['user', 'project'],
+   opencode: ['user', 'project'],
++  antigravity: ['user'],
+ };
+ 
+ /** Transports each provider can talk to an MCP server over; drives the transport selector and validation. */
+@@ -149,6 +151,7 @@ export const MCP_SUPPORTED_TRANSPORTS: Record<McpProvider, McpTransport[]> = {
+   cursor: ['stdio', 'http'],
+   codex: ['stdio', 'http'],
+   opencode: ['stdio', 'http'],
++  antigravity: ['stdio'],
+ };
+ 
+ /** Transports offered when configuring a global (provider-agnostic) MCP server. */
+@@ -167,6 +170,7 @@ export const MCP_SUPPORTS_WORKING_DIRECTORY: Record<McpProvider, boolean> = {
+   cursor: false,
+   codex: true,
+   opencode: false,
++  antigravity: false,
+ };
+ 
+ // ---------------------------
+@@ -237,6 +241,7 @@ export const PROVIDER_PERMISSION_PREFERENCE_KEYS: Record<LLMProvider, UserPrefer
+   cursor: 'cursorPermissions',
+   codex: 'codexPermissions',
+   opencode: 'opencodePermissions',
++  antigravity: 'antigravityPermissions',
+ };
+ 
+ // ---------------------------
+diff --git a/src/shared/selectedProvider.ts b/src/shared/selectedProvider.ts
+index 222f8607..99b2bc3b 100644
+--- a/src/shared/selectedProvider.ts
++++ b/src/shared/selectedProvider.ts
+@@ -16,7 +16,7 @@ import { readUserPreference, writeUserPreference } from '@/shared/userSettings';
+  * choice both reaches every reader at once and follows the user between devices.
+  */
+ 
+-const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode'];
++const PROVIDERS: LLMProvider[] = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
+ 
+ const DEFAULT_PROVIDER: LLMProvider = 'claude';
+ 
+diff --git a/src/shared/types.ts b/src/shared/types.ts
+index 7084d091..29cd4a2a 100644
+--- a/src/shared/types.ts
++++ b/src/shared/types.ts
+@@ -5,7 +5,7 @@ import type { NavigateFunction } from 'react-router-dom';
+ //----------------- LLM PROVIDER MODEL CATALOG ------------
+ 
+ /** Identifies which coding-agent CLI backs a session, project selection or model list. */
+-export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'opencode';
++export type LLMProvider = 'claude' | 'cursor' | 'codex' | 'opencode' | 'antigravity';
+ 
+ /** One selectable model in a provider's model menu, including its optional reasoning-effort choices. */
+ export type ProviderModelOption = {
+diff --git a/src/shared/ui/AntigravityLogo.tsx b/src/shared/ui/AntigravityLogo.tsx
+new file mode 100644
+index 00000000..3ce8157c
+--- /dev/null
++++ b/src/shared/ui/AntigravityLogo.tsx
+@@ -0,0 +1,12 @@
++type AntigravityLogoProps = { className?: string };
++
++/** Compact orbit mark for the Antigravity CLI provider. */
++export default function AntigravityLogo({ className = 'w-5 h-5' }: AntigravityLogoProps) {
++  return (
++    <svg className={className} viewBox="0 0 24 24" fill="none" aria-label="Antigravity">
++      <circle cx="12" cy="12" r="3" fill="currentColor" />
++      <ellipse cx="12" cy="12" rx="9" ry="4.5" stroke="currentColor" strokeWidth="1.8" transform="rotate(-28 12 12)" />
++      <circle cx="19" cy="8" r="1.5" fill="currentColor" />
++    </svg>
++  );
++}
+diff --git a/src/shared/ui/LLMProviderLogo.tsx b/src/shared/ui/LLMProviderLogo.tsx
+index 16bbc489..b89e438f 100644
+--- a/src/shared/ui/LLMProviderLogo.tsx
++++ b/src/shared/ui/LLMProviderLogo.tsx
+@@ -3,6 +3,7 @@ import ClaudeLogo from '@/shared/ui/ClaudeLogo';
+ import CodexLogo from '@/shared/ui/CodexLogo';
+ import CursorLogo from '@/shared/ui/CursorLogo';
+ import OpenCodeLogo from '@/shared/ui/OpenCodeLogo';
++import AntigravityLogo from '@/shared/ui/AntigravityLogo';
+ 
+ type LLMProviderLogoProps = {
+   provider?: LLMProvider | string | null;
+@@ -26,5 +27,9 @@ export function LLMProviderLogo({
+     return <OpenCodeLogo className={className} />;
+   }
+ 
++  if (provider === 'antigravity') {
++    return <AntigravityLogo className={className} />;
++  }
++
+   return <ClaudeLogo className={className} />;
+ }
+diff --git a/src/shared/userSettings.ts b/src/shared/userSettings.ts
+index cb8b9dad..0e68353c 100644
+--- a/src/shared/userSettings.ts
++++ b/src/shared/userSettings.ts
+@@ -25,6 +25,7 @@ export type UserPreferences = {
+   cursorPermissions: unknown;
+   codexPermissions: unknown;
+   opencodePermissions: unknown;
++  antigravityPermissions: unknown;
+   codeEditorSettings: unknown;
+   uiPreferences: unknown;
+   selectedProvider: string;
+@@ -62,6 +63,7 @@ const LEGACY_STORAGE_KEYS: Record<UserPreferenceKey, string> = {
+   cursorPermissions: 'cursor-tools-settings',
+   codexPermissions: 'codex-settings',
+   opencodePermissions: 'opencode-settings',
++  antigravityPermissions: 'antigravity-settings',
+   // Unused: the four code-editor settings never shared one key, so they are
+   // read by readLegacyCodeEditorSettings instead.
+   codeEditorSettings: '',
+-- 
+2.53.0
+

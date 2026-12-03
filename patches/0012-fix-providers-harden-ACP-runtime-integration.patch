@@ -1,0 +1,561 @@
+From 46ce43dd5e9ad98b59b02bb33f9aead34f69a7e3 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 16:50:35 +0000
+Subject: [PATCH 12/12] fix(providers): harden ACP runtime integration
+
+---
+ server/modules/agent/agent.routes.ts          |  12 +-
+ .../tests/agent-run-registration.test.ts      |   5 +
+ server/modules/database/migrations.ts         |  31 ++-
+ .../provider-models.db.integration.test.ts    |   9 +
+ server/modules/providers/acp/acp-runtime.ts   |  69 +++++--
+ .../providers/tests/acp-provider.test.ts      | 188 +++++++++++++++++-
+ 6 files changed, 284 insertions(+), 30 deletions(-)
+
+diff --git a/server/modules/agent/agent.routes.ts b/server/modules/agent/agent.routes.ts
+index af60a35c..8c3fcd7c 100644
+--- a/server/modules/agent/agent.routes.ts
++++ b/server/modules/agent/agent.routes.ts
+@@ -605,15 +605,17 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+     }
+ 
+     /**
+-     * The run's token usage, from the last context-window report the
+-     * runtime streamed (`status` / `token_budget`, which the Claude and Codex
+-     * runtimes emit per assistant message); zeros for a runtime that
+-     * reports none.
++     * The run's token usage, from the last billing-bearing token report. A
++     * context-only token_budget (ACP usage_update) must not replace per-turn
++     * input/output usage reported by session/prompt.
+      */
+     getTotalTokens() {
+       let budget = null;
+       for (const msg of this.messages) {
+-        if (msg && msg.kind === 'status' && msg.text === 'token_budget' && msg.tokenBudget) {
++        if (
++          msg && msg.kind === 'status' && msg.text === 'token_budget' && msg.tokenBudget
++          && (msg.tokenBudget.inputTokens != null || msg.tokenBudget.outputTokens != null)
++        ) {
+           budget = msg.tokenBudget;
+         }
+       }
+diff --git a/server/modules/agent/tests/agent-run-registration.test.ts b/server/modules/agent/tests/agent-run-registration.test.ts
+index 2e4b4095..d89dc549 100644
+--- a/server/modules/agent/tests/agent-run-registration.test.ts
++++ b/server/modules/agent/tests/agent-run-registration.test.ts
+@@ -335,6 +335,11 @@ test('a non-streaming run answers with the assistant\'s replies, its token usage
+         kind: 'status', text: 'token_budget', provider: 'claude', sessionId: 'native-7',
+         tokenBudget: { used: 130, total: 160_000, inputTokens: 100, outputTokens: 30, cacheReadTokens: 60, cacheCreationTokens: 10, cacheTokens: 70, breakdown: { input: 100, output: 30 } },
+       }));
++      // ACP continuations can emit a later context snapshot. It is not a bill.
++      writer.send(createNormalizedMessage({
++        kind: 'status', text: 'token_budget', provider: 'claude', sessionId: 'native-7',
++        tokenBudget: { used: 4096, total: 1_048_576 },
++      }));
+       writer.send(createNormalizedMessage({ kind: 'complete', provider: 'claude', sessionId: 'native-7', exitCode: 0 }));
+     });
+     await withAgentServer(dependencies, async (baseUrl) => {
+diff --git a/server/modules/database/migrations.ts b/server/modules/database/migrations.ts
+index 785a7194..bf30367b 100644
+--- a/server/modules/database/migrations.ts
++++ b/server/modules/database/migrations.ts
+@@ -507,6 +507,34 @@ const addProviderModelEffortColumns = (db: Database): void => {
+   addColumnToTableIfNotExists(db, 'provider_models', columnNames, 'effort_default', 'TEXT DEFAULT NULL');
+ };
+ 
++/** Expands the legacy provider CHECK without losing custom models or effort metadata. */
++const addAntigravityToProviderModels = (db: Database): void => {
++  const table = db.prepare(`
++    SELECT sql FROM sqlite_master
++    WHERE type = 'table' AND name = 'provider_models'
++  `).get() as { sql?: string } | undefined;
++  if (!table?.sql || table.sql.includes("'antigravity'")) return;
++
++  console.log('Running migration: Adding antigravity to provider_models provider constraint');
++  const migrate = db.transaction(() => {
++    db.exec('DROP INDEX IF EXISTS idx_provider_models_provider_order');
++    db.exec('ALTER TABLE provider_models RENAME TO provider_models_legacy');
++    db.exec(PROVIDER_MODELS_TABLE_SCHEMA_SQL);
++    db.exec(`
++      INSERT INTO provider_models (
++        id, provider, model_id, model_name, sort_order,
++        created_at, updated_at, effort_values, effort_default
++      )
++      SELECT
++        id, provider, model_id, model_name, sort_order,
++        created_at, updated_at, effort_values, effort_default
++      FROM provider_models_legacy
++    `);
++    db.exec('DROP TABLE provider_models_legacy');
++  });
++  migrate();
++};
++
+ const ensureProjectsForSessionPaths = (db: Database): void => {
+   if (!tableExists(db, 'sessions')) {
+     return;
+@@ -550,11 +578,12 @@ export const runMigrations = (db: Database) => {
+     db.exec('CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_user_channel ON notification_channel_endpoints(user_id, channel)');
+     db.exec('CREATE INDEX IF NOT EXISTS idx_notification_channel_endpoints_enabled ON notification_channel_endpoints(enabled)');
+     db.exec(PROVIDER_MODELS_TABLE_SCHEMA_SQL);
++    addProviderModelEffortColumns(db);
++    addAntigravityToProviderModels(db);
+     db.exec(`
+       CREATE INDEX IF NOT EXISTS idx_provider_models_provider_order
+       ON provider_models(provider, sort_order, id)
+     `);
+-    addProviderModelEffortColumns(db);
+     db.exec(USER_PREFERENCES_TABLE_SCHEMA_SQL);
+     db.exec(SESSION_DRAFTS_TABLE_SCHEMA_SQL);
+     db.exec(SUPERSEDED_PROVIDER_SESSIONS_TABLE_SCHEMA_SQL);
+diff --git a/server/modules/database/tests/provider-models.db.integration.test.ts b/server/modules/database/tests/provider-models.db.integration.test.ts
+index 2a2039e9..68eb4ce1 100644
+--- a/server/modules/database/tests/provider-models.db.integration.test.ts
++++ b/server/modules/database/tests/provider-models.db.integration.test.ts
+@@ -223,9 +223,18 @@ test('migrations add effort columns to an existing provider model table and keep
+     assert.equal(legacy?.modelId, 'legacy-model');
+     assert.equal(legacy?.effort, null);
+ 
++    const antigravity = providerModelsDb.createCustomProviderModel('antigravity', {
++      id: 'gemini-custom',
++      model: 'Gemini Custom',
++      effort: { values: ['low', 'high'], default: 'high' },
++    });
++    assert.equal(antigravity.provider, 'antigravity');
++    assert.deepEqual(antigravity.effort, { values: ['low', 'high'], default: 'high' });
++
+     // Running the migrations again is a no-op.
+     runMigrations(getConnection());
+     assert.equal(providerModelsDb.listCustomProviderModels('codex')[0]?.effort, null);
++    assert.equal(providerModelsDb.listCustomProviderModels('antigravity')[0]?.modelId, 'gemini-custom');
+   } finally {
+     closeConnection();
+     if (previousDatabasePath === undefined) {
+diff --git a/server/modules/providers/acp/acp-runtime.ts b/server/modules/providers/acp/acp-runtime.ts
+index 60a122c4..6a8a9a42 100644
+--- a/server/modules/providers/acp/acp-runtime.ts
++++ b/server/modules/providers/acp/acp-runtime.ts
+@@ -2,6 +2,8 @@
+  * Portions inspired by T3 Code's ACP provider (MIT).
+  * Copyright (c) 2025 Ping Labs, Inc.
+  */
++import type { ChildProcess } from 'node:child_process';
++import { randomUUID } from 'node:crypto';
+ import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
+ import os from 'node:os';
+ import path from 'node:path';
+@@ -27,12 +29,18 @@ export type AcpProviderPreset = {
+   args: string[];
+   minimumVersion?: string;
+   assertAvailable?(): Promise<void>;
+-  mapPermissionMode(mode: unknown): { modeId: string; autoApprove: boolean };
++  mapPermissionMode?(mode: unknown): { modeId: string; autoApprove: boolean };
+   mapConfigOptions?(model: unknown, effort: unknown): { model?: string; effort?: string };
++  spawnProcess?(command: string, args: string[], options: {
++    cwd: string;
++    env: NodeJS.ProcessEnv;
++    stdio: ['pipe', 'pipe', 'pipe'];
++  }): ChildProcess;
+   updateModels?(values: Array<{ value: string; label: string }>, selected?: string): void;
+ };
+ 
+ type Approval = {
++  runId: string;
+   requestId: string;
+   sessionId: string;
+   toolName: string;
+@@ -104,11 +112,12 @@ export function normalizeAcpUpdate(
+     }
+     case 'usage_update': {
+       const usage = record(update.usage);
+-      const used = Number(update.used ?? usage.used ?? usage.inputTokens ?? 0);
++      const used = Number(update.used ?? usage.used ?? 0);
+       const total = Number(update.size ?? usage.size ?? usage.contextWindow ?? 0);
+       return [createNormalizedMessage({
+         kind: 'status', text: 'token_budget',
+-        tokenBudget: { used, total, inputTokens: used, outputTokens: 0, breakdown: { input: used, output: 0 } },
++        // ACP usage_update is a context-window snapshot, not billable turn usage.
++        tokenBudget: { used, total },
+         sessionId, provider,
+       })];
+     }
+@@ -159,10 +168,11 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+       await preset.assertAvailable?.();
+       const cwd = String(options.cwd ?? options.projectPath ?? process.cwd());
+       const appSessionId = String(options.sessionId ?? '');
++      const runId = randomUUID();
+       const resumeSessionId = options.providerSessionId
+         ? String(options.providerSessionId)
+         : context.resolveProviderSessionId(options.sessionId as string | undefined) ?? '';
+-      const child = spawn(preset.command(), preset.args, {
++      const child = (preset.spawnProcess ?? spawn)(preset.command(), preset.args, {
+         cwd,
+         env: process.env,
+         stdio: ['pipe', 'pipe', 'pipe'],
+@@ -171,6 +181,8 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+       child.stderr?.on('data', () => undefined);
+       const client = new AcpJsonRpcClient(child);
+       let aborted = false;
++      let failed = false;
++      let processExitError: Error | null = null;
+       const active: ActiveRun = {
+         client,
+         providerSessionId: null,
+@@ -188,6 +200,12 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+       let continuationReplyEnded = false;
+       let settleWake: (() => void) | null = null;
+ 
++      client.on('exit', (code: number | null, signal: NodeJS.Signals | null) => {
++        if (aborted) return;
++        processExitError = new Error(`ACP process exited (${code ?? signal ?? 'unknown'})`);
++        settleWake?.();
++      });
++
+       const send = async (message: NormalizedMessage) => {
+         writer.send(message);
+         if (active.providerSessionId) await appendTranscript(active.providerSessionId, message);
+@@ -198,7 +216,7 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+         const optionsList = Array.isArray(params.options) ? params.options.map(record) : [];
+         const allow = optionsList.find((entry) => entry.kind === 'allow_once' || entry.optionId === 'allow');
+         const deny = optionsList.find((entry) => entry.kind === 'reject_once' || entry.optionId === 'deny');
+-        const mode = preset.mapPermissionMode(options.permissionMode);
++        const mode = preset.mapPermissionMode?.(options.permissionMode) ?? { modeId: 'default', autoApprove: false };
+         const select = (allowed: boolean) => {
+           const selected = allowed ? allow : deny;
+           client.respond(message.id!, selected?.optionId
+@@ -209,9 +227,10 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+           select(true);
+           return;
+         }
+-        const requestId = String(params.requestId ?? message.id);
++        const requestId = `${provider}:${appSessionId || sessionId}:${String(params.requestId ?? message.id)}:${randomUUID()}`;
+         const toolCall = record(params.toolCall);
+         const approval: Approval = {
++          runId,
+           requestId,
+           sessionId: appSessionId || sessionId,
+           toolName: String(toolCall.title ?? toolCall.kind ?? params.toolName ?? 'ACP tool'),
+@@ -303,14 +322,18 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+           kind: 'text', role: 'user', content: command, sessionId, provider,
+         }));
+ 
+-        const mapped = preset.mapPermissionMode(options.permissionMode);
+-        await client.call('session/set_mode', { sessionId, modeId: mapped.modeId }, 30_000);
++        const mapped = preset.mapPermissionMode?.(options.permissionMode);
++        const availableModeIds = new Set(setup.modes?.availableModes?.flatMap((mode) => mode.id ? [mode.id] : []) ?? []);
++        if (mapped && availableModeIds.has(mapped.modeId)) {
++          await client.call('session/set_mode', { sessionId, modeId: mapped.modeId }, 30_000);
++        }
+         const config = preset.mapConfigOptions?.(options.model, options.effort) ?? {
+           model: options.model === 'default' ? undefined : options.model as string | undefined,
+           effort: options.effort === 'default' ? undefined : options.effort as string | undefined,
+         };
+-        await setConfigOption(client, sessionId, 'model', config.model);
+-        await setConfigOption(client, sessionId, 'thought_level', config.effort);
++        const availableConfigIds = new Set(setup.configOptions?.flatMap((option) => option.id ? [option.id] : []) ?? []);
++        await setConfigOption(client, sessionId, availableConfigIds, 'model', config.model);
++        await setConfigOption(client, sessionId, availableConfigIds, 'thought_level', config.effort);
+         const result = record(await client.call('session/prompt', {
+           sessionId, prompt: [{ type: 'text', text: command }],
+         }, 30 * 60 * 1000));
+@@ -336,11 +359,13 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+           await waitForPostSettleContinuation(
+             () => pendingTools.size === 0 && continuationReplyEnded,
+             (wake) => { settleWake = wake; },
++            () => processExitError,
+           );
+         }
+         streamStarted = true;
+         writer.send(createNormalizedMessage({ kind: 'stream_end', sessionId: appSessionId || sessionId, provider }));
+       } catch (error) {
++        failed = true;
+         if (!aborted) {
+           await send(createNormalizedMessage({
+             kind: 'error', content: errorMessage(error), sessionId: appSessionId || sessionId, provider,
+@@ -352,12 +377,12 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+         activeRuns.delete(appSessionId);
+         if (sessionId) activeRuns.delete(sessionId);
+         for (const [id, approval] of pendingApprovals) {
+-          if (approval.sessionId === appSessionId || approval.sessionId === sessionId) pendingApprovals.delete(id);
++          if (approval.runId === runId) pendingApprovals.delete(id);
+         }
+         client.close();
+         if (!child.killed) child.kill();
+         if (!aborted) writer.send(createCompleteMessage({
+-          provider, sessionId: appSessionId || sessionId, exitCode: 0,
++          provider, sessionId: appSessionId || sessionId, exitCode: failed ? 1 : 0,
+         }));
+         if (!streamStarted) writer.send(createNormalizedMessage({
+           kind: 'stream_end', sessionId: appSessionId || sessionId, provider,
+@@ -374,8 +399,14 @@ export function createAcpRuntime(preset: AcpProviderPreset): IProviderRuntime {
+   return runtime;
+ }
+ 
+-async function setConfigOption(client: AcpJsonRpcClient, sessionId: string, configId: string, value: unknown): Promise<void> {
+-  if (typeof value !== 'string' || !value.trim()) return;
++async function setConfigOption(
++  client: AcpJsonRpcClient,
++  sessionId: string,
++  availableConfigIds: ReadonlySet<string>,
++  configId: string,
++  value: unknown,
++): Promise<void> {
++  if (!availableConfigIds.has(configId) || typeof value !== 'string' || !value.trim()) return;
+   await client.call('session/set_config_option', { sessionId, configId, value }, 30_000);
+ }
+ 
+@@ -397,14 +428,22 @@ async function appendTranscript(sessionId: string, message: NormalizedMessage):
+   await appendFile(filePath, `${JSON.stringify(message)}\n`, 'utf8');
+ }
+ 
+-async function waitForPostSettleContinuation(done: () => boolean, register: (wake: () => void) => void): Promise<void> {
++async function waitForPostSettleContinuation(
++  done: () => boolean,
++  register: (wake: () => void) => void,
++  getError: () => Error | null,
++): Promise<void> {
+   const deadline = Date.now() + POST_SETTLE_TIMEOUT_MS;
+   while (!done() && Date.now() < deadline) {
++    const beforeWaitError = getError();
++    if (beforeWaitError) throw beforeWaitError;
+     await new Promise<void>((resolve) => {
+       const timer = setTimeout(resolve, Math.min(30_000, deadline - Date.now()));
+       timer.unref?.();
+       register(() => { clearTimeout(timer); resolve(); });
+     });
++    const afterWaitError = getError();
++    if (afterWaitError) throw afterWaitError;
+   }
+ }
+ 
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index 63562160..43f54432 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict';
+ import { EventEmitter } from 'node:events';
+-import { readFile } from 'node:fs/promises';
++import { readFile, rm } from 'node:fs/promises';
+ import { PassThrough } from 'node:stream';
+ import test from 'node:test';
+ import { fileURLToPath } from 'node:url';
+@@ -8,8 +8,14 @@ import { fileURLToPath } from 'node:url';
+ import type { ChildProcess } from 'node:child_process';
+ 
+ import { AcpJsonRpcClient } from '@/modules/providers/acp/acp-json-rpc.client.js';
+-import { normalizeAcpUpdate } from '@/modules/providers/acp/acp-runtime.js';
++import {
++  acpTranscript,
++  createAcpRuntime,
++  normalizeAcpUpdate,
++  type AcpProviderPreset,
++} from '@/modules/providers/acp/acp-runtime.js';
+ import { antigravityPreset } from '@/modules/providers/list/antigravity/antigravity-preset.js';
++import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/types.js';
+ 
+ const FIXTURE = fileURLToPath(new URL('./fixtures/antigravity-acp.ndjson', import.meta.url));
+ 
+@@ -23,6 +29,62 @@ function fakeChild() {
+   return child;
+ }
+ 
++type RpcFrame = {
++  id?: string | number;
++  method?: string;
++  params?: unknown;
++  result?: unknown;
++};
++
++function scriptedChild(onFrame: (frame: RpcFrame, control: {
++  send(frame: RpcFrame): void;
++  exit(code: number | null, signal?: NodeJS.Signals | null): void;
++}) => void) {
++  const child = fakeChild();
++  let killed = false;
++  const send = (frame: RpcFrame) => (child.stdout as PassThrough).write(`${JSON.stringify({ jsonrpc: '2.0', ...frame })}\n`);
++  const exit = (code: number | null, signal: NodeJS.Signals | null = null) => {
++    if (killed) return;
++    killed = true;
++    child.emit('exit', code, signal);
++  };
++  Object.defineProperty(child, 'killed', { get: () => killed });
++  Object.assign(child, { kill: () => { exit(0); return true; } });
++  let input = '';
++  child.stdin!.on('data', (chunk) => {
++    input += String(chunk);
++    while (input.includes('\n')) {
++      const newline = input.indexOf('\n');
++      const line = input.slice(0, newline);
++      input = input.slice(newline + 1);
++      if (line) onFrame(JSON.parse(line) as RpcFrame, { send, exit });
++    }
++  });
++  return { child, send, exit };
++}
++
++const runtimeContext = {
++  resolveProviderSessionId: () => null,
++  resolveResumeModel: async () => undefined,
++  getProviderModels: async () => ({ OPTIONS: [], DEFAULT: 'default' }),
++  normalizeMessage: () => [],
++  isProviderInstalled: async () => true,
++} satisfies ProviderRuntimeContext;
++
++function collectingWriter() {
++  const messages: NormalizedMessage[] = [];
++  const writer: ProviderRuntimeWriter = { send: (message) => messages.push(message as NormalizedMessage) };
++  return { messages, writer };
++}
++
++const waitFor = async (condition: () => boolean): Promise<void> => {
++  for (let attempt = 0; attempt < 100; attempt += 1) {
++    if (condition()) return;
++    await new Promise((resolve) => setTimeout(resolve, 10));
++  }
++  throw new Error('Timed out waiting for ACP test condition');
++};
++
+ test('ACP JSON-RPC client correlates responses and exposes agent requests', async () => {
+   const child = fakeChild();
+   const client = new AcpJsonRpcClient(child);
+@@ -56,17 +118,14 @@ test('recorded Antigravity ACP frames normalize into CloudCLI events', async ()
+   assert.deepEqual(updates[4]?.tokenBudget, {
+     used: 4096,
+     total: 1048576,
+-    inputTokens: 4096,
+-    outputTokens: 0,
+-    breakdown: { input: 4096, output: 0 },
+   });
+ });
+ 
+ test('Antigravity permission modes map to ACP modes without a yolo mode', () => {
+-  assert.deepEqual(antigravityPreset.mapPermissionMode('default'), { modeId: 'default', autoApprove: false });
+-  assert.deepEqual(antigravityPreset.mapPermissionMode('acceptEdits'), { modeId: 'accept-edits', autoApprove: false });
+-  assert.deepEqual(antigravityPreset.mapPermissionMode('plan'), { modeId: 'plan', autoApprove: false });
+-  assert.deepEqual(antigravityPreset.mapPermissionMode('bypassPermissions'), { modeId: 'default', autoApprove: true });
++  assert.deepEqual(antigravityPreset.mapPermissionMode?.('default'), { modeId: 'default', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode?.('acceptEdits'), { modeId: 'accept-edits', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode?.('plan'), { modeId: 'plan', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode?.('bypassPermissions'), { modeId: 'default', autoApprove: true });
+   assert.deepEqual(antigravityPreset.mapConfigOptions?.('gemini-4-hydrogen-xhigh', undefined), {
+     model: 'gemini-4-hydrogen', effort: 'xhigh',
+   });
+@@ -74,3 +133,114 @@ test('Antigravity permission modes map to ACP modes without a yolo mode', () =>
+     model: 'gemini-4-hydrogen', effort: 'low',
+   });
+ });
++
++test('generic ACP runtime skips optional mode and config methods when the agent advertises neither', async () => {
++  const methods: string[] = [];
++  const sessionId = `minimal-${Date.now()}`;
++  const scripted = scriptedChild((frame, { send }) => {
++    if (!frame.method) return;
++    methods.push(frame.method);
++    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
++    if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId } });
++    if (frame.method === 'session/prompt') send({ id: frame.id, result: { stopReason: 'end_turn' } });
++  });
++  const preset: AcpProviderPreset = {
++    provider: 'antigravity', command: () => 'fake-acp', args: [],
++    spawnProcess: () => scripted.child,
++  };
++  const { messages, writer } = collectingWriter();
++  try {
++    await createAcpRuntime(preset).run('hello', { sessionId: 'app-minimal', cwd: process.cwd() }, writer, runtimeContext);
++    assert.deepEqual(methods, ['initialize', 'session/new', 'session/prompt']);
++    assert.equal(messages.find((message) => message.kind === 'complete')?.exitCode, 0);
++  } finally {
++    await rm(acpTranscript.path(sessionId), { force: true });
++  }
++});
++
++test('ACP process exit interrupts post-settle continuation and completes with failure', async () => {
++  const sessionId = `exit-${Date.now()}`;
++  const scripted = scriptedChild((frame, { send, exit }) => {
++    if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
++    if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId } });
++    if (frame.method === 'session/prompt') {
++      send({ method: 'session/update', params: { sessionId, update: {
++        sessionUpdate: 'tool_call', toolCallId: 'background-1', title: 'Background command', status: 'in_progress',
++      } } });
++      send({ id: frame.id, result: { stopReason: 'end_turn', usage: { inputTokens: 10, outputTokens: 2 } } });
++      setImmediate(() => exit(17));
++    }
++  });
++  const preset: AcpProviderPreset = {
++    provider: 'antigravity', command: () => 'fake-acp', args: [],
++    spawnProcess: () => scripted.child,
++  };
++  const { messages, writer } = collectingWriter();
++  try {
++    await assert.rejects(
++      createAcpRuntime(preset).run('wait', { sessionId: 'app-exit', cwd: process.cwd() }, writer, runtimeContext),
++      /ACP process exited \(17\)/,
++    );
++    assert.equal(messages.find((message) => message.kind === 'complete')?.exitCode, 1);
++  } finally {
++    await rm(acpTranscript.path(sessionId), { force: true });
++  }
++});
++
++test('concurrent ACP sessions isolate permission requests that reuse the same RPC id', async () => {
++  const createPermissionAgent = (sessionId: string, selections: string[]) => {
++    let promptId: string | number | undefined;
++    return scriptedChild((frame, { send }) => {
++      if (frame.method === 'initialize') send({ id: frame.id, result: { protocolVersion: 1 } });
++      if (frame.method === 'session/new') send({ id: frame.id, result: { sessionId } });
++      if (frame.method === 'session/prompt') {
++        promptId = frame.id;
++        send({ id: 8, method: 'session/request_permission', params: {
++          sessionId,
++          toolCall: { toolCallId: 'tool-1', title: 'Run command' },
++          options: [
++            { optionId: 'allow', kind: 'allow_once' },
++            { optionId: 'deny', kind: 'reject_once' },
++          ],
++        } });
++      }
++      if (frame.id === 8 && frame.result) {
++        const result = frame.result as { outcome?: { optionId?: string } };
++        selections.push(result.outcome?.optionId ?? 'cancelled');
++        send({ id: promptId, result: { stopReason: 'end_turn' } });
++      }
++    });
++  };
++
++  const selectedOne: string[] = [];
++  const selectedTwo: string[] = [];
++  const firstAgent = createPermissionAgent('permission-one', selectedOne);
++  const secondAgent = createPermissionAgent('permission-two', selectedTwo);
++  const firstRuntime = createAcpRuntime({
++    provider: 'antigravity', command: () => 'fake-one', args: [], spawnProcess: () => firstAgent.child,
++  });
++  const secondRuntime = createAcpRuntime({
++    provider: 'antigravity', command: () => 'fake-two', args: [], spawnProcess: () => secondAgent.child,
++  });
++  const first = collectingWriter();
++  const second = collectingWriter();
++  const firstRun = firstRuntime.run('one', { sessionId: 'app-one', cwd: process.cwd() }, first.writer, runtimeContext);
++  const secondRun = secondRuntime.run('two', { sessionId: 'app-two', cwd: process.cwd() }, second.writer, runtimeContext);
++  try {
++    await waitFor(() => first.messages.some((message) => message.kind === 'permission_request')
++      && second.messages.some((message) => message.kind === 'permission_request'));
++    const firstRequestId = first.messages.find((message) => message.kind === 'permission_request')!.requestId!;
++    const secondRequestId = second.messages.find((message) => message.kind === 'permission_request')!.requestId!;
++    assert.notEqual(firstRequestId, secondRequestId);
++    firstRuntime.permissions!.resolve(firstRequestId, { allow: true });
++    secondRuntime.permissions!.resolve(secondRequestId, { allow: false });
++    await Promise.all([firstRun, secondRun]);
++    assert.deepEqual(selectedOne, ['allow']);
++    assert.deepEqual(selectedTwo, ['deny']);
++  } finally {
++    await Promise.all([
++      rm(acpTranscript.path('permission-one'), { force: true }),
++      rm(acpTranscript.path('permission-two'), { force: true }),
++    ]);
++  }
++});
+-- 
+2.53.0
+

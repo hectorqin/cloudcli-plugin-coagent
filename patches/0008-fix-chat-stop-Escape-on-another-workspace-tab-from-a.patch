@@ -1,0 +1,135 @@
+From e80ca9eda758c12bc57ea6c053e6fa62024daa39 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 03:57:39 +0000
+Subject: [PATCH 8/12] fix(chat): stop Escape on another workspace tab from aborting
+ the hidden chat's turn
+
+The chat stays mounted, hidden, while Shell, Files, Git or a plugin tab is
+shown, and its abort-on-Escape listener stayed attached to the document.
+An Escape pressed on one of those tabs therefore stopped a turn the user
+could not see, for example a long-running agent waiting on its workers.
+Unless focus was in a text field, the listener also called
+preventDefault, so the key never reached the tab it was meant for (the
+terminal, for instance).
+
+The listener is now attached only while the chat is the visible tab.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/modules/chat/ChatInterface.tsx            |  1 +
+ .../chat/hooks/useEscapeToAbortSession.ts     | 15 +++++++---
+ .../chat/tests/escapeToAbortSession.test.tsx  | 28 +++++++++++++++++--
+ 3 files changed, 37 insertions(+), 7 deletions(-)
+
+diff --git a/src/modules/chat/ChatInterface.tsx b/src/modules/chat/ChatInterface.tsx
+index 7e04bf12..f1155cc4 100644
+--- a/src/modules/chat/ChatInterface.tsx
++++ b/src/modules/chat/ChatInterface.tsx
+@@ -394,6 +394,7 @@ function ChatInterface({
+ 
+   useEscapeToAbortSession({
+     canAbortSession,
++    isActive,
+     onAbortSession: handleAbortSession,
+     composerRef: textareaRef,
+   });
+diff --git a/src/modules/chat/hooks/useEscapeToAbortSession.ts b/src/modules/chat/hooks/useEscapeToAbortSession.ts
+index 3abaaa1f..df6650ec 100644
+--- a/src/modules/chat/hooks/useEscapeToAbortSession.ts
++++ b/src/modules/chat/hooks/useEscapeToAbortSession.ts
+@@ -45,14 +45,20 @@ function isEscapeOwnedElsewhere(event: KeyboardEvent, composer: HTMLTextAreaElem
+ type UseEscapeToAbortSessionArgs = {
+   /** The listener is only attached while there is a running turn to stop. */
+   canAbortSession: boolean;
++  /**
++   * Whether the chat is the visible workspace tab. The chat stays mounted while
++   * Shell, Files, Git or a plugin tab is shown, and an Escape pressed there
++   * belongs to that tab, not to a turn the user cannot see.
++   */
++  isActive: boolean;
+   onAbortSession: () => void;
+   /** The chat composer, the one text field where Escape stops the turn. */
+   composerRef: RefObject<HTMLTextAreaElement>;
+ };
+ 
+ /**
+- * Lets Escape stop the running turn from anywhere in the page, except where
+- * Escape already means something else.
++ * Lets Escape stop the running turn from anywhere in the page while the chat
++ * tab is shown, except where Escape already means something else.
+  *
+  * The listener runs in the document's capture phase, ahead of every handler on
+  * the focused element, so a rename input calling `stopPropagation` cannot
+@@ -62,11 +68,12 @@ type UseEscapeToAbortSessionArgs = {
+  */
+ export function useEscapeToAbortSession({
+   canAbortSession,
++  isActive,
+   onAbortSession,
+   composerRef,
+ }: UseEscapeToAbortSessionArgs) {
+   useEffect(() => {
+-    if (!canAbortSession) {
++    if (!canAbortSession || !isActive) {
+       return;
+     }
+ 
+@@ -86,5 +93,5 @@ export function useEscapeToAbortSession({
+     return () => {
+       document.removeEventListener('keydown', handleGlobalEscape, { capture: true });
+     };
+-  }, [canAbortSession, onAbortSession, composerRef]);
++  }, [canAbortSession, isActive, onAbortSession, composerRef]);
+ }
+diff --git a/src/modules/chat/tests/escapeToAbortSession.test.tsx b/src/modules/chat/tests/escapeToAbortSession.test.tsx
+index 9cf96209..ec7563c3 100644
+--- a/src/modules/chat/tests/escapeToAbortSession.test.tsx
++++ b/src/modules/chat/tests/escapeToAbortSession.test.tsx
+@@ -23,12 +23,14 @@ function appendElement<K extends keyof HTMLElementTagNameMap>(
+   return element;
+ }
+ 
+-function renderEscapeToAbort({ canAbortSession = true } = {}) {
++function renderEscapeToAbort({ canAbortSession = true, isActive = true } = {}) {
+   const composer = appendElement('textarea');
+   const composerRef: RefObject<HTMLTextAreaElement> = { current: composer };
+   const onAbortSession = vi.fn();
+-  renderHook(() => useEscapeToAbortSession({ canAbortSession, onAbortSession, composerRef }));
+-  return { composer, onAbortSession };
++  const hook = renderHook((props: { isActive: boolean }) =>
++    useEscapeToAbortSession({ canAbortSession, isActive: props.isActive, onAbortSession, composerRef }),
++  { initialProps: { isActive } });
++  return { composer, onAbortSession, rerender: hook.rerender };
+ }
+ 
+ afterEach(() => {
+@@ -36,6 +38,26 @@ afterEach(() => {
+ });
+ 
+ describe('Escape to stop the running turn', () => {
++  // The chat stays mounted, hidden, while another workspace tab (Shell, Files,
++  // Git, a plugin) is shown. Escape pressed there belongs to that tab: it must
++  // not stop a turn the user cannot even see, such as an orchestrator waiting
++  // on its workers.
++  it('leaves the turn running while the chat tab is hidden', () => {
++    const { onAbortSession, rerender } = renderEscapeToAbort({ isActive: false });
++    // e.g. the page itself right after switching tabs, or a terminal pane.
++    const otherTabPane = appendElement('div', { tabindex: '0' });
++
++    // fireEvent returns false when a listener called preventDefault: the key
++    // must reach the other tab untouched, not just leave the turn running.
++    expect(fireEvent.keyDown(document.body, { key: 'Escape' })).toBe(true);
++    expect(fireEvent.keyDown(otherTabPane, { key: 'Escape' })).toBe(true);
++    expect(onAbortSession).not.toHaveBeenCalled();
++
++    rerender({ isActive: true });
++    fireEvent.keyDown(document.body, { key: 'Escape' });
++    expect(onAbortSession).toHaveBeenCalledTimes(1);
++  });
++
+   it('stops the turn from the composer and from the page itself', () => {
+     const { composer, onAbortSession } = renderEscapeToAbort();
+ 
+-- 
+2.53.0
+

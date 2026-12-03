@@ -1,7 +1,7 @@
 # Antigravity CLI（agy）作为 CoAgent worker — 设计
 
 > 状态：设计已定（2026-11-27 grilling，2026-12-02 spike 后修订）；CoAgent 侧已实现，fork patch A 已完成并通过审查，e2e 待做。
-> 前置：CloudCLI fork（当前 `1.37.11-coagent.7`）；agy ≥ 1.5.12（spike 用 1.5.21）。
+> 前置：CloudCLI fork `1.37.11-coagent.8`（含 patch A，见 `patches/0009`–`0012`）；agy ≥ 1.5.12（spike 用 1.5.21）。
 > 参考实现：T3 Code `packages/provider-acp` 与 Antigravity 适配器（MIT，移植须保留版权声明）。
 
 ## 1. 范围
@@ -76,7 +76,7 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 ## 8. 实施顺序
 
 1. ~~Spike~~（2026-12-02 完成）
-2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过，尚未装入安装分支）。
+2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过；安装分支 `coagent/v1.37.11-coagent.8`，worktree `/data/projects/cloudcli-fork-c8`）。
 3. ~~CoAgent 侧~~（2026-12-02，run `r-f3b418`，合并为 `381779d`）。额度错误分类仍待 e2e 采集。
 4. e2e：Claude lead → agy coder → Codex reviewer → merge。
 5. patch A 提交上游 PR（在 e2e 通过之后）。

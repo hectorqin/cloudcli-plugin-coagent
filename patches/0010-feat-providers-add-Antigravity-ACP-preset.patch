@@ -1,0 +1,817 @@
+From 076e89d569cbd130f36ca0161e876563c901b17b Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 2 Dec 2026 12:00:33 +0000
+Subject: [PATCH 10/12] feat(providers): add Antigravity ACP preset
+
+---
+ server/index.ts                               |  2 +
+ server/modules/agent/agent.module.ts          |  2 +-
+ server/modules/agent/agent.routes.ts          | 26 +++++--
+ .../modules/agent/tests/agent.routes.test.ts  | 28 +++++++
+ server/modules/database/schema.ts             |  2 +-
+ .../antigravity/antigravity-auth.provider.ts  | 31 ++++++++
+ .../antigravity/antigravity-mcp.provider.ts   | 41 ++++++++++
+ .../antigravity/antigravity-model-cache.ts    | 19 +++++
+ .../antigravity-models.provider.ts            | 14 ++++
+ .../list/antigravity/antigravity-preset.ts    | 59 ++++++++++++++
+ ...tigravity-session-synchronizer.provider.ts |  7 ++
+ .../antigravity-sessions.provider.ts          | 66 ++++++++++++++++
+ .../antigravity-skills.provider.ts            | 18 +++++
+ .../list/antigravity/antigravity.provider.ts  | 21 +++++
+ server/modules/providers/provider.registry.ts |  2 +
+ .../services/provider-capabilities.service.ts | 17 +++++
+ .../services/provider-cli.service.ts          |  1 +
+ .../services/session-synchronizer.service.ts  |  1 +
+ .../providers/tests/acp-provider.test.ts      | 76 +++++++++++++++++++
+ .../tests/fixtures/antigravity-acp.ndjson     |  8 ++
+ server/modules/providers/tests/mcp.test.ts    |  5 +-
+ .../provider-capabilities.service.test.ts     |  3 +
+ .../tests/provider-models.service.test.ts     |  1 +
+ .../tests/provider-runtime.service.test.ts    |  1 +
+ server/shared/types.ts                        |  2 +-
+ 25 files changed, 443 insertions(+), 10 deletions(-)
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-auth.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-model-cache.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-models.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-preset.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity-skills.provider.ts
+ create mode 100644 server/modules/providers/list/antigravity/antigravity.provider.ts
+ create mode 100644 server/modules/providers/tests/acp-provider.test.ts
+ create mode 100644 server/modules/providers/tests/fixtures/antigravity-acp.ndjson
+
+diff --git a/server/index.ts b/server/index.ts
+index 63e767e3..7d88f890 100644
+--- a/server/index.ts
++++ b/server/index.ts
+@@ -88,6 +88,7 @@ const queryClaude = providerRuntimeService.getRunner('claude');
+ const queryCursor = providerRuntimeService.getRunner('cursor');
+ const queryCodex = providerRuntimeService.getRunner('codex');
+ const queryOpenCode = providerRuntimeService.getRunner('opencode');
++const queryAntigravity = providerRuntimeService.getRunner('antigravity');
+ const gitRoutes = createGitModule({
+     queryClaude,
+     queryCursor,
+@@ -97,6 +98,7 @@ const agentRoutes = createAgentModule({
+     queryCursor,
+     queryCodex,
+     queryOpenCode,
++    queryAntigravity,
+ });
+ 
+ // Single WebSocket server that handles chat, shell, and plugin proxy paths.
+diff --git a/server/modules/agent/agent.module.ts b/server/modules/agent/agent.module.ts
+index 61a848f0..82f398e3 100644
+--- a/server/modules/agent/agent.module.ts
++++ b/server/modules/agent/agent.module.ts
+@@ -21,7 +21,7 @@ import { createAgentRouter } from './agent.routes.js';
+ 
+ type AgentExternalDependencies = Pick<
+   Parameters<typeof createAgentRouter>[0],
+-  'queryClaude' | 'queryCursor' | 'queryCodex' | 'queryOpenCode'
++  'queryClaude' | 'queryCursor' | 'queryCodex' | 'queryOpenCode' | 'queryAntigravity'
+ >;
+ 
+ /**
+diff --git a/server/modules/agent/agent.routes.ts b/server/modules/agent/agent.routes.ts
+index 8916160b..af60a35c 100644
+--- a/server/modules/agent/agent.routes.ts
++++ b/server/modules/agent/agent.routes.ts
+@@ -8,7 +8,7 @@ import type { ProviderRunFunction } from '@/shared/types.js';
+ import { normalizeProjectPath } from '../../shared/utils.js';
+ 
+ /** The providers an Agent API run can start: the ones with a runtime and a model catalog. */
+-const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode'];
++const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode', 'antigravity'];
+ 
+ /**
+  * Permission modes an Agent API caller may ask for, per provider. The first entry is what a request that names
+@@ -20,13 +20,15 @@ const AGENT_RUN_PROVIDERS = ['claude', 'cursor', 'codex', 'opencode'];
+  *     offered: the Codex runtime cannot surface approval requests (see mapPermissionModeToCodexOptions), so a
+  *     request for approval could never be answered;
+  *   - opencode: `default` asks in the session's tab;
+- *   - cursor: its CLI cannot ask, so bypass is the only mode.
++ *   - cursor: its CLI cannot ask, so bypass is the only mode;
++ *   - antigravity: ACP modes are default/accept-edits/plan; bypass runs default and auto-allows requests.
+  */
+ export const AGENT_PERMISSION_MODES: Readonly<Record<string, readonly string[]>> = {
+   claude: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
+   codex: ['bypassPermissions', 'acceptEdits'],
+   opencode: ['bypassPermissions', 'default'],
+   cursor: ['bypassPermissions'],
++  antigravity: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
+ };
+ 
+ /** What the route reads off a session row it continues: the row, not the request, says which provider and project a session belongs to. */
+@@ -67,6 +69,7 @@ type AgentRouterDependencies = {
+   queryCursor: ProviderRunFunction;
+   queryCodex: ProviderRunFunction;
+   queryOpenCode: ProviderRunFunction;
++  queryAntigravity?: ProviderRunFunction;
+   GithubClient: typeof import('@octokit/rest').Octokit;
+ };
+ 
+@@ -91,6 +94,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+   const spawnCursor = dependencies.queryCursor;
+   const queryCodex = dependencies.queryCodex;
+   const spawnOpenCode = dependencies.queryOpenCode;
++  const spawnAntigravity = dependencies.queryAntigravity;
+   const Octokit = dependencies.GithubClient;
+   const router = express.Router();
+ 
+@@ -657,7 +661,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+    *                          - Source for auto-generated branch names (if createBranch=true and no branchName)
+    *                          - Fallback for PR title if no commits are made
+    *
+-   * @param {string} provider - (Optional) AI provider to use. Options: 'claude' | 'cursor' | 'codex' | 'opencode'
++   * @param {string} provider - (Optional) AI provider to use. Options: 'claude' | 'cursor' | 'codex' | 'opencode' | 'antigravity'
+    *                           Default: 'claude'
+    *
+    * @param {boolean} stream - (Optional) Enable Server-Sent Events (SSE) streaming for real-time updates.
+@@ -815,7 +819,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+    * Input Validations (400 Bad Request):
+    *   - Either githubUrl OR projectPath must be provided (not neither)
+    *   - message must be non-empty string
+-   *   - provider must be 'claude', 'cursor', 'codex', or 'opencode'
++   *   - provider must be 'claude', 'cursor', 'codex', 'opencode', or 'antigravity'
+    *   - createBranch/createPR requires githubUrl OR projectPath (not neither)
+    *   - branchName must pass Git naming rules (if provided)
+    *   - parentSessionId must name an existing session, and on a continued session the one it was
+@@ -985,7 +989,7 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+     }
+ 
+     if (requestedProvider !== null && !AGENT_RUN_PROVIDERS.includes(requestedProvider)) {
+-      return res.status(400).json({ error: 'provider must be "claude", "cursor", "codex", or "opencode"' });
++      return res.status(400).json({ error: 'provider must be "claude", "cursor", "codex", "opencode", or "antigravity"' });
+     }
+ 
+     // Validate GitHub branch/PR creation requirements
+@@ -1208,6 +1212,18 @@ export function createAgentRouter(dependencies: AgentRouterDependencies): expres
+           effort,
+           permissionMode
+         }, run.writer);
++      } else if (provider === 'antigravity') {
++        console.log('Starting Antigravity ACP session');
++
++        await spawnAntigravity(message.trim(), {
++          projectPath: finalProjectPath,
++          cwd: finalProjectPath,
++          sessionId: appSessionId,
++          providerSessionId: sessionRow?.provider_session_id ?? undefined,
++          model: model || providerModels?.DEFAULT,
++          effort,
++          permissionMode
++        }, run.writer);
+       }
+ 
+       // A tab can now abort the run (`chat.abort`), on which the runtime
+diff --git a/server/modules/agent/tests/agent.routes.test.ts b/server/modules/agent/tests/agent.routes.test.ts
+index 5f6f649e..39b613bb 100644
+--- a/server/modules/agent/tests/agent.routes.test.ts
++++ b/server/modules/agent/tests/agent.routes.test.ts
+@@ -51,6 +51,7 @@ function createDependencies(
+     queryCursor: unexpectedProviderCall as AgentDependencies['queryCursor'],
+     queryCodex: unexpectedProviderCall as AgentDependencies['queryCodex'],
+     queryOpenCode: unexpectedProviderCall as AgentDependencies['queryOpenCode'],
++    queryAntigravity: unexpectedProviderCall as AgentDependencies['queryAntigravity'],
+     GithubClient: class {} as unknown as AgentDependencies['GithubClient'],
+     ...overrides,
+   };
+@@ -251,6 +252,32 @@ test('Agent route starts opencode on the catalog default when the request names
+   assert.deepEqual(opencodeCalls.map((call) => call.model), ['opencode-catalog-default']);
+ });
+ 
++test('Agent route starts antigravity with ACP model, effort and permission options', async () => {
++  const calls: Array<Record<string, unknown>> = [];
++  await withAgentServer(createDependencies({
++    fileSystem: { access: async () => undefined } as unknown as AgentDependencies['fileSystem'],
++    models: {
++      getProviderModels: async () => ({ OPTIONS: [], DEFAULT: 'gemini-4-hydrogen-high' }),
++    } as unknown as AgentDependencies['models'],
++    queryAntigravity: (async (_prompt: string, options: Record<string, unknown>) => {
++      calls.push(options);
++    }) as AgentDependencies['queryAntigravity'],
++  }), async (baseUrl) => {
++    const response = await fetch(`${baseUrl}/api/agent`, {
++      method: 'POST',
++      headers: { 'content-type': 'application/json' },
++      body: JSON.stringify({
++        projectPath: '/home/test/project', message: 'Run', provider: 'antigravity',
++        effort: 'xhigh', permissionMode: 'plan', stream: false,
++      }),
++    });
++    assert.equal(response.status, 200);
++  });
++  assert.equal(calls[0]?.model, 'gemini-4-hydrogen-high');
++  assert.equal(calls[0]?.effort, 'xhigh');
++  assert.equal(calls[0]?.permissionMode, 'plan');
++});
++
+ test('Agent route starts codex on the catalog default when the request names no model', async () => {
+   const codexCalls: { model?: string }[] = [];
+ 
+@@ -508,6 +535,7 @@ test('Agent capabilities list the permission modes per provider behind the same
+     assert.deepEqual(body.permissionModes.cursor, ['bypassPermissions']);
+     assert.deepEqual(body.permissionModes.codex, ['bypassPermissions', 'acceptEdits']);
+     assert.ok(body.permissionModes.claude.includes('acceptEdits'));
++    assert.deepEqual(body.permissionModes.antigravity, ['bypassPermissions', 'default', 'acceptEdits', 'plan']);
+   });
+   await withAgentServer(createDependencies({ platformMode: false }), async (baseUrl) => {
+     assert.equal((await fetch(`${baseUrl}/api/agent/capabilities`)).status, 401);
+diff --git a/server/modules/database/schema.ts b/server/modules/database/schema.ts
+index 47bc70a0..4ca85457 100644
+--- a/server/modules/database/schema.ts
++++ b/server/modules/database/schema.ts
+@@ -192,7 +192,7 @@ CREATE TABLE IF NOT EXISTS app_config (
+ export const PROVIDER_MODELS_TABLE_SCHEMA_SQL = `
+ CREATE TABLE IF NOT EXISTS provider_models (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+-    provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode')),
++    provider TEXT NOT NULL CHECK (provider IN ('claude', 'cursor', 'codex', 'opencode', 'antigravity')),
+     model_id TEXT NOT NULL,
+     model_name TEXT NOT NULL,
+     sort_order INTEGER NOT NULL DEFAULT 0,
+diff --git a/server/modules/providers/list/antigravity/antigravity-auth.provider.ts b/server/modules/providers/list/antigravity/antigravity-auth.provider.ts
+new file mode 100644
+index 00000000..2b9c9e82
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-auth.provider.ts
+@@ -0,0 +1,31 @@
++import type { IProviderAuth } from '@/shared/interfaces.js';
++import type { CliVersionProbe, ProviderAuthStatus } from '@/shared/types.js';
++import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
++
++import {
++  ANTIGRAVITY_MINIMUM_VERSION,
++  hasAntigravityCredential,
++  resolveAntigravityBinary,
++} from './antigravity-preset.js';
++
++export class AntigravityProviderAuth implements IProviderAuth {
++  checkInstalled(): CliVersionProbe {
++    return probeCliVersion(resolveAntigravityBinary());
++  }
++
++  async getStatus(): Promise<ProviderAuthStatus> {
++    const { installed, exitCode, version: installedVersion } = this.checkInstalled();
++    const versionSupported = Boolean(installedVersion && !isNewerVersion(ANTIGRAVITY_MINIMUM_VERSION, installedVersion));
++    const authenticated = installed && exitCode === 0 && versionSupported && await hasAntigravityCredential();
++    return {
++      provider: 'antigravity', installed, installedVersion, authenticated,
++      email: null,
++      method: authenticated ? 'credentials_file' : null,
++      error: !installed
++        ? 'Antigravity CLI is not installed'
++        : !versionSupported
++          ? `Antigravity CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer is required`
++          : authenticated ? undefined : 'Not authenticated; run agy and sign in first',
++    };
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts b/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
+new file mode 100644
+index 00000000..ece96b13
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
+@@ -0,0 +1,41 @@
++import os from 'node:os';
++import path from 'node:path';
++
++import { McpProvider } from '@/modules/providers/shared/mcp/mcp.provider.js';
++import type { McpScope, ProviderMcpServer, UpsertProviderMcpServerInput } from '@/shared/types.js';
++import { AppError, readJsonConfig, readStringArray, readStringRecord, writeJsonConfig } from '@/shared/utils.js';
++
++const configPath = () => path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
++
++export class AntigravityMcpProvider extends McpProvider {
++  constructor() {
++    // agy's ACP handshake does not advertise HTTP MCP. Keep this preset stdio-only.
++    super('antigravity', ['user'], ['stdio']);
++  }
++
++  protected async readScopedServers(_scope: McpScope): Promise<Record<string, unknown>> {
++    const config = await readJsonConfig(configPath());
++    return config.mcpServers && typeof config.mcpServers === 'object' ? config.mcpServers as Record<string, unknown> : {};
++  }
++
++  protected async writeScopedServers(_scope: McpScope, _workspacePath: string, servers: Record<string, unknown>): Promise<void> {
++    const config = await readJsonConfig(configPath());
++    config.mcpServers = servers;
++    await writeJsonConfig(configPath(), config);
++  }
++
++  protected buildServerConfig(input: UpsertProviderMcpServerInput): Record<string, unknown> {
++    if (!input.command?.trim()) throw new AppError('command is required for stdio MCP servers.', { code: 'MCP_COMMAND_REQUIRED', statusCode: 400 });
++    return { command: input.command, args: input.args ?? [], env: input.env ?? {} };
++  }
++
++  protected normalizeServerConfig(scope: McpScope, name: string, rawConfig: unknown): ProviderMcpServer | null {
++    if (!rawConfig || typeof rawConfig !== 'object') return null;
++    const config = rawConfig as Record<string, unknown>;
++    if (typeof config.command !== 'string') return null;
++    return {
++      provider: 'antigravity', name, scope, transport: 'stdio', command: config.command,
++      args: readStringArray(config.args), env: readStringRecord(config.env),
++    };
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-model-cache.ts b/server/modules/providers/list/antigravity/antigravity-model-cache.ts
+new file mode 100644
+index 00000000..0ca6c529
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-model-cache.ts
+@@ -0,0 +1,19 @@
++import type { ProviderModelsDefinition } from '@/shared/types.js';
++
++let models: ProviderModelsDefinition = {
++  OPTIONS: [{ value: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (high)' }],
++  DEFAULT: 'gemini-4-hydrogen-high',
++};
++
++export const antigravityModelCache = {
++  get(): ProviderModelsDefinition {
++    return models;
++  },
++  update(values: Array<{ value: string; label: string }>, selected?: string): void {
++    if (values.length === 0) return;
++    models = {
++      OPTIONS: values,
++      DEFAULT: selected && values.some((entry) => entry.value === selected) ? selected : values[0]!.value,
++    };
++  },
++};
+diff --git a/server/modules/providers/list/antigravity/antigravity-models.provider.ts b/server/modules/providers/list/antigravity/antigravity-models.provider.ts
+new file mode 100644
+index 00000000..9608b829
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-models.provider.ts
+@@ -0,0 +1,14 @@
++import type { IProviderModels } from '@/shared/interfaces.js';
++import type { ProviderCurrentActiveModel, ProviderModelsDefinition } from '@/shared/types.js';
++
++import { antigravityModelCache } from './antigravity-model-cache.js';
++
++export class AntigravityProviderModels implements IProviderModels {
++  async getSupportedModels(): Promise<ProviderModelsDefinition> {
++    return antigravityModelCache.get();
++  }
++
++  async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {
++    return { model: antigravityModelCache.get().DEFAULT };
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-preset.ts b/server/modules/providers/list/antigravity/antigravity-preset.ts
+new file mode 100644
+index 00000000..e372ef32
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-preset.ts
+@@ -0,0 +1,59 @@
++import { access } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++
++import type { AcpProviderPreset } from '@/modules/providers/acp/acp-runtime.js';
++import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
++
++import { antigravityModelCache } from './antigravity-model-cache.js';
++
++export const ANTIGRAVITY_MINIMUM_VERSION = '1.5.12';
++
++export const resolveAntigravityBinary = (): string =>
++  process.env.ANTIGRAVITY_BINARY_PATH?.trim() || process.env.AGY_BINARY_PATH?.trim() || 'agy';
++
++export async function hasAntigravityCredential(): Promise<boolean> {
++  try {
++    await access(path.join(os.homedir(), '.gemini', 'antigravity-cli', 'antigravity-oauth-token'));
++    return true;
++  } catch {
++    return false;
++  }
++}
++
++export function assertAntigravityVersion(): void {
++  const probe = probeCliVersion(resolveAntigravityBinary());
++  if (!probe.installed || probe.exitCode !== 0 || !probe.version) {
++    throw new Error('Antigravity CLI (agy) is not installed or did not report a version');
++  }
++  if (isNewerVersion(ANTIGRAVITY_MINIMUM_VERSION, probe.version)) {
++    throw new Error(`Antigravity CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer is required (found ${probe.version})`);
++  }
++}
++
++export const antigravityPreset: AcpProviderPreset = {
++  provider: 'antigravity',
++  command: resolveAntigravityBinary,
++  args: ['acp'],
++  minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
++  updateModels: antigravityModelCache.update,
++  async assertAvailable() {
++    assertAntigravityVersion();
++    // OAuth presence is reported by the auth endpoint, but absence must not
++    // prevent API-key/agent-platform auth methods negotiated by initialize.
++  },
++  mapPermissionMode(mode) {
++    if (mode === 'acceptEdits') return { modeId: 'accept-edits', autoApprove: false };
++    if (mode === 'plan') return { modeId: 'plan', autoApprove: false };
++    if (mode === 'bypassPermissions') return { modeId: 'default', autoApprove: true };
++    return { modeId: 'default', autoApprove: false };
++  },
++  mapConfigOptions(model, effort) {
++    const selectedModel = typeof model === 'string' && model !== 'default' ? model : undefined;
++    const suffix = selectedModel?.match(/-(low|medium|high|xhigh)$/)?.[1];
++    return {
++      model: suffix ? selectedModel!.slice(0, -(suffix.length + 1)) : selectedModel,
++      effort: typeof effort === 'string' && effort !== 'default' ? effort : suffix,
++    };
++  },
++};
+diff --git a/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts b/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
+new file mode 100644
+index 00000000..ba1d2934
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
+@@ -0,0 +1,7 @@
++import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
++
++/** App-created rows are authoritative; agy's native history format is not a stable public API. */
++export class AntigravitySessionSynchronizer implements IProviderSessionSynchronizer {
++  async synchronize(): Promise<number> { return 0; }
++  async synchronizeFile(): Promise<string | null> { return null; }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+new file mode 100644
+index 00000000..32c314b6
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+@@ -0,0 +1,66 @@
++import { readFile } from 'node:fs/promises';
++
++import { acpTranscript, normalizeAcpUpdate } from '@/modules/providers/acp/acp-runtime.js';
++import type { IProviderSessions } from '@/shared/interfaces.js';
++import type { FetchHistoryOptions, FetchHistoryResult, NormalizedMessage } from '@/shared/types.js';
++import { createNormalizedMessage, sliceTailPage } from '@/shared/utils.js';
++
++function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string): NormalizedMessage[] {
++  const collapsed: NormalizedMessage[] = [];
++  let text = '';
++  let timestamp: string | undefined;
++  const flush = () => {
++    if (!text) return;
++    collapsed.push(createNormalizedMessage({
++      kind: 'text', role: 'assistant', content: text, timestamp,
++      sessionId, provider: 'antigravity',
++    }));
++    text = '';
++    timestamp = undefined;
++  };
++  for (const message of messages) {
++    if (message.kind === 'stream_delta') {
++      timestamp ??= message.timestamp;
++      text += message.content ?? '';
++      continue;
++    }
++    if (message.kind === 'stream_end') {
++      flush();
++      continue;
++    }
++    flush();
++    if (!['session_created', 'status', 'complete'].includes(message.kind)) {
++      collapsed.push({ ...message, sessionId });
++    }
++  }
++  flush();
++  return collapsed;
++}
++
++export class AntigravitySessionsProvider implements IProviderSessions {
++  normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[] {
++    if (raw && typeof raw === 'object' && 'sessionUpdate' in raw) {
++      return normalizeAcpUpdate('antigravity', sessionId ?? '', raw as Parameters<typeof normalizeAcpUpdate>[2]);
++    }
++    return [];
++  }
++
++  async fetchHistory(sessionId: string, options: FetchHistoryOptions = {}): Promise<FetchHistoryResult> {
++    const providerSessionId = options.providerSessionId ?? sessionId;
++    let messages: NormalizedMessage[] = [];
++    try {
++      const contents = await readFile(options.transcriptPath ?? acpTranscript.path(providerSessionId), 'utf8');
++      messages = contents.split('\n').filter(Boolean).flatMap((line) => {
++        try { return [JSON.parse(line) as NormalizedMessage]; } catch { return []; }
++      });
++    } catch {
++      // agy's native conversation format is private and changes between releases.
++      // CloudCLI-owned transcripts remain the source of truth for indexed sessions.
++    }
++    messages = collapseStreamMessages(messages, sessionId);
++    const offset = Math.max(0, options.offset ?? 0);
++    const limit = options.limit === undefined ? 100 : options.limit;
++    const { page, hasMore } = sliceTailPage(messages, limit, offset);
++    return { messages: page, total: messages.length, hasMore, offset, limit };
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-skills.provider.ts b/server/modules/providers/list/antigravity/antigravity-skills.provider.ts
+new file mode 100644
+index 00000000..328208f1
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity-skills.provider.ts
+@@ -0,0 +1,18 @@
++import os from 'node:os';
++import path from 'node:path';
++
++import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provider.js';
++import type { ProviderSkillSource } from '@/shared/types.js';
++
++export class AntigravitySkillsProvider extends SkillsProvider {
++  constructor() { super('antigravity'); }
++  protected async getSkillSources(workspacePath: string): Promise<ProviderSkillSource[]> {
++    return [
++      { scope: 'project', rootDir: path.join(workspacePath, '.agents', 'skills'), commandPrefix: '/' },
++      { scope: 'user', rootDir: path.join(os.homedir(), '.agents', 'skills'), commandPrefix: '/' },
++    ];
++  }
++  protected async getGlobalSkillSource(): Promise<ProviderSkillSource> {
++    return { scope: 'user', rootDir: path.join(os.homedir(), '.agents', 'skills'), commandPrefix: '/' };
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity.provider.ts b/server/modules/providers/list/antigravity/antigravity.provider.ts
+new file mode 100644
+index 00000000..e1ca2c45
+--- /dev/null
++++ b/server/modules/providers/list/antigravity/antigravity.provider.ts
+@@ -0,0 +1,21 @@
++import { createAcpRuntime } from '@/modules/providers/acp/acp-runtime.js';
++import { AbstractProvider } from '@/modules/providers/shared/base/abstract.provider.js';
++
++import { AntigravityProviderAuth } from './antigravity-auth.provider.js';
++import { AntigravityMcpProvider } from './antigravity-mcp.provider.js';
++import { AntigravityProviderModels } from './antigravity-models.provider.js';
++import { antigravityPreset } from './antigravity-preset.js';
++import { AntigravitySessionSynchronizer } from './antigravity-session-synchronizer.provider.js';
++import { AntigravitySessionsProvider } from './antigravity-sessions.provider.js';
++import { AntigravitySkillsProvider } from './antigravity-skills.provider.js';
++
++export class AntigravityProvider extends AbstractProvider {
++  readonly runtime = createAcpRuntime(antigravityPreset);
++  readonly models = new AntigravityProviderModels();
++  readonly mcp = new AntigravityMcpProvider();
++  readonly auth = new AntigravityProviderAuth();
++  readonly skills = new AntigravitySkillsProvider();
++  readonly sessions = new AntigravitySessionsProvider();
++  readonly sessionSynchronizer = new AntigravitySessionSynchronizer();
++  constructor() { super('antigravity'); }
++}
+diff --git a/server/modules/providers/provider.registry.ts b/server/modules/providers/provider.registry.ts
+index 8c333fcb..d5824279 100644
+--- a/server/modules/providers/provider.registry.ts
++++ b/server/modules/providers/provider.registry.ts
+@@ -2,6 +2,7 @@ import { ClaudeProvider } from '@/modules/providers/list/claude/claude.provider.
+ import { CodexProvider } from '@/modules/providers/list/codex/codex.provider.js';
+ import { CursorProvider } from '@/modules/providers/list/cursor/cursor.provider.js';
+ import { OpenCodeProvider } from '@/modules/providers/list/opencode/opencode.provider.js';
++import { AntigravityProvider } from '@/modules/providers/list/antigravity/antigravity.provider.js';
+ import type { IProvider } from '@/shared/interfaces.js';
+ import type { LLMProvider } from '@/shared/types.js';
+ import { AppError } from '@/shared/utils.js';
+@@ -11,6 +12,7 @@ const providers: Record<LLMProvider, IProvider> = {
+   codex: new CodexProvider(),
+   cursor: new CursorProvider(),
+   opencode: new OpenCodeProvider(),
++  antigravity: new AntigravityProvider(),
+ };
+ 
+ /**
+diff --git a/server/modules/providers/services/provider-capabilities.service.ts b/server/modules/providers/services/provider-capabilities.service.ts
+index 1f2d5219..1718a3c7 100644
+--- a/server/modules/providers/services/provider-capabilities.service.ts
++++ b/server/modules/providers/services/provider-capabilities.service.ts
+@@ -154,6 +154,23 @@ const PROVIDER_CAPABILITIES: Record<LLMProvider, ProviderCapabilities> = {
+     supportsSteering: false,
+     supportsContextClearing: false,
+   },
++  antigravity: {
++    provider: 'antigravity',
++    permissionModes: ['default', 'acceptEdits', 'bypassPermissions', 'plan'],
++    defaultPermissionMode: 'default',
++    supportsImages: false,
++    supportsFiles: false,
++    supportsAbort: true,
++    supportsPermissionRequests: true,
++    supportsTokenUsage: true,
++    supportsEffort: true,
++    effortLevels: ['low', 'medium', 'high', 'xhigh'],
++    supportsMessageEditing: false,
++    supportsSessionForking: false,
++    supportsSideQuestions: false,
++    supportsSteering: false,
++    supportsContextClearing: false,
++  },
+ };
+ 
+ /**
+diff --git a/server/modules/providers/services/provider-cli.service.ts b/server/modules/providers/services/provider-cli.service.ts
+index e61d6e65..45d06829 100644
+--- a/server/modules/providers/services/provider-cli.service.ts
++++ b/server/modules/providers/services/provider-cli.service.ts
+@@ -193,6 +193,7 @@ function getProviderLabel(provider: LLMProvider): string {
+     codex: 'Codex',
+     cursor: 'Cursor CLI',
+     opencode: 'OpenCode',
++    antigravity: 'Antigravity',
+   };
+   return labels[provider];
+ }
+diff --git a/server/modules/providers/services/session-synchronizer.service.ts b/server/modules/providers/services/session-synchronizer.service.ts
+index 4e0af82a..c75a3f61 100644
+--- a/server/modules/providers/services/session-synchronizer.service.ts
++++ b/server/modules/providers/services/session-synchronizer.service.ts
+@@ -84,6 +84,7 @@ async function runSessionSynchronization(): Promise<SessionSynchronizeResult> {
+     codex: 0,
+     cursor: 0,
+     opencode: 0,
++    antigravity: 0,
+   };
+   const failures: string[] = [];
+ 
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+new file mode 100644
+index 00000000..63562160
+--- /dev/null
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -0,0 +1,76 @@
++import assert from 'node:assert/strict';
++import { EventEmitter } from 'node:events';
++import { readFile } from 'node:fs/promises';
++import { PassThrough } from 'node:stream';
++import test from 'node:test';
++import { fileURLToPath } from 'node:url';
++
++import type { ChildProcess } from 'node:child_process';
++
++import { AcpJsonRpcClient } from '@/modules/providers/acp/acp-json-rpc.client.js';
++import { normalizeAcpUpdate } from '@/modules/providers/acp/acp-runtime.js';
++import { antigravityPreset } from '@/modules/providers/list/antigravity/antigravity-preset.js';
++
++const FIXTURE = fileURLToPath(new URL('./fixtures/antigravity-acp.ndjson', import.meta.url));
++
++function fakeChild() {
++  const child = new EventEmitter() as ChildProcess;
++  Object.assign(child, {
++    stdin: new PassThrough(),
++    stdout: new PassThrough(),
++    stderr: new PassThrough(),
++  });
++  return child;
++}
++
++test('ACP JSON-RPC client correlates responses and exposes agent requests', async () => {
++  const child = fakeChild();
++  const client = new AcpJsonRpcClient(child);
++  const outbound: string[] = [];
++  const stdout = child.stdout as PassThrough;
++  child.stdin!.on('data', (chunk) => outbound.push(String(chunk)));
++
++  const resultPromise = client.call('initialize', { protocolVersion: 1 });
++  await new Promise((resolve) => setImmediate(resolve));
++  const request = JSON.parse(outbound.join('').trim()) as { id: number };
++  stdout.write(`${JSON.stringify({ jsonrpc: '2.0', id: request.id, result: { ok: true } })}\n`);
++  assert.deepEqual(await resultPromise, { ok: true });
++
++  const incoming = new Promise((resolve) => client.once('request', resolve));
++  stdout.write('{"jsonrpc":"2.0","id":9,"method":"session/request_permission","params":{}}\n');
++  assert.equal((await incoming as { method: string }).method, 'session/request_permission');
++  client.close();
++});
++
++test('recorded Antigravity ACP frames normalize into CloudCLI events', async () => {
++  const frames = (await readFile(FIXTURE, 'utf8')).trim().split('\n').map((line) => JSON.parse(line));
++  const updates = frames
++    .filter((frame) => frame.method === 'session/update')
++    .flatMap((frame) => normalizeAcpUpdate('antigravity', 'app-session', frame.params.update));
++
++  assert.deepEqual(updates.map((event) => event.kind), [
++    'thinking', 'tool_use', 'tool_result', 'stream_delta', 'status', 'status',
++  ]);
++  assert.equal(updates[1]?.toolName, 'Run write_file?');
++  assert.equal(updates[2]?.toolResult?.isError, false);
++  assert.deepEqual(updates[4]?.tokenBudget, {
++    used: 4096,
++    total: 1048576,
++    inputTokens: 4096,
++    outputTokens: 0,
++    breakdown: { input: 4096, output: 0 },
++  });
++});
++
++test('Antigravity permission modes map to ACP modes without a yolo mode', () => {
++  assert.deepEqual(antigravityPreset.mapPermissionMode('default'), { modeId: 'default', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode('acceptEdits'), { modeId: 'accept-edits', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode('plan'), { modeId: 'plan', autoApprove: false });
++  assert.deepEqual(antigravityPreset.mapPermissionMode('bypassPermissions'), { modeId: 'default', autoApprove: true });
++  assert.deepEqual(antigravityPreset.mapConfigOptions?.('gemini-4-hydrogen-xhigh', undefined), {
++    model: 'gemini-4-hydrogen', effort: 'xhigh',
++  });
++  assert.deepEqual(antigravityPreset.mapConfigOptions?.('gemini-4-hydrogen-high', 'low'), {
++    model: 'gemini-4-hydrogen', effort: 'low',
++  });
++});
+diff --git a/server/modules/providers/tests/fixtures/antigravity-acp.ndjson b/server/modules/providers/tests/fixtures/antigravity-acp.ndjson
+new file mode 100644
+index 00000000..1b9df299
+--- /dev/null
++++ b/server/modules/providers/tests/fixtures/antigravity-acp.ndjson
+@@ -0,0 +1,8 @@
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Inspecting files"}}}}
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Run write_file?","kind":"edit","status":"pending","rawInput":{"path":"notes.txt","content":"hello"}}}}
++{"dir":"<","jsonrpc":"2.0","id":8,"method":"session/request_permission","params":{"sessionId":"agy-session-1","toolCall":{"toolCallId":"tool-1","title":"Run write_file?","kind":"edit","rawInput":{"path":"notes.txt"}},"options":[{"optionId":"allow","name":"Allow","kind":"allow_once"},{"optionId":"deny","name":"Deny","kind":"reject_once"}]}}
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"tool_call_update","toolCallId":"tool-1","title":"Run write_file","kind":"edit","status":"completed","rawOutput":{"path":"notes.txt"}}}}
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Done."}}}}
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"usage_update","used":4096,"size":1048576}}}
++{"dir":"<","jsonrpc":"2.0","method":"session/update","params":{"sessionId":"agy-session-1","update":{"sessionUpdate":"session_info_update","title":"Edit notes"}}}
++{"dir":"<","jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn","usage":{"inputTokens":120,"outputTokens":24,"cachedReadTokens":80,"cachedWriteTokens":0,"thoughtTokens":12,"totalTokens":236}}}
+diff --git a/server/modules/providers/tests/mcp.test.ts b/server/modules/providers/tests/mcp.test.ts
+index 439966ac..26035b41 100644
+--- a/server/modules/providers/tests/mcp.test.ts
++++ b/server/modules/providers/tests/mcp.test.ts
+@@ -313,8 +313,9 @@ test('providerMcpService global adder writes to all providers and rejects unsupp
+       workspacePath,
+     });
+ 
+-    assert.equal(globalResult.length, 4);
+-    assert.ok(globalResult.every((entry) => entry.created === true));
++    assert.equal(globalResult.length, 5);
++    assert.ok(globalResult.filter((entry) => entry.provider !== 'antigravity').every((entry) => entry.created === true));
++    assert.equal(globalResult.find((entry) => entry.provider === 'antigravity')?.created, false);
+ 
+     const claudeProject = await readJson(path.join(workspacePath, '.mcp.json'));
+     assert.ok((claudeProject.mcpServers as Record<string, unknown>)['global-http']);
+diff --git a/server/modules/providers/tests/provider-capabilities.service.test.ts b/server/modules/providers/tests/provider-capabilities.service.test.ts
+index 6b8c3b81..7b3377a3 100644
+--- a/server/modules/providers/tests/provider-capabilities.service.test.ts
++++ b/server/modules/providers/tests/provider-capabilities.service.test.ts
+@@ -5,6 +5,7 @@ import { CLAUDE_PREDEFINED_MODELS } from '@/modules/providers/list/claude/claude
+ import { CODEX_PREDEFINED_MODELS } from '@/modules/providers/list/codex/codex-models.provider.js';
+ import { CURSOR_PREDEFINED_MODELS } from '@/modules/providers/list/cursor/cursor-models.provider.js';
+ import { OPENCODE_PREDEFINED_MODELS } from '@/modules/providers/list/opencode/opencode-models.provider.js';
++import { antigravityModelCache } from '@/modules/providers/list/antigravity/antigravity-model-cache.js';
+ import { providerCapabilitiesService } from '@/modules/providers/services/provider-capabilities.service.js';
+ import type { LLMProvider, ProviderModelsDefinition } from '@/shared/types.js';
+ 
+@@ -17,6 +18,7 @@ const CURATED_CATALOGS: Record<LLMProvider, ProviderModelsDefinition> = {
+   codex: CODEX_PREDEFINED_MODELS,
+   cursor: CURSOR_PREDEFINED_MODELS,
+   opencode: OPENCODE_PREDEFINED_MODELS,
++  antigravity: antigravityModelCache.get(),
+ };
+ 
+ test('capability effort levels cover every level a curated model declares', () => {
+@@ -45,6 +47,7 @@ test('side questions are supported by claude, codex and opencode, not by cursor'
+     codex: true,
+     cursor: false,
+     opencode: true,
++    antigravity: false,
+   };
+   for (const [provider, supported] of Object.entries(expected) as Array<[LLMProvider, boolean]>) {
+     const capabilities = providerCapabilitiesService.getProviderCapabilities(provider) as unknown as Record<string, unknown>;
+diff --git a/server/modules/providers/tests/provider-models.service.test.ts b/server/modules/providers/tests/provider-models.service.test.ts
+index 9907d142..c3128fe7 100644
+--- a/server/modules/providers/tests/provider-models.service.test.ts
++++ b/server/modules/providers/tests/provider-models.service.test.ts
+@@ -422,6 +422,7 @@ test('allowed effort levels come from the provider, not from the built-in models
+     codex: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'],
+     cursor: [],
+     opencode: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'thinking'],
++    antigravity: ['low', 'medium', 'high', 'xhigh'],
+   };
+   for (const [provider, levels] of Object.entries(expectedLevels) as Array<[LLMProvider, string[]]>) {
+     assert.deepEqual((await service.getProviderModels(provider)).EFFORT_LEVELS, levels, provider);
+diff --git a/server/modules/providers/tests/provider-runtime.service.test.ts b/server/modules/providers/tests/provider-runtime.service.test.ts
+index 78d3dd18..f7049ee9 100644
+--- a/server/modules/providers/tests/provider-runtime.service.test.ts
++++ b/server/modules/providers/tests/provider-runtime.service.test.ts
+@@ -76,6 +76,7 @@ test('providerRegistry owns one runtime for every registered provider', () => {
+     'codex',
+     'cursor',
+     'opencode',
++    'antigravity',
+   ]);
+   assert.equal(providers.every((provider) => typeof provider.runtime.run === 'function'), true);
+   assert.equal(providers.every((provider) => typeof provider.runtime.abort === 'function'), true);
+diff --git a/server/shared/types.ts b/server/shared/types.ts
+index f1c63b94..a00e158b 100644
+--- a/server/shared/types.ts
++++ b/server/shared/types.ts
+@@ -66,7 +66,7 @@ export type AuthenticatedWebSocketRequest = IncomingMessage & {
+  * Use this as the source of truth whenever a function or payload needs to identify
+  * a specific LLM integration.
+  */
+-export type LLMProvider = 'claude' | 'codex' | 'cursor' | 'opencode';
++export type LLMProvider = 'claude' | 'codex' | 'cursor' | 'opencode' | 'antigravity';
+ 
+ /**
+  * One selectable model row in a provider model catalog.
+-- 
+2.53.0
+
