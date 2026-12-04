@@ -18,7 +18,7 @@ import { Git } from './git.js';
 import { brokerLog, writeLog } from './log.js';
 import { DATA_DIR, DB_FILE, RUNTIME_FILE } from './paths.js';
 import { filePrompts } from './prompts.js';
-import { ensureRegistered, unregister } from './registration.js';
+import { ensureRegistered, registrationKeys, unregister } from './registration.js';
 import { acquireLeaseBeforeMigration, Store } from './store.js';
 import { DB_LEASE_MS } from './constants.js';
 
@@ -434,10 +434,7 @@ export async function start() {
       if (store.getJson('autoRegister', true)) {
         ensureRegistered(shimPath).then((r) => { registration = r; writeLog('info', 'MCP and skill registration complete', { registration: r }); },
           (e) => writeLog('error', 'MCP and skill registration failed', { error: e }));
-      } else registration = {
-        claude: 'auto-register disabled', codex: 'auto-register disabled', antigravity: 'auto-register disabled',
-        'claude-skill': 'auto-register disabled', 'codex-skill': 'auto-register disabled',
-      };
+      } else registration = Object.fromEntries(registrationKeys().map((key) => [key, 'auto-register disabled']));
       setInterval(() => { void broker.tick(); }, 3000).unref();
     } catch (e) { reportStartupFailure(e, server); }
   });

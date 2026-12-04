@@ -17,7 +17,7 @@ plans and worker tasks in that language too, so workers report back in it.
    self-contained task: goal, relevant files, constraints, definition of done. Workers do not see this conversation.
    - Writing roles (coder, tester) get their own git worktree and branch, created from your current HEAD.
    - Read-only roles (planner, reviewer) work in your directory and must not edit files.
-   - Optional `provider`: "claude" or "codex". By default writing and reviewing use different providers.
+   - Optional `provider`: "claude", "codex", or "antigravity". By default writing and reviewing use different providers.
    - At most {{max_workers}} workers in use: those still working, plus writers whose worktree is not merged yet.
      Finished read-only workers free their slot by themselves. Workers cannot spawn agents.
 3. **Wait.** Call `wait_for_agents`, like waiting on subagents:
@@ -47,7 +47,7 @@ plans and worker tasks in that language too, so workers report back in it.
    or a restart, prefer `send_message` to resume the **same worker** and preserve its session context (quota pauses
    resume by themselves). Their task is never re-sent automatically.
    If its provider cannot continue (out of quota for long, or failing), call `handoff_agent(worker, provider, note?)`
-   with the other provider. It ends the old worker (its worktree and branch are kept), starts a new worker of the same
+   with another available provider. It ends the old worker (its worktree and branch are kept), starts a new worker of the same
    role whose worktree begins at the old branch with all of its uncommitted and untracked changes carried over, and
    gives it the original task, the old worker's recent activity, result or error, and undelivered messages. Put any
    review feedback it must address in `note`. A pending merge request for the old worker is rejected; request a merge

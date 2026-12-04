@@ -1,16 +1,17 @@
 import type { PermissionMode, Provider } from '../shared/protocol.js';
+import { PROVIDER_SPECS, providerSpec } from '../shared/providers.js';
 import type { Store } from './store.js';
-import { ANTIGRAVITY_TOS_WARNING } from './constants.js';
 
-export const PROVIDER_PERMISSION_MODES: Readonly<Record<Provider, readonly PermissionMode[]>> = {
-  claude: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
-  codex: ['bypassPermissions', 'acceptEdits'],
-  antigravity: ['bypassPermissions', 'default', 'acceptEdits', 'plan'],
-};
+export const PROVIDER_PERMISSION_MODES: Readonly<Record<Provider, readonly PermissionMode[]>> = Object.fromEntries(
+  PROVIDER_SPECS.map((spec) => [spec.id, spec.permissionModes])) as Record<Provider, readonly PermissionMode[]>;
 
-/** Records the run-scoped warning atomically with worker creation. */
-export function markAntigravityWarning(store: Store, runId: string, agentId: string, provider: Provider): boolean {
-  if (provider !== 'antigravity' || store.hasEvent(runId, 'provider_warning')) return false;
-  store.addEvent(runId, agentId, 'provider_warning', { provider, warning: ANTIGRAVITY_TOS_WARNING });
-  return true;
+/**
+ * Records a provider's ToS warning the first time this run uses it, atomically with worker creation.
+ * Returns the warning text to append to the tool result, or null when there is none to show.
+ */
+export function markProviderWarning(store: Store, runId: string, agentId: string, provider: Provider): string | null {
+  const warning = providerSpec(provider).tosWarning;
+  if (!warning || store.hasProviderWarning(runId, provider)) return null;
+  store.addEvent(runId, agentId, 'provider_warning', { provider, warning });
+  return warning;
 }

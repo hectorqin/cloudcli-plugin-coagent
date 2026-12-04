@@ -3,32 +3,25 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { PROVIDER_IDS, providerSpec, type McpRegistration } from '../shared/providers.js';
 
 const exec = promisify(execFile);
 export const MCP_NAME = 'coagent';
 /** wait_for_agents and inline approvals keep a tool call open; both clients default to far shorter limits. */
 export const TOOL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
+/** Every provider's MCP config and skill directory are resolved against `home` (see shared/providers.ts). */
 export interface RegistrationPaths {
-  claudeJson: string;
-  codexToml: string;
-  antigravityJson: string;
-  claudeSkill: string;
-  codexSkill: string;
+  home: string;
   sourceSkill?: string;
 }
-const defaultPaths = (): RegistrationPaths => ({
-  claudeJson: path.join(os.homedir(), '.claude.json'),
-  codexToml: path.join(os.homedir(), '.codex', 'config.toml'),
-  antigravityJson: path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json'),
-  claudeSkill: path.join(os.homedir(), '.claude', 'skills', MCP_NAME),
-  codexSkill: path.join(os.homedir(), '.agents', 'skills', MCP_NAME),
-});
+const defaultPaths = (): RegistrationPaths => ({ home: os.homedir() });
 
 export const SKILL_MARKER = '.coagent-owned';
 const SKILL_MARKER_CONTENT = 'Managed by the CloudCLI CoAgent plugin.\n';
-export const ANTIGRAVITY_OWNER_ENV = 'COAGENT_MCP_OWNER';
-export const ANTIGRAVITY_OWNER = 'cloudcli-coagent';
+/** Marks an `mcpServers.coagent` JSON entry as ours, so a same-name user entry is never claimed or removed. */
+export const MCP_OWNER_ENV = 'COAGENT_MCP_OWNER';
+export const MCP_OWNER = 'cloudcli-coagent';
 
 const tomlStr = (s: string) => JSON.stringify(s); // TOML basic strings share JSON's escaping for our inputs
 
@@ -62,29 +55,29 @@ export function removeCodexSection(current: string): string | null {
 type JsonObject = Record<string, unknown>;
 const object = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);
 
-/** Gemini/Antigravity MCP JSON. A same-name user entry is never claimed or overwritten. */
-export function upsertAntigravityJson(current: string, node: string, shim: string): { text: string | null; status: string } {
+/** An `mcpServers` JSON config (Antigravity/Gemini style). A same-name user entry is never claimed or overwritten. */
+export function upsertOwnedMcpJson(current: string, node: string, shim: string): { text: string | null; status: string } {
   const root = current.trim() ? JSON.parse(current) as unknown : {};
-  if (!object(root)) throw new Error('Antigravity MCP config root must be a JSON object');
+  if (!object(root)) throw new Error('MCP config root must be a JSON object');
   const servers = root.mcpServers === undefined ? {} : root.mcpServers;
-  if (!object(servers)) throw new Error('Antigravity MCP config mcpServers must be a JSON object');
+  if (!object(servers)) throw new Error('MCP config mcpServers must be a JSON object');
   const existing = servers[MCP_NAME];
-  const owned = object(existing) && object(existing.env) && existing.env[ANTIGRAVITY_OWNER_ENV] === ANTIGRAVITY_OWNER;
+  const owned = object(existing) && object(existing.env) && existing.env[MCP_OWNER_ENV] === MCP_OWNER;
   if (existing !== undefined && !owned) return { text: null, status: 'skipped: user-managed entry' };
-  const entry = { command: node, args: [shim], env: { ...(owned ? existing.env as JsonObject : {}), [ANTIGRAVITY_OWNER_ENV]: ANTIGRAVITY_OWNER } };
+  const entry = { command: node, args: [shim], env: { ...(owned ? existing.env as JsonObject : {}), [MCP_OWNER_ENV]: MCP_OWNER } };
   if (owned && JSON.stringify(existing) === JSON.stringify(entry)) return { text: null, status: 'registered' };
   const next = { ...root, mcpServers: { ...servers, [MCP_NAME]: entry } };
   return { text: `${JSON.stringify(next, null, 2)}\n`, status: 'registered (updated)' };
 }
 
-export function removeAntigravityJson(current: string): { text: string | null; status: string } {
+export function removeOwnedMcpJson(current: string): { text: string | null; status: string } {
   if (!current.trim()) return { text: null, status: 'removed' };
   const root = JSON.parse(current) as unknown;
-  if (!object(root)) throw new Error('Antigravity MCP config root must be a JSON object');
+  if (!object(root)) throw new Error('MCP config root must be a JSON object');
   const servers = root.mcpServers;
   if (!object(servers) || servers[MCP_NAME] === undefined) return { text: null, status: 'removed' };
   const entry = servers[MCP_NAME];
-  if (!object(entry) || !object(entry.env) || entry.env[ANTIGRAVITY_OWNER_ENV] !== ANTIGRAVITY_OWNER) {
+  if (!object(entry) || !object(entry.env) || entry.env[MCP_OWNER_ENV] !== MCP_OWNER) {
     return { text: null, status: 'skipped: user-managed entry' };
   }
   const nextServers = { ...servers };
@@ -146,78 +139,88 @@ export function removeSkill(directory: string): string {
   return 'removed';
 }
 
-/**
- * Registers the shim as a user-level MCP server for Claude, Codex and Antigravity, idempotently.
- * Claude's ~/.claude.json is rewritten by running Claude processes, so we go through `claude mcp` instead of editing it.
- */
-export async function ensureRegistered(shim: string, node = process.execPath, p = defaultPaths()): Promise<Record<string, string>> {
-  const status: Record<string, string> = {};
+const firstLine = (e: unknown) => (e as Error).message.split('\n')[0];
+const readOrEmpty = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8') : '');
 
-  try {
-    if (claudeEntryMatches(p.claudeJson, node, shim)) {
-      status.claude = 'registered';
-    } else {
+async function registerMcp(mcp: McpRegistration, file: string, node: string, shim: string): Promise<string> {
+  switch (mcp.kind) {
+    case 'claude-cli': {
+      if (claudeEntryMatches(file, node, shim)) return 'registered';
       await exec('claude', ['mcp', 'remove', '-s', 'user', MCP_NAME]).catch(() => undefined);
       // add-json, because `timeout` (per-server tool-call and idle limit) has no flag on `claude mcp add`.
       await exec('claude', ['mcp', 'add-json', '-s', 'user', MCP_NAME,
         JSON.stringify({ type: 'stdio', command: node, args: [shim], timeout: TOOL_TIMEOUT_MS })]);
-      status.claude = claudeEntryMatches(p.claudeJson, node, shim) ? 'registered (updated)' : 'failed: entry not found after add';
+      return claudeEntryMatches(file, node, shim) ? 'registered (updated)' : 'failed: entry not found after add';
     }
-  } catch (e) {
-    status.claude = `failed: ${(e as Error).message.split('\n')[0]}`;
+    case 'codex-toml': {
+      const next = upsertCodexToml(readOrEmpty(file), codexBlock(node, shim));
+      if (next === null) return 'registered';
+      writeAtomic(file, next);
+      return 'registered (updated)';
+    }
+    case 'mcp-json': {
+      const next = upsertOwnedMcpJson(readOrEmpty(file), node, shim);
+      if (next.text !== null) writeAtomic(file, next.text);
+      return next.status;
+    }
   }
+}
 
-  try {
-    const current = fs.existsSync(p.codexToml) ? fs.readFileSync(p.codexToml, 'utf8') : '';
-    const next = upsertCodexToml(current, codexBlock(node, shim));
-    if (next === null) status.codex = 'registered';
-    else { writeAtomic(p.codexToml, next); status.codex = 'registered (updated)'; }
-  } catch (e) {
-    status.codex = `failed: ${(e as Error).message.split('\n')[0]}`;
+async function unregisterMcp(mcp: McpRegistration, file: string): Promise<string> {
+  switch (mcp.kind) {
+    case 'claude-cli':
+      await exec('claude', ['mcp', 'remove', '-s', 'user', MCP_NAME]);
+      return 'removed';
+    case 'codex-toml': {
+      const next = removeCodexSection(readOrEmpty(file));
+      if (next !== null) writeAtomic(file, next);
+      return 'removed';
+    }
+    case 'mcp-json': {
+      const next = removeOwnedMcpJson(readOrEmpty(file));
+      if (next.text !== null) writeAtomic(file, next.text);
+      return next.status;
+    }
   }
-  try {
-    const current = fs.existsSync(p.antigravityJson) ? fs.readFileSync(p.antigravityJson, 'utf8') : '';
-    const next = upsertAntigravityJson(current, node, shim);
-    if (next.text !== null) writeAtomic(p.antigravityJson, next.text);
-    status.antigravity = next.status;
-  } catch (e) {
-    status.antigravity = `failed: ${(e as Error).message.split('\n')[0]}`;
+}
+
+/** Registration status keys: `<provider>` for the MCP entry and `<provider>-skill` for the skill. */
+export const registrationKeys = (): string[] => PROVIDER_IDS.flatMap((id) =>
+  providerSpec(id).skillDir ? [id, `${id}-skill`] : [id]);
+
+/**
+ * Registers the shim as a user-level MCP server for every provider, plus the skill where the provider has one,
+ * idempotently. Claude's ~/.claude.json is rewritten by running Claude processes, so it goes through `claude mcp`.
+ */
+export async function ensureRegistered(shim: string, node = process.execPath, p = defaultPaths()): Promise<Record<string, string>> {
+  const status: Record<string, string> = {};
+  for (const id of PROVIDER_IDS) {
+    const spec = providerSpec(id);
+    try { status[id] = await registerMcp(spec.mcp, path.join(p.home, ...spec.mcp.file), node, shim); }
+    catch (e) { status[id] = `failed: ${firstLine(e)}`; }
   }
   const sourceSkill = p.sourceSkill ?? skillSourcePath(shim);
-  for (const [key, directory] of [['claude-skill', p.claudeSkill], ['codex-skill', p.codexSkill]] as const) {
-    try { status[key] = installSkill(sourceSkill, directory); }
-    catch (e) { status[key] = `failed: ${(e as Error).message.split('\n')[0]}`; }
+  for (const id of PROVIDER_IDS) {
+    const dir = providerSpec(id).skillDir;
+    if (!dir) continue;
+    try { status[`${id}-skill`] = installSkill(sourceSkill, path.join(p.home, ...dir)); }
+    catch (e) { status[`${id}-skill`] = `failed: ${firstLine(e)}`; }
   }
   return status;
 }
 
 export async function unregister(p = defaultPaths()): Promise<Record<string, string>> {
   const status: Record<string, string> = {};
-  try {
-    await exec('claude', ['mcp', 'remove', '-s', 'user', MCP_NAME]);
-    status.claude = 'removed';
-  } catch (e) {
-    status.claude = `not removed: ${(e as Error).message.split('\n')[0]}`;
+  for (const id of PROVIDER_IDS) {
+    const spec = providerSpec(id);
+    try { status[id] = await unregisterMcp(spec.mcp, path.join(p.home, ...spec.mcp.file)); }
+    catch (e) { status[id] = `not removed: ${firstLine(e)}`; }
   }
-  try {
-    const current = fs.existsSync(p.codexToml) ? fs.readFileSync(p.codexToml, 'utf8') : '';
-    const next = removeCodexSection(current);
-    if (next !== null) writeAtomic(p.codexToml, next);
-    status.codex = 'removed';
-  } catch (e) {
-    status.codex = `not removed: ${(e as Error).message.split('\n')[0]}`;
-  }
-  try {
-    const current = fs.existsSync(p.antigravityJson) ? fs.readFileSync(p.antigravityJson, 'utf8') : '';
-    const next = removeAntigravityJson(current);
-    if (next.text !== null) writeAtomic(p.antigravityJson, next.text);
-    status.antigravity = next.status;
-  } catch (e) {
-    status.antigravity = `not removed: ${(e as Error).message.split('\n')[0]}`;
-  }
-  for (const [key, directory] of [['claude-skill', p.claudeSkill], ['codex-skill', p.codexSkill]] as const) {
-    try { status[key] = removeSkill(directory); }
-    catch (e) { status[key] = `not removed: ${(e as Error).message.split('\n')[0]}`; }
+  for (const id of PROVIDER_IDS) {
+    const dir = providerSpec(id).skillDir;
+    if (!dir) continue;
+    try { status[`${id}-skill`] = removeSkill(path.join(p.home, ...dir)); }
+    catch (e) { status[`${id}-skill`] = `not removed: ${firstLine(e)}`; }
   }
   return status;
 }

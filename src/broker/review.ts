@@ -4,8 +4,8 @@ import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, isTestPath, reviewTask } from './helpers.js';
 import { formatUtc } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
-import { ANTIGRAVITY_TOS_WARNING, MAX_WORKERS, READONLY_ROLES } from './constants.js';
-import { markAntigravityWarning } from './provider-policy.js';
+import { MAX_WORKERS, READONLY_ROLES } from './constants.js';
+import { markProviderWarning } from './provider-policy.js';
 
 export interface ReviewContext extends BaseFeatureContext {
   deliver(agentId: string): void;
@@ -130,7 +130,7 @@ export class ReviewService {
       await this.context.deps.git.commitAll(worktreePath, `coagent: uncommitted work from ${subject.id} before review`);
       const snapshot = await this.context.deps.git.mergeSnapshot(lead.cwd, worktreePath, branch);
       const task = reviewTask(subject, store.resultDetails(subject.id)?.details, round, snapshot, focus, worktreePath);
-      let antigravityWarning = false;
+      let providerWarning: string | null = null;
       store.transaction(() => {
         if (!this.context.runOpen(runId)) fail('This run has ended.');
         const cappedNow = this.context.providerCapError(runId, provider);
@@ -140,12 +140,12 @@ export class ReviewService {
         store.createAgent({ id: reviewerId, runId, role: 'reviewer', provider, cwd: lead.cwd, status: 'starting', task });
         const reviewId = store.addReview(runId, wid, round, reviewerId, provider, snapshot.workerHead, 'running');
         store.addEvent(runId, reviewerId, 'spawned', { by: lead.id, role: 'reviewer', provider, review: reviewId, subject: wid, round });
-        antigravityWarning = markAntigravityWarning(store, runId, reviewerId, provider);
+        providerWarning = markProviderWarning(store, runId, reviewerId, provider);
         store.addMessage(runId, lead.id, reviewerId, 'message', task);
       });
       this.context.deliver(reviewerId);
       return `${automatic ? 'Automatically requested' : 'Requested'} review round ${round} for ${wid} at ${snapshot.workerHead.slice(0, 10)}. `
-        + `Spawned ${reviewerId} on ${provider}.${fallback}${antigravityWarning ? `\n\n${ANTIGRAVITY_TOS_WARNING}` : ''}`;
+        + `Spawned ${reviewerId} on ${provider}.${fallback}${providerWarning ? `\n\n${providerWarning}` : ''}`;
     } finally {
       this.context.runtime.reviewing.delete(wid);
     }

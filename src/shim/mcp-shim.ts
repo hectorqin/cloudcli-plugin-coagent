@@ -1,5 +1,5 @@
 /**
- * coagent MCP shim: a thin stdio MCP server that Claude/Codex/Antigravity spawn per session.
+ * coagent MCP shim: a thin stdio MCP server that each provider (shared/providers.ts) spawns per session.
  * It observes who is calling (never trusting the model for that) and forwards each tool call to the broker.
  *   - Antigravity: every tools/call carries _meta["antigravity.google/conversation_id"].
  *   - Claude: the MCP process inherits CLAUDE_CODE_SESSION_ID.
@@ -12,6 +12,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import type { Caller, ToolName, ToolResponse } from '../shared/protocol.js';
+import { PROVIDER_IDS, PROVIDER_SPECS, providerSpec } from '../shared/providers.js';
 import { RUNTIME_FILE } from '../broker/paths.js';
 import { PROTOCOL_VERSION, VERSION } from '../shared/version.js';
 
@@ -51,19 +52,10 @@ export function protocolMismatch(protocol: number | undefined): string | null {
 }
 
 export function callerFrom(env: NodeJS.ProcessEnv, meta: Record<string, unknown> | undefined, cwd: string): Caller {
-  // Antigravity passes its parent's environment through to MCP, so its metadata must beat a leaked Claude id.
-  const conversation = meta?.['antigravity.google/conversation_id'];
-  if (typeof conversation === 'string' && conversation) {
-    return { provider: 'antigravity', providerSessionId: conversation, cwd };
-  }
-  // Codex metadata is per request, so it also wins over an env var leaked from an outer Claude session.
-  const turn = (meta?.['x-codex-turn-metadata'] ?? {}) as Record<string, unknown>;
-  const thread = turn.thread_id ?? turn.session_id ?? meta?.threadId;
-  if (typeof thread === 'string' && thread) {
-    return { provider: 'codex', providerSessionId: thread, cwd: typeof turn.cwd === 'string' ? turn.cwd : cwd };
-  }
-  if (env.CLAUDE_CODE_SESSION_ID) {
-    return { provider: 'claude', providerSessionId: env.CLAUDE_CODE_SESSION_ID, cwd: env.CLAUDE_PROJECT_DIR ?? cwd };
+  // PROVIDER_SPECS order is the priority: per-request _meta beats env vars leaked from an outer session.
+  for (const spec of PROVIDER_SPECS) {
+    const caller = spec.identify(env, meta, cwd);
+    if (caller) return caller;
   }
   return { provider: null, providerSessionId: null, cwd };
 }
@@ -300,7 +292,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       auto_review: z.boolean().optional().describe('Automatically review every writer after report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
       merge_strategy: z.enum(['local', 'pull_request']).optional().describe('Run merge strategy; local is the default.'),
-      provider_caps: z.object({ claude: z.number().int().nonnegative().optional(), codex: z.number().int().nonnegative().optional(), antigravity: z.number().int().nonnegative().optional() }).optional()
+      provider_caps: z.object(Object.fromEntries(PROVIDER_IDS.map((id) => [id, z.number().int().nonnegative().optional()]))).optional()
         .describe('Per-provider concurrent working-worker caps; omitted providers use the global default.'),
       auto_handoff_after_minutes: z.number().positive().nullable().optional().describe('Auto-handoff usage-limited paused workers after this many minutes; null/off by default.'),
       budget_tokens: z.number().int().positive().nullable().optional().describe('Soft run budget in reliably summable tokens; null disables it.'),
@@ -325,7 +317,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
     shape: {
       role: z.string().describe('planner | coder | reviewer | tester | custom role name'),
       task: z.string().describe('Self-contained task: goal, relevant files, constraints, definition of done.'),
-      provider: z.enum(['claude', 'codex', 'antigravity']).optional().describe('Defaults per role (writer and reviewer differ).'),
+      provider: z.enum(PROVIDER_IDS).optional().describe('Defaults per role (writer and reviewer differ).'),
       model: z.string().optional().describe('Provider model identifier for this worker.'),
       permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
         .describe('Provider permission mode for this worker.'),
@@ -380,7 +372,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
     description: 'LEAD ONLY: snapshot a reported writer and start a structured review round, normally on the other provider.',
     shape: {
       worker: z.string().describe('Reported writer agent id'), focus: z.string().optional(),
-      provider: z.enum(['claude', 'codex', 'antigravity']).optional().describe('Override the default other-provider reviewer.'),
+      provider: z.enum(PROVIDER_IDS).optional().describe('Override the default other-provider reviewer.'),
     },
   },
   {
@@ -429,7 +421,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       + 'session is idle, or when a submodule holds work that cannot be carried over.',
     shape: {
       worker: z.string().describe('Worker agent id to hand off'),
-      provider: z.enum(['claude', 'codex', 'antigravity']).describe('Provider for the new worker (usually another one)'),
+      provider: z.enum(PROVIDER_IDS).describe('Provider for the new worker (usually another one)'),
       model: z.string().optional().describe('Provider model identifier for the replacement worker.'),
       permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
         .describe('Provider permission mode for the replacement worker.'),
@@ -460,7 +452,7 @@ async function main() {
 
       const res = await call(t.name, args, caller, callOptions(extra, progress));
       // Inline approval only for Claude: CloudCLI bridges Claude's elicitation to the chat, not Codex's.
-      const canAsk = !!server.server.getClientCapabilities()?.elicitation && caller.provider === 'claude';
+      const canAsk = !!server.server.getClientCapabilities()?.elicitation && !!caller.provider && providerSpec(caller.provider).inlineApproval === true;
       if (res.ok && res.gate && canAsk) return decideInline(server, res, caller, extra, progress);
       return reply(res);
     });

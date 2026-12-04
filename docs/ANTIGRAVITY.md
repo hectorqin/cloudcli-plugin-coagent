@@ -78,7 +78,7 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 ## 8. 实施顺序
 
 1. ~~Spike~~（2026-12-02 完成）
-2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过；安装分支 `coagent/v1.37.11-coagent.8`，worktree `/data/projects/cloudcli-fork-c8`）。
+2. ~~CloudCLI fork patch A~~：通用 ACP provider 加 agy 预设（2026-12-02，`/data/projects/cloudcli-fork-acp` 的 `feat/acp-provider`，审查通过；曾发布安装分支 `coagent/v1.37.11-coagent.8`）。后续 ACP 工厂重构在 `refactor/acp-provider-factory`，待出新的安装分支并完成 agy 回归。
 3. ~~CoAgent 侧~~（2026-12-02，run `r-f3b418`，合并为 `381779d`）。额度错误分类仍待采集。
 4. ~~e2e~~：Claude lead → agy coder → Codex reviewer → merge（2026-12-03 通过，见 §9）。
 5. patch A 提交上游 PR（在 e2e 通过之后）。
