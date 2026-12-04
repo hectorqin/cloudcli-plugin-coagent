@@ -1,6 +1,6 @@
 # 接入更多 harness — 方案
 
-> 状态：方案已定（2026-12-04），第 0 步（重构）进行中。
+> 状态：方案已定（2026-12-04）；CoAgent 第 0 步描述表已完成，fork ACP 工厂待安装分支与 agy 回归。
 > 模板：Antigravity（agy）的接入过程，见 [ANTIGRAVITY.md](ANTIGRAVITY.md)。
 > 范围：让 CoAgent 能把更多 coding agent CLI（下称 harness）当作 worker 使用。lead 仍是 Claude 或 Codex。
 
@@ -31,13 +31,13 @@
 interface ProviderSpec {
   id: Provider;                 // 'claude' | 'codex' | 'antigravity' | …，由 PROVIDER_IDS 推出
   label: string;                // UI 显示名
-  identify?(env, meta, cwd): Caller | null;  // shim 识别调用者；数组顺序就是优先级
+  identify(env, meta, cwd): Caller | null;   // shim 识别调用者；数组顺序就是优先级
   permissionModes: readonly PermissionMode[];
   usage: 'context' | 'turn' | 'acp';  // token_budget 的解读方式；ACP 类 harness 统一用 'acp'
   defaultCap?: number;          // 默认并发上限；设了就用“先 wait_for_agents 再重试”的提示
   tosWarning?: string;          // 每个 run 第一次 spawn 时提示一次
   inlineApproval?: boolean;     // 是否支持 MCP elicitation 内联审批
-  mcp: { kind: 'claude-cli' } | { kind: 'codex-toml'; file } | { kind: 'mcp-json'; file };
+  mcp: { kind: 'claude-cli' | 'codex-toml' | 'mcp-json'; file: string[] };
   skillDir?: string[];          // coagent skill 安装目录（相对 home），不设则不装 skill
 }
 ```
@@ -63,6 +63,26 @@ interface ProviderSpec {
 - 前端的 provider 列表、logo、显示名尽量收拢到 `src/shared/constants.ts` 一处。
 
 fork 重构完成后出安装分支、导出补丁，用 agy 回归：设置页登录状态和额度、一次 agy 会话、一次 CoAgent agy worker。
+
+### 2.3 fork 接入清单
+
+新增一个 ACP provider 时，除了增加 `server/modules/providers/list/<name>/` 下的 `AcpProviderDefinition`，还要逐项检查这些散落位置。下列清单以 `refactor/acp-provider-factory` 中的 Antigravity 接入点为基准；即使某项最终可以复用通用实现，也应确认新 provider 的能力和展示是否正确：
+
+- **共享类型与数据库**：`server/shared/types.ts` 的 `LLMProvider`；`server/modules/database/schema.ts` 中 `provider_models` 的 `CHECK (provider IN …)`。SQLite 不能原地修改 `CHECK`，所以每新增一个 provider 都要在 `server/modules/database/migrations.ts` 增加一次重建表的 migration，写法参考 “Adding antigravity to provider_models provider constraint”，并补 `server/modules/database/tests/provider-models.db.integration.test.ts`。
+- **Agent API 与启动**：`server/modules/agent/agent.routes.ts` 的 `AGENT_RUN_PROVIDERS`、`AGENT_PERMISSION_MODES`、参数说明/错误文本和 provider 启动分支；`server/modules/agent/agent.module.ts` 的依赖装配；`server/index.ts` 的 runner 获取与路由注入。同步更新 `server/modules/agent/tests/agent.routes.test.ts`。
+- **provider 注册与路由**：`server/modules/providers/provider.registry.ts`；`server/modules/providers/provider.routes.ts` 的 `parseProvider`；`server/modules/commands/commands.routes.ts` 的 `MODEL_PROVIDERS`、`MODEL_PROVIDER_LABELS`，以及对应 commands/provider routes 测试。
+- **provider 服务**：`services/provider-cli.service.ts` 的显示名，以及 CLI 是 `selfUpdating`、`bundled` 还是可由宿主更新；`session-synchronizer.service.ts` 的 provider 计数；`provider-capabilities.service.ts` 的权限、resume/MCP/skills 等能力；`provider-usage.service.ts` 的订阅额度读取和缓存策略；`provider-token-usage.service.ts` 的本地会话账单解析。为新增分支补各 service 测试与 fixture。
+- **前端共享层**：`src/shared/types.ts` 的 `LLMProvider`；`src/shared/constants.ts` 的显示名、MCP transport/scope、设置键等映射；`src/shared/selectedProvider.ts`、`src/shared/userSettings.ts`；`src/shared/ui/LLMProviderLogo.tsx` 及 provider logo 组件/静态资源。
+- **登录与设置页**：`src/modules/provider-auth/ProviderLoginModal.tsx`、`hooks/useProviderAuthStatus.ts`；settings 的 `AgentsSettingsTab.tsx`、`AccountContent.tsx`、`AgentSelectorSection.tsx`、`ProviderUsagePanel.tsx`，必要时还有 CLI 版本状态展示。检查账号探测、登录命令、用量面板和权限设置是否适用于该 ACP CLI。
+- **聊天与模型选择**：`useChatProviderState.ts`（provider 列表、默认 model/effort、权限模式）、`ProviderSelectionEmptyState.tsx`、`ModelLibraryPanel.tsx`、`CommandResultModal.tsx`、`providerLabel.ts`、`buildTranscriptMarkdown.ts`；同时补模型标签、custom-model、消息和 transcript 相关测试。
+- **其他前端入口**：`mcp/McpServers.tsx`、`skills/ProviderSkills.tsx`、`sidebar/utils/sidebarProjectFormatting.ts`，以及 `src/modules/i18n/locales/*` 中 provider 名称、登录、状态和用量文案。新增 logo 时确认深色/浅色主题和静态资源打包路径。
+
+`grep -rn antigravity server src` 还会命中 Antigravity 专属实现、fixture 和测试；它们不是都要复制，但可作为遗漏审计。尤其不要只改 `LLMProvider` 和 registry：Agent API 白名单、数据库约束、前端 provider 数组或显示名漏一处，通常要到运行时才会暴露。
+
+### 2.4 第 0 步状态
+
+- **CoAgent**：provider 描述表已完成。`src/shared/providers.ts` 统一驱动身份识别优先级、权限模式、usage 形态、默认并发上限、ToS 警告、内联审批、MCP/skill 注册；shim、broker、store、tab 和测试已改为消费该描述表。
+- **CloudCLI fork**：ACP 工厂位于 `refactor/acp-provider-factory`。通用层为 `server/modules/providers/acp/{acp-binary,acp-model-cache,acp-account,acp-sessions.provider,acp-provider}.ts`，agy 已收敛为一份 `AcpProviderDefinition`；下一步是产出安装分支并完成 agy 设置页、会话与 CoAgent worker 回归。
 
 ## 3. 三类 harness 的接法
 

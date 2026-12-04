@@ -12,7 +12,7 @@
 ## 2. 协作模型
 
 - **编排式 + 跨 provider**：1 个 lead + ≤4 个 worker；仅 lead 可 `spawn_agent`（深度 1）。
-- provider：v1 支持 Claude、Codex；之后扩展到全部（cursor、opencode…）。
+- provider：lead 支持 Claude、Codex；worker 支持 Claude、Codex、Antigravity，之后扩展到更多 harness（cursor、opencode…）。
 - `spawn_agent(role, task, provider?)`：未指定 provider 时按「角色 → provider」默认映射（tab 中可配），默认保证写与审由不同模型承担。
 - 角色预设：planner / coder / reviewer / tester；另有「流水线模板」= 预设角色序列。
 - 协议通过 MCP 工具描述 + 首条 prompt 模板（lead / worker / 各角色）注入，模板为 `prompts/*.md`，可改。
@@ -24,6 +24,7 @@
 - 身份识别（spike 已验证，均为 provider session id，不可由 agent 伪造）：
   - Claude：MCP 进程继承环境变量 `CLAUDE_CODE_SESSION_ID`。
   - Codex：MCP 子进程环境被清空（无 `CODEX_*`），但每个 `tools/call` 的 `params._meta["x-codex-turn-metadata"]` 携带 `thread_id` / `turn_id`（`params._meta.threadId` 亦有）。shim 按 provider 从对应来源取 id。
+  - Antigravity：每个 `tools/call` 的 `_meta["antigravity.google/conversation_id"]` 携带 ACP session id；必须先于会泄漏进子进程的 Claude 环境变量识别。
   - 兜底：agent 自报 `agent_id`（仅当以上都缺失）。
 - `/api/agent` 的 `sessionId` 参数接受 provider session id（`getSessionByProviderSessionId`）。
 - app session id ↔ provider session id：插件 tab 的 `api.context.session.id` 是 **app id**，MCP 拿到的是 **provider id**。broker 以只读方式查询 `~/.cloudcli/auth.db` 的 `sessions(session_id, provider_session_id, provider)` 做映射，并关注 `superseded_provider_sessions`（provider id 可能被替换）。
@@ -32,7 +33,7 @@
 
 ### 4.1 `mcp-shim/`（stdio MCP）
 
-- 注册到用户级 `~/.claude.json`（`mcpServers`）与 `~/.codex/config.toml`（`mcp_servers`）；broker 启动时幂等写入，提供开关。
+- 注册到用户级 `~/.claude.json`（`mcpServers`）、`~/.codex/config.toml`（`mcp_servers`）与 `~/.gemini/config/mcp_config.json`（Antigravity 的 `mcpServers`）；broker 启动时按 provider 描述表幂等写入，提供开关。
   - Codex 条目必须带 `default_tools_approval_mode = "approve"`：否则 MCP 工具调用需审批，在非交互（`approval_policy=never`）的 worker 中直接失败（spike 实测）。
 - 启动后读取 `~/.cloudcli-coagent/runtime.json`（端口 + 本地 token）转发给 broker。
 - 工具：`spawn_agent`、`send_message`、`read_inbox`、`report_result`、`submit_plan`、`request_merge`、`wait_for_agents`、`end_agent`、`handoff_agent`（§15）、`list_agents`。

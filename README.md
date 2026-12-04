@@ -66,9 +66,9 @@ global `providerCaps` setting (or `COAGENT_PROVIDER_CAPS` JSON for a manually la
 Antigravity defaults to one concurrent worker; an over-cap spawn/handoff is rejected (not queued) and should be retried
 after `wait_for_agents`. The tab can disable any provider globally; disabled providers reject new spawn/handoff calls.
 `spawn_agent` and `handoff_agent` accept per-worker `model`, `permissionMode`, and `effort`. Reviews
-fall back to the other provider when possible. Rework/resume messages remain queued while another turn fills that
+fall back to another available provider when possible. Rework/resume messages remain queued while another turn fills that
 provider's cap. Auto-handoff is off by default; when enabled, a worker paused on a usage limit for the configured time
-is handed to the other available, uncapped provider unless it has a pending merge gate. An automatic handoff never
+is handed to another available, uncapped provider unless it has a pending merge gate. An automatic handoff never
 opens or consumes a budget approval; above budget it waits for a manual handoff. A failed automatic handoff tells the
 lead once and backs off for 30 minutes before retrying the same pause episode.
 
@@ -187,7 +187,7 @@ broker checks that the result is the identical tree before going on. If any step
 refused while the worker's session runs a turn, and also when CloudCLI cannot confirm the session is idle (CloudCLI before
 1.37.11 lacks the session-status endpoint). It is checked again just before the switch. It is also
 refused when a submodule holds uncommitted, untracked or unrecorded work, which cannot be carried over. A read-only
-worker is simply restarted on the other provider. The new worker's first message holds the original task, the old
+worker is simply restarted on another provider. The new worker's first message holds the original task, the old
 worker's recent activity, its last result or error, its undelivered messages and the lead's note. The old worker ends
 and frees its slot, but keeps its worktree and branch, and its pending merge request is rejected. The timeline draws
 an arrow from the old lane to the new one.
