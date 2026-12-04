@@ -1,7 +1,7 @@
 From 752dae932d3dbcbce9c5fe851e2ead723c050b54 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 07:43:27 +0000
-Subject: [PATCH 21/29] fix(chat): name tool rows that arrive without a tool
+Subject: [PATCH 21/32] fix(chat): name tool rows that arrive without a tool
  name
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

@@ -1,7 +1,7 @@
 From cd8abc9aa421ae2efd84994fe6406d8e93b687cb Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 08:01:39 +0000
-Subject: [PATCH 22/29] fix(antigravity): detect sign-in through ACP instead of
+Subject: [PATCH 22/32] fix(antigravity): detect sign-in through ACP instead of
  a token file
 
 agy keeps its OAuth token in the OS keyring when one answers and only falls

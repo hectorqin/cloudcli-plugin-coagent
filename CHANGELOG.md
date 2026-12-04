@@ -28,6 +28,11 @@ All notable changes to this project are documented in this file. The format is b
   leave behind on every check.
 - CloudCLI fork `1.37.11-coagent.13` patch (`patches/0029`): the update check ignores the fork's version suffix, so a
   `1.37.11-coagent.N` build no longer shows "update available" for upstream `v1.37.11`.
+- CloudCLI fork `1.37.11-coagent.14` patches (`patches/0030`–`0032`): ACP providers are assembled from one
+  `AcpProviderDefinition` (binary lookup, sign-in probe, model cache, sessions, MCP and skills come from a shared ACP
+  layer), so another ACP harness needs only a definition. Antigravity behaves as before.
+- Provider registry (`src/shared/providers.ts`): caller identification, permission modes, usage shape, default caps,
+  ToS warnings and MCP/skill registration come from one spec per provider (see `docs/HARNESSES.md`).
 
 ### Changed
 

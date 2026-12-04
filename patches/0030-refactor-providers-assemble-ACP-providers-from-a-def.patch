@@ -1,0 +1,1106 @@
+From 45b9c85c0c73ba790e912b48e2e50c9d31386bef Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 08:09:12 +0000
+Subject: [PATCH 30/32] refactor(providers): assemble ACP providers from a
+ definition
+
+Move the generic parts of the Antigravity provider into the shared ACP
+module so another ACP harness only needs one definition:
+
+- acp-binary: resolveCliBinary (env override, PATH, home fallback dirs,
+  bare name) and assertCliVersion
+- acp-model-cache: createAcpModelCache
+- acp-account: createAcpAccountProbe (initialize + session/new sign-in
+  probe with caching, shared in-flight probe and optional session cleanup)
+- acp-sessions.provider: AcpSessionsProvider, parameterised by provider
+- acp-provider: AcpProviderDefinition and AcpProvider, which build the
+  runtime, models, MCP, auth, skills, sessions and synchronizer
+
+Antigravity is now antigravityDefinition plus its preset, account probe
+and model cache; getAntigravityAccount keeps its previous shape. When a
+signed-out probe reports no error, auth falls back to the probe's
+sign-in hint as before.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/modules/providers/acp/acp-account.ts   | 159 ++++++++++++++
+ server/modules/providers/acp/acp-binary.ts    |  67 ++++++
+ .../modules/providers/acp/acp-model-cache.ts  |  24 +++
+ server/modules/providers/acp/acp-provider.ts  | 196 ++++++++++++++++++
+ .../acp-sessions.provider.ts}                 |  29 ++-
+ .../list/antigravity/antigravity-account.ts   | 158 +++-----------
+ .../antigravity/antigravity-auth.provider.ts  |  35 ----
+ .../antigravity/antigravity-mcp.provider.ts   |  41 ----
+ .../antigravity/antigravity-model-cache.ts    |  19 +-
+ .../antigravity-models.provider.ts            |  14 --
+ .../list/antigravity/antigravity-preset.ts    |  58 ++----
+ ...tigravity-session-synchronizer.provider.ts |   7 -
+ .../antigravity-skills.provider.ts            |  18 --
+ .../list/antigravity/antigravity.provider.ts  |  32 ++-
+ .../providers/tests/acp-provider.test.ts      |   4 +-
+ 15 files changed, 530 insertions(+), 331 deletions(-)
+ create mode 100644 server/modules/providers/acp/acp-account.ts
+ create mode 100644 server/modules/providers/acp/acp-binary.ts
+ create mode 100644 server/modules/providers/acp/acp-model-cache.ts
+ create mode 100644 server/modules/providers/acp/acp-provider.ts
+ rename server/modules/providers/{list/antigravity/antigravity-sessions.provider.ts => acp/acp-sessions.provider.ts} (78%)
+ delete mode 100644 server/modules/providers/list/antigravity/antigravity-auth.provider.ts
+ delete mode 100644 server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
+ delete mode 100644 server/modules/providers/list/antigravity/antigravity-models.provider.ts
+ delete mode 100644 server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
+ delete mode 100644 server/modules/providers/list/antigravity/antigravity-skills.provider.ts
+
+diff --git a/server/modules/providers/acp/acp-account.ts b/server/modules/providers/acp/acp-account.ts
+new file mode 100644
+index 00000000..d9ac8ebe
+--- /dev/null
++++ b/server/modules/providers/acp/acp-account.ts
+@@ -0,0 +1,159 @@
++import { execFile, type ChildProcess } from 'node:child_process';
++import { mkdtemp, rm } from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++
++import spawn from 'cross-spawn';
++
++import { AcpJsonRpcClient } from './acp-json-rpc.client.js';
++import { extractAcpModels, type AcpProviderPreset } from './acp-runtime.js';
++import type { AcpSessionResult } from './acp.types.js';
++
++/**
++ * Whether an ACP agent is signed in. Agents may keep their token in the OS
++ * keyring, so no file on disk reliably says so. The one reliable check is the
++ * agent itself: `session/new` succeeds only for a signed-in agent, and creating
++ * a session runs no model turn, so the check costs no quota. The same session
++ * refreshes the provider's model list.
++ */
++export type AcpAccount = {
++  authenticated: boolean;
++  /** Whatever the agent reports as account identity (plan name, email, …). */
++  identity: string | null;
++  error: string | null;
++};
++
++export type AcpAccountProbeConfig = {
++  preset: AcpProviderPreset;
++  /** Shown when the agent rejects the session as signed out. */
++  signInHint: string;
++  /** Reads the account identity from the `session/new` result. */
++  readIdentity?(session: AcpSessionResult): string | null;
++  /**
++   * Agents that save every session (even one with no turn) leave the probe's
++   * session behind; this deletes it once the agent has exited. Best effort.
++   */
++  deleteSession?(binary: string, sessionId: string): Promise<void>;
++};
++
++export type AcpAccountProbeDependencies = {
++  spawnProcess?: (command: string, args: string[], options: {
++    cwd: string;
++    env: NodeJS.ProcessEnv;
++    stdio: ['pipe', 'pipe', 'pipe'];
++  }) => ChildProcess;
++  now?: () => number;
++  timeoutMs?: number;
++  /** Overrides `config.deleteSession` (tests). */
++  deleteSession?: (sessionId: string) => Promise<void>;
++};
++
++/** Runs `<binary> ...args` and resolves when it exits successfully. */
++export const execCli = (binary: string, args: string[], timeoutMs = 15_000): Promise<void> =>
++  new Promise((resolve, reject) => {
++    execFile(binary, args, { timeout: timeoutMs, env: process.env }, (error) => (error ? reject(error) : resolve()));
++  });
++
++/** Resolves once the child has exited, or after `ms` if it never says so. */
++const waitForExit = (child: ChildProcess, ms: number): Promise<void> => new Promise((resolve) => {
++  if (child.exitCode !== null && child.exitCode !== undefined) {
++    resolve();
++    return;
++  }
++  const timer = setTimeout(resolve, ms);
++  timer.unref?.();
++  child.once('exit', () => {
++    clearTimeout(timer);
++    resolve();
++  });
++});
++
++/** A signed-in result stays good for a while; a signed-out one is retried soon so a fresh login shows up quickly. */
++const SIGNED_IN_TTL_MS = 5 * 60_000;
++const SIGNED_OUT_TTL_MS = 15_000;
++const NOT_SIGNED_IN = /not (logged|signed) in|authenticat|auth_required|login/i;
++
++async function runProbe(config: AcpAccountProbeConfig, dependencies: AcpAccountProbeDependencies): Promise<AcpAccount> {
++  const { preset } = config;
++  const timeoutMs = dependencies.timeoutMs ?? 30_000;
++  const binary = preset.command();
++  const cwd = await mkdtemp(path.join(os.tmpdir(), `cloudcli-${preset.provider}-probe-`));
++  const child = (dependencies.spawnProcess ?? spawn)(binary, preset.args, {
++    cwd,
++    env: process.env,
++    stdio: ['pipe', 'pipe', 'pipe'],
++  });
++  child.stderr?.on('data', () => undefined);
++  const client = new AcpJsonRpcClient(child);
++  // The agent may ask the client things while it starts; a probe answers none of them.
++  client.on('request', (message: { id?: string | number; method?: string }) => {
++    if (message.id !== undefined) client.respondError(message.id, -32601, `Not supported: ${message.method ?? ''}`);
++  });
++  let probeSessionId: string | null = null;
++  try {
++    const init = await client.call('initialize', {
++      protocolVersion: 1,
++      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
++      clientInfo: { name: 'cloudcli-account-probe', version: '1' },
++    }, timeoutMs) as { agentCapabilities?: { sessionCapabilities?: { close?: unknown } } };
++    const session = await client.call('session/new', { cwd, mcpServers: [] }, timeoutMs) as AcpSessionResult;
++    probeSessionId = typeof session.sessionId === 'string' && session.sessionId ? session.sessionId : null;
++    extractAcpModels(session, preset);
++    if (session.sessionId && init.agentCapabilities?.sessionCapabilities?.close) {
++      await client.call('session/close', { sessionId: session.sessionId }, 5_000).catch(() => undefined);
++    }
++    return { authenticated: Boolean(session.sessionId), identity: config.readIdentity?.(session) ?? null, error: null };
++  } catch (error) {
++    const message = error instanceof Error ? error.message : String(error);
++    return { authenticated: false, identity: null, error: NOT_SIGNED_IN.test(message) ? config.signInHint : message };
++  } finally {
++    client.close();
++    const exited = waitForExit(child, 3_000);
++    child.kill();
++    await exited;
++    const deleteSession = dependencies.deleteSession
++      ?? (config.deleteSession ? (id: string) => config.deleteSession!(binary, id) : null);
++    if (probeSessionId && deleteSession) {
++      // Best effort: a session left behind is clutter, not a failed probe.
++      await deleteSession(probeSessionId).catch(() => undefined);
++    }
++    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
++  }
++}
++
++export type AcpAccountProbe = {
++  /** Shown when the agent is signed out; also the auth status fallback. */
++  readonly signInHint: string;
++  /** Probes sign-in through ACP, cached, with concurrent callers sharing one probe. */
++  get(options?: { force?: boolean }, dependencies?: AcpAccountProbeDependencies): Promise<AcpAccount>;
++  /** Test hook. */
++  reset(): void;
++};
++
++export function createAcpAccountProbe(config: AcpAccountProbeConfig): AcpAccountProbe {
++  let cached: { value: AcpAccount; at: number } | null = null;
++  let inflight: Promise<AcpAccount> | null = null;
++  return {
++    signInHint: config.signInHint,
++    async get(options = {}, dependencies = {}) {
++      const now = (dependencies.now ?? Date.now)();
++      if (!options.force && cached) {
++        const ttl = cached.value.authenticated ? SIGNED_IN_TTL_MS : SIGNED_OUT_TTL_MS;
++        if (now - cached.at < ttl) return cached.value;
++      }
++      inflight ??= runProbe(config, dependencies)
++        .then((value) => {
++          cached = { value, at: (dependencies.now ?? Date.now)() };
++          return value;
++        })
++        .finally(() => {
++          inflight = null;
++        });
++      return inflight;
++    },
++    reset() {
++      cached = null;
++      inflight = null;
++    },
++  };
++}
+diff --git a/server/modules/providers/acp/acp-binary.ts b/server/modules/providers/acp/acp-binary.ts
+new file mode 100644
+index 00000000..f7a3690a
+--- /dev/null
++++ b/server/modules/providers/acp/acp-binary.ts
+@@ -0,0 +1,67 @@
++import { accessSync, constants } from 'node:fs';
++import os from 'node:os';
++import path from 'node:path';
++
++import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
++
++export type CliBinarySpec = {
++  /** Executable name looked up on PATH, e.g. `agy`. */
++  name: string;
++  /** Env vars that override the lookup with an explicit path, checked in order. */
++  envVars: string[];
++  /**
++   * Directories (relative to home) tried after PATH. Official installers often
++   * use `~/.local/bin`, which a systemd service's PATH does not include.
++   */
++  fallbackDirs?: string[][];
++};
++
++export type BinaryResolutionDependencies = {
++  env?: NodeJS.ProcessEnv;
++  homeDirectory?: string;
++  isExecutable?: (filePath: string) => boolean;
++};
++
++const defaultIsExecutable = (filePath: string) => {
++  try {
++    accessSync(filePath, constants.X_OK);
++    return true;
++  } catch {
++    return false;
++  }
++};
++
++/** Resolves an ACP agent binary: env override → PATH → fallback dirs → bare name. */
++export function resolveCliBinary(spec: CliBinarySpec, dependencies: BinaryResolutionDependencies = {}): string {
++  const env = dependencies.env ?? process.env;
++  for (const name of spec.envVars) {
++    const configured = env[name]?.trim();
++    if (configured) return configured;
++  }
++
++  const isExecutable = dependencies.isExecutable ?? defaultIsExecutable;
++  const extensions = process.platform === 'win32'
++    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
++    : [''];
++  const onPath = (env.PATH ?? '').split(path.delimiter).some((directory) =>
++    directory && extensions.some((extension) => isExecutable(path.join(directory, `${spec.name}${extension.toLowerCase()}`))));
++  if (onPath) return spec.name;
++
++  const home = dependencies.homeDirectory ?? os.homedir();
++  for (const segments of spec.fallbackDirs ?? []) {
++    const candidate = path.join(home, ...segments, spec.name);
++    if (isExecutable(candidate)) return candidate;
++  }
++  return spec.name;
++}
++
++/** Throws when the binary is missing or older than `minimumVersion`. */
++export function assertCliVersion(binary: string, label: string, minimumVersion?: string): void {
++  const probe = probeCliVersion(binary);
++  if (!probe.installed || probe.exitCode !== 0 || !probe.version) {
++    throw new Error(`${label} is not installed or did not report a version`);
++  }
++  if (minimumVersion && isNewerVersion(minimumVersion, probe.version)) {
++    throw new Error(`${label} ${minimumVersion} or newer is required (found ${probe.version})`);
++  }
++}
+diff --git a/server/modules/providers/acp/acp-model-cache.ts b/server/modules/providers/acp/acp-model-cache.ts
+new file mode 100644
+index 00000000..b9ad52e9
+--- /dev/null
++++ b/server/modules/providers/acp/acp-model-cache.ts
+@@ -0,0 +1,24 @@
++import type { ProviderModelsDefinition } from '@/shared/types.js';
++
++export type AcpModelCache = {
++  get(): ProviderModelsDefinition;
++  update(values: Array<{ value: string; label: string }>, selected?: string): void;
++};
++
++/**
++ * ACP agents report their models only from `session/new`, so each ACP provider
++ * keeps the last list it saw, starting from a built-in default.
++ */
++export function createAcpModelCache(initial: ProviderModelsDefinition): AcpModelCache {
++  let models = initial;
++  return {
++    get: () => models,
++    update(values, selected) {
++      if (values.length === 0) return;
++      models = {
++        OPTIONS: values,
++        DEFAULT: selected && values.some((entry) => entry.value === selected) ? selected : values[0]!.value,
++      };
++    },
++  };
++}
+diff --git a/server/modules/providers/acp/acp-provider.ts b/server/modules/providers/acp/acp-provider.ts
+new file mode 100644
+index 00000000..c67a8f91
+--- /dev/null
++++ b/server/modules/providers/acp/acp-provider.ts
+@@ -0,0 +1,196 @@
++import os from 'node:os';
++import path from 'node:path';
++
++import { AbstractProvider } from '@/modules/providers/shared/base/abstract.provider.js';
++import { McpProvider } from '@/modules/providers/shared/mcp/mcp.provider.js';
++import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provider.js';
++import type {
++  IProviderAuth,
++  IProviderMcp,
++  IProviderModels,
++  IProviderRuntime,
++  IProviderSessionSynchronizer,
++  IProviderSessions,
++  IProviderSkills,
++} from '@/shared/interfaces.js';
++import type {
++  CliVersionProbe,
++  LLMProvider,
++  McpScope,
++  ProviderAuthStatus,
++  ProviderCurrentActiveModel,
++  ProviderModelsDefinition,
++  ProviderMcpServer,
++  ProviderSkillSource,
++  UpsertProviderMcpServerInput,
++} from '@/shared/types.js';
++import {
++  AppError,
++  isNewerVersion,
++  probeCliVersion,
++  readJsonConfig,
++  readStringArray,
++  readStringRecord,
++  writeJsonConfig,
++} from '@/shared/utils.js';
++
++import type { AcpAccountProbe } from './acp-account.js';
++import type { AcpModelCache } from './acp-model-cache.js';
++import { createAcpRuntime, type AcpProviderPreset } from './acp-runtime.js';
++import { AcpSessionsProvider } from './acp-sessions.provider.js';
++
++/**
++ * Everything CloudCLI needs to run one ACP agent as a provider. A new ACP
++ * harness is one definition plus its UI entries; see docs in the CoAgent repo
++ * (docs/HARNESSES.md) for the checklist.
++ */
++export type AcpProviderDefinition = {
++  /** Runtime preset: command, args, permission and model/effort mapping. */
++  preset: AcpProviderPreset;
++  /** Human name of the CLI, used in status and error messages, e.g. "Antigravity CLI". */
++  label: string;
++  models: AcpModelCache;
++  account: AcpAccountProbe;
++  /** Shown as the auth method when signed in. */
++  authMethod: string;
++  /** The agent's stdio `mcpServers` JSON config, relative to home. */
++  mcpConfig: string[];
++  /** Skill roots: project-relative and home-relative directories. */
++  skillDirs: { project: string[]; user: string[] };
++};
++
++class AcpProviderAuth implements IProviderAuth {
++  private readonly definition: AcpProviderDefinition;
++
++  constructor(definition: AcpProviderDefinition) {
++    this.definition = definition;
++  }
++
++  checkInstalled(): CliVersionProbe {
++    return probeCliVersion(this.definition.preset.command());
++  }
++
++  async getStatus(): Promise<ProviderAuthStatus> {
++    const { preset, label, account: probe, authMethod } = this.definition;
++    const { installed, exitCode, version: installedVersion } = this.checkInstalled();
++    const minimum = preset.minimumVersion;
++    const versionSupported = Boolean(installedVersion && (!minimum || !isNewerVersion(minimum, installedVersion)));
++    if (!installed || exitCode !== 0 || !versionSupported) {
++      return {
++        provider: preset.provider, installed, installedVersion, authenticated: false, email: null, method: null,
++        error: !installed || exitCode !== 0 ? `${label} is not installed` : `${label} ${minimum} or newer is required`,
++      };
++    }
++    const account = await probe.get();
++    return {
++      provider: preset.provider, installed, installedVersion,
++      authenticated: account.authenticated,
++      // ACP has no standard account field; the agent's identity (plan name, email, …) is the closest.
++      email: account.identity,
++      method: account.authenticated ? authMethod : null,
++      ...(account.authenticated ? {} : { error: account.error ?? probe.signInHint }),
++    };
++  }
++}
++
++class AcpProviderModels implements IProviderModels {
++  private readonly cache: AcpModelCache;
++
++  constructor(cache: AcpModelCache) {
++    this.cache = cache;
++  }
++
++  async getSupportedModels(): Promise<ProviderModelsDefinition> {
++    return this.cache.get();
++  }
++
++  async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {
++    return { model: this.cache.get().DEFAULT };
++  }
++}
++
++/** User-scope stdio servers in an `mcpServers` JSON file (the Gemini-style layout most ACP agents use). */
++class AcpJsonMcpProvider extends McpProvider {
++  private readonly configPath: () => string;
++
++  constructor(provider: LLMProvider, configPath: string[]) {
++    // ACP agents seldom advertise HTTP MCP; keep them stdio-only until one does.
++    super(provider, ['user'], ['stdio']);
++    this.configPath = () => path.join(os.homedir(), ...configPath);
++  }
++
++  protected async readScopedServers(_scope: McpScope): Promise<Record<string, unknown>> {
++    const config = await readJsonConfig(this.configPath());
++    return config.mcpServers && typeof config.mcpServers === 'object' ? config.mcpServers as Record<string, unknown> : {};
++  }
++
++  protected async writeScopedServers(_scope: McpScope, _workspacePath: string, servers: Record<string, unknown>): Promise<void> {
++    const config = await readJsonConfig(this.configPath());
++    config.mcpServers = servers;
++    await writeJsonConfig(this.configPath(), config);
++  }
++
++  protected buildServerConfig(input: UpsertProviderMcpServerInput): Record<string, unknown> {
++    if (!input.command?.trim()) throw new AppError('command is required for stdio MCP servers.', { code: 'MCP_COMMAND_REQUIRED', statusCode: 400 });
++    return { command: input.command, args: input.args ?? [], env: input.env ?? {} };
++  }
++
++  protected normalizeServerConfig(scope: McpScope, name: string, rawConfig: unknown): ProviderMcpServer | null {
++    if (!rawConfig || typeof rawConfig !== 'object') return null;
++    const config = rawConfig as Record<string, unknown>;
++    if (typeof config.command !== 'string') return null;
++    return {
++      provider: this.provider, name, scope, transport: 'stdio', command: config.command,
++      args: readStringArray(config.args), env: readStringRecord(config.env),
++    };
++  }
++}
++
++class AcpSkillsProvider extends SkillsProvider {
++  private readonly dirs: { project: string[]; user: string[] };
++
++  constructor(provider: LLMProvider, dirs: { project: string[]; user: string[] }) {
++    super(provider);
++    this.dirs = dirs;
++  }
++
++  protected async getSkillSources(workspacePath: string): Promise<ProviderSkillSource[]> {
++    return [
++      { scope: 'project', rootDir: path.join(workspacePath, ...this.dirs.project), commandPrefix: '/' },
++      { scope: 'user', rootDir: path.join(os.homedir(), ...this.dirs.user), commandPrefix: '/' },
++    ];
++  }
++
++  protected async getGlobalSkillSource(): Promise<ProviderSkillSource> {
++    return { scope: 'user', rootDir: path.join(os.homedir(), ...this.dirs.user), commandPrefix: '/' };
++  }
++}
++
++/** App-created rows are authoritative; an agent's native history format is not a stable public API. */
++class AcpSessionSynchronizer implements IProviderSessionSynchronizer {
++  async synchronize(): Promise<number> { return 0; }
++  async synchronizeFile(): Promise<string | null> { return null; }
++}
++
++/** A provider assembled from an ACP definition. */
++export class AcpProvider extends AbstractProvider {
++  readonly runtime: IProviderRuntime;
++  readonly models: IProviderModels;
++  readonly mcp: IProviderMcp;
++  readonly auth: IProviderAuth;
++  readonly skills: IProviderSkills;
++  readonly sessions: IProviderSessions;
++  readonly sessionSynchronizer: IProviderSessionSynchronizer;
++
++  constructor(definition: AcpProviderDefinition) {
++    const id = definition.preset.provider;
++    super(id);
++    this.runtime = createAcpRuntime(definition.preset);
++    this.models = new AcpProviderModels(definition.models);
++    this.mcp = new AcpJsonMcpProvider(id, definition.mcpConfig);
++    this.auth = new AcpProviderAuth(definition);
++    this.skills = new AcpSkillsProvider(id, definition.skillDirs);
++    this.sessions = new AcpSessionsProvider(id);
++    this.sessionSynchronizer = new AcpSessionSynchronizer();
++  }
++}
+diff --git a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts b/server/modules/providers/acp/acp-sessions.provider.ts
+similarity index 78%
+rename from server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
+rename to server/modules/providers/acp/acp-sessions.provider.ts
+index baf99667..e82a97cb 100644
+--- a/server/modules/providers/list/antigravity/antigravity-sessions.provider.ts
++++ b/server/modules/providers/acp/acp-sessions.provider.ts
+@@ -1,10 +1,11 @@
+ import { readFile } from 'node:fs/promises';
+ 
+-import { acpTranscript, normalizeAcpUpdate } from '@/modules/providers/acp/acp-runtime.js';
+ import type { IProviderSessions } from '@/shared/interfaces.js';
+-import type { FetchHistoryOptions, FetchHistoryResult, NormalizedMessage } from '@/shared/types.js';
++import type { FetchHistoryOptions, FetchHistoryResult, LLMProvider, NormalizedMessage } from '@/shared/types.js';
+ import { createNormalizedMessage, sliceTailPage } from '@/shared/utils.js';
+ 
++import { acpTranscript, normalizeAcpUpdate } from './acp-runtime.js';
++
+ function normalizeStoredMessage(message: NormalizedMessage): NormalizedMessage {
+   if (message.kind !== 'tool_result' || message.content !== undefined) return message;
+ 
+@@ -17,7 +18,7 @@ function normalizeStoredMessage(message: NormalizedMessage): NormalizedMessage {
+   };
+ }
+ 
+-function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string): NormalizedMessage[] {
++function collapseStreamMessages(provider: LLMProvider, messages: NormalizedMessage[], sessionId: string): NormalizedMessage[] {
+   const collapsed: NormalizedMessage[] = [];
+   const toolUseIndexes = new Map<string, number>();
+   let text = '';
+@@ -26,7 +27,7 @@ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string
+     if (!text) return;
+     collapsed.push(createNormalizedMessage({
+       kind: 'text', role: 'assistant', content: text, timestamp,
+-      sessionId, provider: 'antigravity',
++      sessionId, provider,
+     }));
+     text = '';
+     timestamp = undefined;
+@@ -72,10 +73,21 @@ function collapseStreamMessages(messages: NormalizedMessage[], sessionId: string
+   return collapsed;
+ }
+ 
+-export class AntigravitySessionsProvider implements IProviderSessions {
++/**
++ * History of an ACP session, read from the transcript CloudCLI writes while it
++ * runs. Agents' own conversation stores are private formats, so CloudCLI-owned
++ * transcripts are the source of truth.
++ */
++export class AcpSessionsProvider implements IProviderSessions {
++  private readonly provider: LLMProvider;
++
++  constructor(provider: LLMProvider) {
++    this.provider = provider;
++  }
++
+   normalizeMessage(raw: unknown, sessionId: string | null): NormalizedMessage[] {
+     if (raw && typeof raw === 'object' && 'sessionUpdate' in raw) {
+-      return normalizeAcpUpdate('antigravity', sessionId ?? '', raw as Parameters<typeof normalizeAcpUpdate>[2]);
++      return normalizeAcpUpdate(this.provider, sessionId ?? '', raw as Parameters<typeof normalizeAcpUpdate>[2]);
+     }
+     return [];
+   }
+@@ -89,10 +101,9 @@ export class AntigravitySessionsProvider implements IProviderSessions {
+         try { return [normalizeStoredMessage(JSON.parse(line) as NormalizedMessage)]; } catch { return []; }
+       });
+     } catch {
+-      // agy's native conversation format is private and changes between releases.
+-      // CloudCLI-owned transcripts remain the source of truth for indexed sessions.
++      // No transcript yet (or unreadable): the session has no history CloudCLI can show.
+     }
+-    messages = collapseStreamMessages(messages, sessionId);
++    messages = collapseStreamMessages(this.provider, messages, sessionId);
+     const offset = Math.max(0, options.offset ?? 0);
+     const limit = options.limit === undefined ? 100 : options.limit;
+     const { page, hasMore } = sliceTailPage(messages, limit, offset);
+diff --git a/server/modules/providers/list/antigravity/antigravity-account.ts b/server/modules/providers/list/antigravity/antigravity-account.ts
+index 9d402a14..cce496c4 100644
+--- a/server/modules/providers/list/antigravity/antigravity-account.ts
++++ b/server/modules/providers/list/antigravity/antigravity-account.ts
+@@ -1,27 +1,17 @@
+-import { mkdtemp, rm } from 'node:fs/promises';
+-import os from 'node:os';
+-import path from 'node:path';
+-import { execFile, type ChildProcess } from 'node:child_process';
+-
+-import spawn from 'cross-spawn';
+-
+-import { AcpJsonRpcClient } from '@/modules/providers/acp/acp-json-rpc.client.js';
+-import { extractAcpModels } from '@/modules/providers/acp/acp-runtime.js';
+-import type { AcpSessionResult } from '@/modules/providers/acp/acp.types.js';
++import {
++  createAcpAccountProbe,
++  execCli,
++  type AcpAccount,
++  type AcpAccountProbeDependencies,
++} from '@/modules/providers/acp/acp-account.js';
+ 
+ import { antigravityPreset } from './antigravity-preset.js';
+ 
+ /**
+- * Whether agy is signed in. agy keeps its OAuth token in the OS keyring when
+- * one answers and only falls back to a file, so no path on disk says whether
+- * it is signed in. The one reliable check is the agent itself: `session/new`
+- * succeeds (and names the account tier) only for a signed-in agent. Creating a
+- * session runs no model turn, so the check costs no quota.
+- *
+- * agy saves every session as a conversation, even one that never ran a turn,
+- * and `session/close` does not remove it. The probe's session is therefore
+- * deleted with `agy conversations clean` once the agent has exited, or each
+- * probe would leave an empty "(untitled)" conversation behind.
++ * agy keeps its OAuth token in the OS keyring when one answers, so sign-in is
++ * probed through ACP (see acp-account.ts). agy saves every session as a
++ * conversation, even one that never ran a turn, and `session/close` does not
++ * remove it, so the probe's session is deleted with `agy conversations clean`.
+  */
+ export type AntigravityAccount = {
+   authenticated: boolean;
+@@ -30,124 +20,38 @@ export type AntigravityAccount = {
+   error: string | null;
+ };
+ 
+-type ProbeDependencies = {
+-  spawnProcess?: (command: string, args: string[], options: {
+-    cwd: string;
+-    env: NodeJS.ProcessEnv;
+-    stdio: ['pipe', 'pipe', 'pipe'];
+-  }) => ChildProcess;
+-  now?: () => number;
+-  timeoutMs?: number;
++export const antigravityAccountProbe = createAcpAccountProbe({
++  preset: antigravityPreset,
++  signInHint: 'Not signed in; run agy and sign in first',
++  readIdentity(session) {
++    const tier = (session._meta as { antigravity?: { tier?: { name?: unknown } } } | undefined)?.antigravity?.tier?.name;
++    return typeof tier === 'string' ? tier : null;
++  },
++  deleteSession: (binary, sessionId) => execCli(binary, ['conversations', 'clean', '--yes', sessionId]),
++});
++
++type ProbeDependencies = Omit<AcpAccountProbeDependencies, 'deleteSession'> & {
+   /** Deletes one saved agy conversation by id. */
+   deleteConversation?: (conversationId: string) => Promise<void>;
+ };
+ 
+-const deleteAgyConversation = (conversationId: string): Promise<void> => new Promise((resolve, reject) => {
+-  execFile(
+-    antigravityPreset.command(),
+-    ['conversations', 'clean', '--yes', conversationId],
+-    { timeout: 15_000, env: process.env },
+-    (error) => (error ? reject(error) : resolve()),
+-  );
+-});
+-
+-/** Resolves once the child has exited, or after `ms` if it never says so. */
+-const waitForExit = (child: ChildProcess, ms: number): Promise<void> => new Promise((resolve) => {
+-  if (child.exitCode !== null && child.exitCode !== undefined) {
+-    resolve();
+-    return;
+-  }
+-  const timer = setTimeout(resolve, ms);
+-  timer.unref?.();
+-  child.once('exit', () => {
+-    clearTimeout(timer);
+-    resolve();
+-  });
+-});
+-
+-/** A signed-in result stays good for a while; a signed-out one is retried soon so a fresh login shows up quickly. */
+-const SIGNED_IN_TTL_MS = 5 * 60_000;
+-const SIGNED_OUT_TTL_MS = 15_000;
+-
+-let cached: { value: AntigravityAccount; at: number } | null = null;
+-let inflight: Promise<AntigravityAccount> | null = null;
+-
+-const NOT_SIGNED_IN = /not (logged|signed) in|authenticat|auth_required|login/i;
+-
+-async function runProbe(dependencies: ProbeDependencies): Promise<AntigravityAccount> {
+-  const timeoutMs = dependencies.timeoutMs ?? 30_000;
+-  const cwd = await mkdtemp(path.join(os.tmpdir(), 'cloudcli-agy-probe-'));
+-  const child = (dependencies.spawnProcess ?? spawn)(antigravityPreset.command(), antigravityPreset.args, {
+-    cwd,
+-    env: process.env,
+-    stdio: ['pipe', 'pipe', 'pipe'],
+-  });
+-  child.stderr?.on('data', () => undefined);
+-  const client = new AcpJsonRpcClient(child);
+-  // The agent may ask the client things while it starts; a probe answers none of them.
+-  client.on('request', (message: { id?: string | number; method?: string }) => {
+-    if (message.id !== undefined) client.respondError(message.id, -32601, `Not supported: ${message.method ?? ''}`);
+-  });
+-  let probeSessionId: string | null = null;
+-  try {
+-    const init = await client.call('initialize', {
+-      protocolVersion: 1,
+-      clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false },
+-      clientInfo: { name: 'cloudcli-account-probe', version: '1' },
+-    }, timeoutMs) as { agentCapabilities?: { sessionCapabilities?: { close?: unknown } } };
+-    const session = await client.call('session/new', { cwd, mcpServers: [] }, timeoutMs) as AcpSessionResult & {
+-      _meta?: { antigravity?: { tier?: { name?: unknown } } };
+-    };
+-    probeSessionId = typeof session.sessionId === 'string' && session.sessionId ? session.sessionId : null;
+-    extractAcpModels(session, antigravityPreset);
+-    const tierName = session._meta?.antigravity?.tier?.name;
+-    if (session.sessionId && init.agentCapabilities?.sessionCapabilities?.close) {
+-      await client.call('session/close', { sessionId: session.sessionId }, 5_000).catch(() => undefined);
+-    }
+-    return { authenticated: Boolean(session.sessionId), tier: typeof tierName === 'string' ? tierName : null, error: null };
+-  } catch (error) {
+-    const message = error instanceof Error ? error.message : String(error);
+-    return {
+-      authenticated: false,
+-      tier: null,
+-      error: NOT_SIGNED_IN.test(message) ? 'Not signed in; run agy and sign in first' : message,
+-    };
+-  } finally {
+-    client.close();
+-    const exited = waitForExit(child, 3_000);
+-    child.kill();
+-    await exited;
+-    if (probeSessionId) {
+-      // Best effort: a conversation left behind is clutter, not a failed probe.
+-      await (dependencies.deleteConversation ?? deleteAgyConversation)(probeSessionId).catch(() => undefined);
+-    }
+-    await rm(cwd, { recursive: true, force: true }).catch(() => undefined);
+-  }
+-}
++/** One view per probe result, so callers sharing a probe (or its cache) get the same object. */
++const views = new WeakMap<AcpAccount, AntigravityAccount>();
+ 
+-/** Probes agy's sign-in through ACP, cached, with concurrent callers sharing one probe. */
+ export async function getAntigravityAccount(
+   options: { force?: boolean } = {},
+-  dependencies: ProbeDependencies = {},
++  { deleteConversation, ...dependencies }: ProbeDependencies = {},
+ ): Promise<AntigravityAccount> {
+-  const now = (dependencies.now ?? Date.now)();
+-  if (!options.force && cached) {
+-    const ttl = cached.value.authenticated ? SIGNED_IN_TTL_MS : SIGNED_OUT_TTL_MS;
+-    if (now - cached.at < ttl) return cached.value;
++  const account = await antigravityAccountProbe.get(options, { ...dependencies, deleteSession: deleteConversation });
++  let view = views.get(account);
++  if (!view) {
++    view = { authenticated: account.authenticated, tier: account.identity, error: account.error };
++    views.set(account, view);
+   }
+-  inflight ??= runProbe(dependencies)
+-    .then((value) => {
+-      cached = { value, at: (dependencies.now ?? Date.now)() };
+-      return value;
+-    })
+-    .finally(() => {
+-      inflight = null;
+-    });
+-  return inflight;
++  return view;
+ }
+ 
+ /** Test hook. */
+ export function resetAntigravityAccountCache(): void {
+-  cached = null;
+-  inflight = null;
++  antigravityAccountProbe.reset();
+ }
+diff --git a/server/modules/providers/list/antigravity/antigravity-auth.provider.ts b/server/modules/providers/list/antigravity/antigravity-auth.provider.ts
+deleted file mode 100644
+index 50632277..00000000
+--- a/server/modules/providers/list/antigravity/antigravity-auth.provider.ts
++++ /dev/null
+@@ -1,35 +0,0 @@
+-import type { IProviderAuth } from '@/shared/interfaces.js';
+-import type { CliVersionProbe, ProviderAuthStatus } from '@/shared/types.js';
+-import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
+-
+-import { getAntigravityAccount } from './antigravity-account.js';
+-import { ANTIGRAVITY_MINIMUM_VERSION, resolveAntigravityBinary } from './antigravity-preset.js';
+-
+-export class AntigravityProviderAuth implements IProviderAuth {
+-  checkInstalled(): CliVersionProbe {
+-    return probeCliVersion(resolveAntigravityBinary());
+-  }
+-
+-  async getStatus(): Promise<ProviderAuthStatus> {
+-    const { installed, exitCode, version: installedVersion } = this.checkInstalled();
+-    const versionSupported = Boolean(installedVersion && !isNewerVersion(ANTIGRAVITY_MINIMUM_VERSION, installedVersion));
+-    if (!installed || exitCode !== 0 || !versionSupported) {
+-      return {
+-        provider: 'antigravity', installed, installedVersion, authenticated: false, email: null, method: null,
+-        error: !installed || exitCode !== 0
+-          ? 'Antigravity CLI is not installed'
+-          : `Antigravity CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer is required`,
+-      };
+-    }
+-    // agy keeps its token in the OS keyring when it can, so ask the agent itself.
+-    const account = await getAntigravityAccount();
+-    return {
+-      provider: 'antigravity', installed, installedVersion,
+-      authenticated: account.authenticated,
+-      // agy does not report the account email over ACP; the plan name is the closest identity it gives.
+-      email: account.tier,
+-      method: account.authenticated ? 'agy' : null,
+-      ...(account.authenticated ? {} : { error: account.error ?? 'Not signed in; run agy and sign in first' }),
+-    };
+-  }
+-}
+diff --git a/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts b/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
+deleted file mode 100644
+index ece96b13..00000000
+--- a/server/modules/providers/list/antigravity/antigravity-mcp.provider.ts
++++ /dev/null
+@@ -1,41 +0,0 @@
+-import os from 'node:os';
+-import path from 'node:path';
+-
+-import { McpProvider } from '@/modules/providers/shared/mcp/mcp.provider.js';
+-import type { McpScope, ProviderMcpServer, UpsertProviderMcpServerInput } from '@/shared/types.js';
+-import { AppError, readJsonConfig, readStringArray, readStringRecord, writeJsonConfig } from '@/shared/utils.js';
+-
+-const configPath = () => path.join(os.homedir(), '.gemini', 'config', 'mcp_config.json');
+-
+-export class AntigravityMcpProvider extends McpProvider {
+-  constructor() {
+-    // agy's ACP handshake does not advertise HTTP MCP. Keep this preset stdio-only.
+-    super('antigravity', ['user'], ['stdio']);
+-  }
+-
+-  protected async readScopedServers(_scope: McpScope): Promise<Record<string, unknown>> {
+-    const config = await readJsonConfig(configPath());
+-    return config.mcpServers && typeof config.mcpServers === 'object' ? config.mcpServers as Record<string, unknown> : {};
+-  }
+-
+-  protected async writeScopedServers(_scope: McpScope, _workspacePath: string, servers: Record<string, unknown>): Promise<void> {
+-    const config = await readJsonConfig(configPath());
+-    config.mcpServers = servers;
+-    await writeJsonConfig(configPath(), config);
+-  }
+-
+-  protected buildServerConfig(input: UpsertProviderMcpServerInput): Record<string, unknown> {
+-    if (!input.command?.trim()) throw new AppError('command is required for stdio MCP servers.', { code: 'MCP_COMMAND_REQUIRED', statusCode: 400 });
+-    return { command: input.command, args: input.args ?? [], env: input.env ?? {} };
+-  }
+-
+-  protected normalizeServerConfig(scope: McpScope, name: string, rawConfig: unknown): ProviderMcpServer | null {
+-    if (!rawConfig || typeof rawConfig !== 'object') return null;
+-    const config = rawConfig as Record<string, unknown>;
+-    if (typeof config.command !== 'string') return null;
+-    return {
+-      provider: 'antigravity', name, scope, transport: 'stdio', command: config.command,
+-      args: readStringArray(config.args), env: readStringRecord(config.env),
+-    };
+-  }
+-}
+diff --git a/server/modules/providers/list/antigravity/antigravity-model-cache.ts b/server/modules/providers/list/antigravity/antigravity-model-cache.ts
+index 0ca6c529..eda85a50 100644
+--- a/server/modules/providers/list/antigravity/antigravity-model-cache.ts
++++ b/server/modules/providers/list/antigravity/antigravity-model-cache.ts
+@@ -1,19 +1,6 @@
+-import type { ProviderModelsDefinition } from '@/shared/types.js';
++import { createAcpModelCache } from '@/modules/providers/acp/acp-model-cache.js';
+ 
+-let models: ProviderModelsDefinition = {
++export const antigravityModelCache = createAcpModelCache({
+   OPTIONS: [{ value: 'gemini-4-hydrogen-high', label: 'Gemini 4 Hydrogen (high)' }],
+   DEFAULT: 'gemini-4-hydrogen-high',
+-};
+-
+-export const antigravityModelCache = {
+-  get(): ProviderModelsDefinition {
+-    return models;
+-  },
+-  update(values: Array<{ value: string; label: string }>, selected?: string): void {
+-    if (values.length === 0) return;
+-    models = {
+-      OPTIONS: values,
+-      DEFAULT: selected && values.some((entry) => entry.value === selected) ? selected : values[0]!.value,
+-    };
+-  },
+-};
++});
+diff --git a/server/modules/providers/list/antigravity/antigravity-models.provider.ts b/server/modules/providers/list/antigravity/antigravity-models.provider.ts
+deleted file mode 100644
+index 9608b829..00000000
+--- a/server/modules/providers/list/antigravity/antigravity-models.provider.ts
++++ /dev/null
+@@ -1,14 +0,0 @@
+-import type { IProviderModels } from '@/shared/interfaces.js';
+-import type { ProviderCurrentActiveModel, ProviderModelsDefinition } from '@/shared/types.js';
+-
+-import { antigravityModelCache } from './antigravity-model-cache.js';
+-
+-export class AntigravityProviderModels implements IProviderModels {
+-  async getSupportedModels(): Promise<ProviderModelsDefinition> {
+-    return antigravityModelCache.get();
+-  }
+-
+-  async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {
+-    return { model: antigravityModelCache.get().DEFAULT };
+-  }
+-}
+diff --git a/server/modules/providers/list/antigravity/antigravity-preset.ts b/server/modules/providers/list/antigravity/antigravity-preset.ts
+index 549f8c6a..525eda1b 100644
+--- a/server/modules/providers/list/antigravity/antigravity-preset.ts
++++ b/server/modules/providers/list/antigravity/antigravity-preset.ts
+@@ -1,53 +1,20 @@
+-import { accessSync, constants } from 'node:fs';
+-import os from 'node:os';
+-import path from 'node:path';
+-
++import {
++  assertCliVersion,
++  resolveCliBinary,
++  type BinaryResolutionDependencies,
++} from '@/modules/providers/acp/acp-binary.js';
+ import type { AcpProviderPreset } from '@/modules/providers/acp/acp-runtime.js';
+-import { isNewerVersion, probeCliVersion } from '@/shared/utils.js';
+ 
+ import { antigravityModelCache } from './antigravity-model-cache.js';
+ 
+ export const ANTIGRAVITY_MINIMUM_VERSION = '1.5.12';
+ 
+-type BinaryResolutionDependencies = {
+-  env?: NodeJS.ProcessEnv;
+-  homeDirectory?: string;
+-  isExecutable?: (filePath: string) => boolean;
+-};
+-
+-export const resolveAntigravityBinary = (dependencies: BinaryResolutionDependencies = {}): string => {
+-  const env = dependencies.env ?? process.env;
+-  const configured = env.ANTIGRAVITY_BINARY_PATH?.trim() || env.AGY_BINARY_PATH?.trim();
+-  if (configured) return configured;
+-
+-  const isExecutable = dependencies.isExecutable ?? ((filePath: string) => {
+-    try {
+-      accessSync(filePath, constants.X_OK);
+-      return true;
+-    } catch {
+-      return false;
+-    }
+-  });
+-  const extensions = process.platform === 'win32'
+-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';')
+-    : [''];
+-  const pathHasAgy = (env.PATH ?? '').split(path.delimiter).some((directory) =>
+-    directory && extensions.some((extension) => isExecutable(path.join(directory, `agy${extension.toLowerCase()}`))));
+-  if (pathHasAgy) return 'agy';
+-
+-  const userBinary = path.join(dependencies.homeDirectory ?? os.homedir(), '.local', 'bin', 'agy');
+-  return isExecutable(userBinary) ? userBinary : 'agy';
+-};
+-
+-export function assertAntigravityVersion(): void {
+-  const probe = probeCliVersion(resolveAntigravityBinary());
+-  if (!probe.installed || probe.exitCode !== 0 || !probe.version) {
+-    throw new Error('Antigravity CLI (agy) is not installed or did not report a version');
+-  }
+-  if (isNewerVersion(ANTIGRAVITY_MINIMUM_VERSION, probe.version)) {
+-    throw new Error(`Antigravity CLI ${ANTIGRAVITY_MINIMUM_VERSION} or newer is required (found ${probe.version})`);
+-  }
+-}
++/** agy: env override → PATH → `~/.local/bin` (the official installer's target, missing from systemd's PATH). */
++export const resolveAntigravityBinary = (dependencies: BinaryResolutionDependencies = {}): string => resolveCliBinary({
++  name: 'agy',
++  envVars: ['ANTIGRAVITY_BINARY_PATH', 'AGY_BINARY_PATH'],
++  fallbackDirs: [['.local', 'bin']],
++}, dependencies);
+ 
+ export const antigravityPreset: AcpProviderPreset = {
+   provider: 'antigravity',
+@@ -56,10 +23,11 @@ export const antigravityPreset: AcpProviderPreset = {
+   minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
+   updateModels: antigravityModelCache.update,
+   async assertAvailable() {
+-    assertAntigravityVersion();
++    assertCliVersion(resolveAntigravityBinary(), 'Antigravity CLI (agy)', ANTIGRAVITY_MINIMUM_VERSION);
+     // OAuth presence is reported by the auth endpoint, but absence must not
+     // prevent API-key/agent-platform auth methods negotiated by initialize.
+   },
++  // agy has no yolo mode: bypass runs `default` and auto-allows every request.
+   mapPermissionMode(mode) {
+     if (mode === 'acceptEdits') return { modeId: 'accept-edits', autoApprove: false };
+     if (mode === 'plan') return { modeId: 'plan', autoApprove: false };
+diff --git a/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts b/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
+deleted file mode 100644
+index ba1d2934..00000000
+--- a/server/modules/providers/list/antigravity/antigravity-session-synchronizer.provider.ts
++++ /dev/null
+@@ -1,7 +0,0 @@
+-import type { IProviderSessionSynchronizer } from '@/shared/interfaces.js';
+-
+-/** App-created rows are authoritative; agy's native history format is not a stable public API. */
+-export class AntigravitySessionSynchronizer implements IProviderSessionSynchronizer {
+-  async synchronize(): Promise<number> { return 0; }
+-  async synchronizeFile(): Promise<string | null> { return null; }
+-}
+diff --git a/server/modules/providers/list/antigravity/antigravity-skills.provider.ts b/server/modules/providers/list/antigravity/antigravity-skills.provider.ts
+deleted file mode 100644
+index 328208f1..00000000
+--- a/server/modules/providers/list/antigravity/antigravity-skills.provider.ts
++++ /dev/null
+@@ -1,18 +0,0 @@
+-import os from 'node:os';
+-import path from 'node:path';
+-
+-import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provider.js';
+-import type { ProviderSkillSource } from '@/shared/types.js';
+-
+-export class AntigravitySkillsProvider extends SkillsProvider {
+-  constructor() { super('antigravity'); }
+-  protected async getSkillSources(workspacePath: string): Promise<ProviderSkillSource[]> {
+-    return [
+-      { scope: 'project', rootDir: path.join(workspacePath, '.agents', 'skills'), commandPrefix: '/' },
+-      { scope: 'user', rootDir: path.join(os.homedir(), '.agents', 'skills'), commandPrefix: '/' },
+-    ];
+-  }
+-  protected async getGlobalSkillSource(): Promise<ProviderSkillSource> {
+-    return { scope: 'user', rootDir: path.join(os.homedir(), '.agents', 'skills'), commandPrefix: '/' };
+-  }
+-}
+diff --git a/server/modules/providers/list/antigravity/antigravity.provider.ts b/server/modules/providers/list/antigravity/antigravity.provider.ts
+index e1ca2c45..bd438bfb 100644
+--- a/server/modules/providers/list/antigravity/antigravity.provider.ts
++++ b/server/modules/providers/list/antigravity/antigravity.provider.ts
+@@ -1,21 +1,19 @@
+-import { createAcpRuntime } from '@/modules/providers/acp/acp-runtime.js';
+-import { AbstractProvider } from '@/modules/providers/shared/base/abstract.provider.js';
++import { AcpProvider, type AcpProviderDefinition } from '@/modules/providers/acp/acp-provider.js';
+ 
+-import { AntigravityProviderAuth } from './antigravity-auth.provider.js';
+-import { AntigravityMcpProvider } from './antigravity-mcp.provider.js';
+-import { AntigravityProviderModels } from './antigravity-models.provider.js';
++import { antigravityAccountProbe } from './antigravity-account.js';
++import { antigravityModelCache } from './antigravity-model-cache.js';
+ import { antigravityPreset } from './antigravity-preset.js';
+-import { AntigravitySessionSynchronizer } from './antigravity-session-synchronizer.provider.js';
+-import { AntigravitySessionsProvider } from './antigravity-sessions.provider.js';
+-import { AntigravitySkillsProvider } from './antigravity-skills.provider.js';
+ 
+-export class AntigravityProvider extends AbstractProvider {
+-  readonly runtime = createAcpRuntime(antigravityPreset);
+-  readonly models = new AntigravityProviderModels();
+-  readonly mcp = new AntigravityMcpProvider();
+-  readonly auth = new AntigravityProviderAuth();
+-  readonly skills = new AntigravitySkillsProvider();
+-  readonly sessions = new AntigravitySessionsProvider();
+-  readonly sessionSynchronizer = new AntigravitySessionSynchronizer();
+-  constructor() { super('antigravity'); }
++export const antigravityDefinition: AcpProviderDefinition = {
++  preset: antigravityPreset,
++  label: 'Antigravity CLI',
++  models: antigravityModelCache,
++  account: antigravityAccountProbe,
++  authMethod: 'agy',
++  mcpConfig: ['.gemini', 'config', 'mcp_config.json'],
++  skillDirs: { project: ['.agents', 'skills'], user: ['.agents', 'skills'] },
++};
++
++export class AntigravityProvider extends AcpProvider {
++  constructor() { super(antigravityDefinition); }
+ }
+diff --git a/server/modules/providers/tests/acp-provider.test.ts b/server/modules/providers/tests/acp-provider.test.ts
+index eafe32a6..5bee04ee 100644
+--- a/server/modules/providers/tests/acp-provider.test.ts
++++ b/server/modules/providers/tests/acp-provider.test.ts
+@@ -18,7 +18,7 @@ import {
+   antigravityPreset,
+   resolveAntigravityBinary,
+ } from '@/modules/providers/list/antigravity/antigravity-preset.js';
+-import { AntigravitySessionsProvider } from '@/modules/providers/list/antigravity/antigravity-sessions.provider.js';
++import { AcpSessionsProvider } from '@/modules/providers/acp/acp-sessions.provider.js';
+ import type { NormalizedMessage, ProviderRuntimeContext, ProviderRuntimeWriter } from '@/shared/types.js';
+ 
+ const FIXTURE = fileURLToPath(new URL('./fixtures/antigravity-acp.ndjson', import.meta.url));
+@@ -165,7 +165,7 @@ test('ACP tool updates emit results at completion and only input-bearing live up
+ });
+ 
+ test('Antigravity history upgrades legacy tool results and preserves current tool results', async () => {
+-  const result = await new AntigravitySessionsProvider().fetchHistory('app-session', {
++  const result = await new AcpSessionsProvider('antigravity').fetchHistory('app-session', {
+     transcriptPath: HISTORY_FIXTURE,
+   });
+   const toolResults = result.messages.filter((message) => message.kind === 'tool_result');
+-- 
+2.53.0
+

@@ -1,7 +1,7 @@
 From 9428b3fcadcc51bab6415e2b0ba44923248f03e0 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 09:04:17 +0000
-Subject: [PATCH 29/29] fix(version): ignore pre-release suffixes when checking
+Subject: [PATCH 29/32] fix(version): ignore pre-release suffixes when checking
  for updates
 
 compareVersions split on dots and ran Number() on each part, so the

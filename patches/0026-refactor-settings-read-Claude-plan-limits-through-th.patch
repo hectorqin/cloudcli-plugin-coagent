@@ -1,7 +1,7 @@
 From a76a9a873a094df1f1aee810b8196e61a827c66e Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 08:36:41 +0000
-Subject: [PATCH 26/29] refactor(settings): read Claude plan limits through the
+Subject: [PATCH 26/32] refactor(settings): read Claude plan limits through the
  Agent SDK
 
 The usage panel no longer reads ~/.claude/.credentials.json or calls the

@@ -1,7 +1,7 @@
 From 21392b081fc8396f410839c08af8090d535335a6 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 08:01:39 +0000
-Subject: [PATCH 23/29] feat(ui): use the official Antigravity mark
+Subject: [PATCH 23/32] feat(ui): use the official Antigravity mark
 
 The SVG comes from lobe-icons (MIT). It is served as a static file because its
 masks and filters use fixed ids that would collide when inlined more than once.

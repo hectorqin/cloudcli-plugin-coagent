@@ -1,7 +1,7 @@
 From 117a2f205500dc4579b1b5268cd79f0f2877f183 Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Thu, 3 Dec 2026 03:23:34 +0000
-Subject: [PATCH 17/29] fix(antigravity): include provider in model selectors
+Subject: [PATCH 17/32] fix(antigravity): include provider in model selectors
 
 ---
  server/modules/commands/commands.routes.ts             |  3 ++-

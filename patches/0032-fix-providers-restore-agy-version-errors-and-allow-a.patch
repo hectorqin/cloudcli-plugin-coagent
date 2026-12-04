@@ -1,0 +1,213 @@
+From be588474f690444dee7d4fc646c7d4e4260be51e Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Fri, 4 Dec 2026 08:14:44 +0000
+Subject: [PATCH 32/32] fix(providers): restore agy version errors and allow a
+ custom ACP MCP provider
+
+- assertCliVersion takes separate labels for the "missing" and "too old"
+  errors, so agy again reports "Antigravity CLI (agy) is not installed ..."
+  and "Antigravity CLI 1.5.12 or newer is required (found X)" verbatim
+- AcpProviderDefinition.createMcp lets a harness whose MCP config is not a
+  user-scope, stdio-only mcpServers JSON bring its own provider; agy keeps
+  the default
+- describe what adding an ACP harness involves instead of pointing to a
+  document outside this repository
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/modules/providers/acp/acp-binary.ts    | 13 +++-
+ server/modules/providers/acp/acp-provider.ts  | 20 ++++--
+ .../list/antigravity/antigravity-preset.ts    |  5 +-
+ .../providers/tests/acp-factory.test.ts       | 69 ++++++++++++++++++-
+ 4 files changed, 97 insertions(+), 10 deletions(-)
+
+diff --git a/server/modules/providers/acp/acp-binary.ts b/server/modules/providers/acp/acp-binary.ts
+index f7a3690a..df78ed01 100644
+--- a/server/modules/providers/acp/acp-binary.ts
++++ b/server/modules/providers/acp/acp-binary.ts
+@@ -55,13 +55,20 @@ export function resolveCliBinary(spec: CliBinarySpec, dependencies: BinaryResolu
+   return spec.name;
+ }
+ 
++/**
++ * How the CLI is named in errors: one label for both, or separate ones when the
++ * "missing" error should name the executable but the version error should not.
++ */
++export type CliVersionLabel = string | { missing: string; version: string };
++
+ /** Throws when the binary is missing or older than `minimumVersion`. */
+-export function assertCliVersion(binary: string, label: string, minimumVersion?: string): void {
++export function assertCliVersion(binary: string, label: CliVersionLabel, minimumVersion?: string): void {
++  const labels = typeof label === 'string' ? { missing: label, version: label } : label;
+   const probe = probeCliVersion(binary);
+   if (!probe.installed || probe.exitCode !== 0 || !probe.version) {
+-    throw new Error(`${label} is not installed or did not report a version`);
++    throw new Error(`${labels.missing} is not installed or did not report a version`);
+   }
+   if (minimumVersion && isNewerVersion(minimumVersion, probe.version)) {
+-    throw new Error(`${label} ${minimumVersion} or newer is required (found ${probe.version})`);
++    throw new Error(`${labels.version} ${minimumVersion} or newer is required (found ${probe.version})`);
+   }
+ }
+diff --git a/server/modules/providers/acp/acp-provider.ts b/server/modules/providers/acp/acp-provider.ts
+index c67a8f91..464aeb01 100644
+--- a/server/modules/providers/acp/acp-provider.ts
++++ b/server/modules/providers/acp/acp-provider.ts
+@@ -40,9 +40,14 @@ import { createAcpRuntime, type AcpProviderPreset } from './acp-runtime.js';
+ import { AcpSessionsProvider } from './acp-sessions.provider.js';
+ 
+ /**
+- * Everything CloudCLI needs to run one ACP agent as a provider. A new ACP
+- * harness is one definition plus its UI entries; see docs in the CoAgent repo
+- * (docs/HARNESSES.md) for the checklist.
++ * Everything CloudCLI needs to run one ACP agent as a provider. Adding an ACP
++ * harness takes one definition (with its preset, account probe and model
++ * cache) and a subclass of AcpProvider, plus the places that list providers by
++ * name: the `LLMProvider` union (server/shared/types.ts and src/shared/types.ts),
++ * provider.registry.ts, a database migration widening the provider CHECK
++ * constraints (server/modules/database), the provider services that switch on
++ * the id (capabilities, CLI, usage), and the frontend's provider lists, logo,
++ * labels and i18n strings.
+  */
+ export type AcpProviderDefinition = {
+   /** Runtime preset: command, args, permission and model/effort mapping. */
+@@ -53,8 +58,13 @@ export type AcpProviderDefinition = {
+   account: AcpAccountProbe;
+   /** Shown as the auth method when signed in. */
+   authMethod: string;
+-  /** The agent's stdio `mcpServers` JSON config, relative to home. */
++  /**
++   * The agent's stdio `mcpServers` JSON config, relative to home. Used by the
++   * default MCP provider (user scope, stdio only, Gemini-style JSON).
++   */
+   mcpConfig: string[];
++  /** Replaces the default MCP provider for agents with a different config layout. */
++  createMcp?(provider: LLMProvider): IProviderMcp;
+   /** Skill roots: project-relative and home-relative directories. */
+   skillDirs: { project: string[]; user: string[] };
+ };
+@@ -187,7 +197,7 @@ export class AcpProvider extends AbstractProvider {
+     super(id);
+     this.runtime = createAcpRuntime(definition.preset);
+     this.models = new AcpProviderModels(definition.models);
+-    this.mcp = new AcpJsonMcpProvider(id, definition.mcpConfig);
++    this.mcp = definition.createMcp?.(id) ?? new AcpJsonMcpProvider(id, definition.mcpConfig);
+     this.auth = new AcpProviderAuth(definition);
+     this.skills = new AcpSkillsProvider(id, definition.skillDirs);
+     this.sessions = new AcpSessionsProvider(id);
+diff --git a/server/modules/providers/list/antigravity/antigravity-preset.ts b/server/modules/providers/list/antigravity/antigravity-preset.ts
+index 525eda1b..2e51a873 100644
+--- a/server/modules/providers/list/antigravity/antigravity-preset.ts
++++ b/server/modules/providers/list/antigravity/antigravity-preset.ts
+@@ -23,7 +23,10 @@ export const antigravityPreset: AcpProviderPreset = {
+   minimumVersion: ANTIGRAVITY_MINIMUM_VERSION,
+   updateModels: antigravityModelCache.update,
+   async assertAvailable() {
+-    assertCliVersion(resolveAntigravityBinary(), 'Antigravity CLI (agy)', ANTIGRAVITY_MINIMUM_VERSION);
++    assertCliVersion(resolveAntigravityBinary(), {
++      missing: 'Antigravity CLI (agy)',
++      version: 'Antigravity CLI',
++    }, ANTIGRAVITY_MINIMUM_VERSION);
+     // OAuth presence is reported by the auth endpoint, but absence must not
+     // prevent API-key/agent-platform auth methods negotiated by initialize.
+   },
+diff --git a/server/modules/providers/tests/acp-factory.test.ts b/server/modules/providers/tests/acp-factory.test.ts
+index 2d26f474..52050425 100644
+--- a/server/modules/providers/tests/acp-factory.test.ts
++++ b/server/modules/providers/tests/acp-factory.test.ts
+@@ -13,10 +13,12 @@ import {
+   type AcpAccount,
+   type AcpAccountProbe,
+ } from '@/modules/providers/acp/acp-account.js';
+-import { resolveCliBinary } from '@/modules/providers/acp/acp-binary.js';
++import { assertCliVersion, resolveCliBinary } from '@/modules/providers/acp/acp-binary.js';
+ import { createAcpModelCache } from '@/modules/providers/acp/acp-model-cache.js';
+ import { AcpProvider, type AcpProviderDefinition } from '@/modules/providers/acp/acp-provider.js';
+ import type { AcpProviderPreset } from '@/modules/providers/acp/acp-runtime.js';
++import { antigravityPreset } from '@/modules/providers/list/antigravity/antigravity-preset.js';
++import type { IProviderMcp } from '@/shared/interfaces.js';
+ 
+ const patchHomeDir = (nextHomeDir: string) => {
+   const original = os.homedir;
+@@ -304,6 +306,51 @@ test('deleteSession runs after the agent exits, gets the binary, and its failure
+   assert.equal((await plain.get({}, { spawnProcess: fakeAgent(signedIn).spawnProcess })).authenticated, true);
+ });
+ 
++// ---------------------------------------------------------------------------
++// assertCliVersion and the agy preset's availability check
++// ---------------------------------------------------------------------------
++
++test('assertCliVersion uses one label for both errors when given a string', { skip: process.platform === 'win32' }, async () => {
++  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-factory-version-'));
++  try {
++    assert.throws(
++      () => assertCliVersion(path.join(dir, 'missing'), 'Fake CLI', '1.0.0'),
++      { message: 'Fake CLI is not installed or did not report a version' },
++    );
++    const old = await writeVersionScript(dir, '0.9.0');
++    assert.throws(() => assertCliVersion(old, 'Fake CLI', '1.0.0'), { message: 'Fake CLI 1.0.0 or newer is required (found 0.9.0)' });
++    assert.doesNotThrow(() => assertCliVersion(old, 'Fake CLI'));
++  } finally {
++    await fs.rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('agy assertAvailable keeps its exact missing and too-old messages', { skip: process.platform === 'win32' }, async () => {
++  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-factory-agy-'));
++  const saved = { ANTIGRAVITY_BINARY_PATH: process.env.ANTIGRAVITY_BINARY_PATH, AGY_BINARY_PATH: process.env.AGY_BINARY_PATH };
++  try {
++    delete process.env.AGY_BINARY_PATH;
++    process.env.ANTIGRAVITY_BINARY_PATH = path.join(dir, 'missing-agy');
++    await assert.rejects(antigravityPreset.assertAvailable!(), {
++      message: 'Antigravity CLI (agy) is not installed or did not report a version',
++    });
++
++    process.env.ANTIGRAVITY_BINARY_PATH = await writeVersionScript(dir, '1.5.11');
++    await assert.rejects(antigravityPreset.assertAvailable!(), {
++      message: 'Antigravity CLI 1.5.12 or newer is required (found 1.5.11)',
++    });
++
++    process.env.ANTIGRAVITY_BINARY_PATH = await writeVersionScript(dir, '1.5.12');
++    await antigravityPreset.assertAvailable!();
++  } finally {
++    for (const [key, value] of Object.entries(saved)) {
++      if (value === undefined) delete process.env[key];
++      else process.env[key] = value;
++    }
++    await fs.rm(dir, { recursive: true, force: true });
++  }
++});
++
+ // ---------------------------------------------------------------------------
+ // AcpProvider assembled from a definition
+ // ---------------------------------------------------------------------------
+@@ -455,6 +502,26 @@ test('AcpProvider MCP reads and writes user stdio servers in the configured JSON
+   }
+ });
+ 
++test('AcpProvider uses a definition MCP provider when one is given', async () => {
++  const created: string[] = [];
++  const custom: IProviderMcp = {
++    listServers: async () => ({ user: [], local: [], project: [] }),
++    listServersForScope: async () => [],
++    upsertServer: async () => {
++      throw new Error('custom');
++    },
++    removeServer: async (input) => ({ removed: false, provider: 'antigravity', name: input.name, scope: 'user' }),
++  };
++  const provider = new AcpProvider(fakeDefinition({
++    createMcp(id) {
++      created.push(id);
++      return custom;
++    },
++  }));
++  assert.equal(provider.mcp, custom);
++  assert.deepEqual(created, ['antigravity']);
++});
++
+ test('AcpProvider skills come from the project and home directories in the definition', async () => {
+   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-factory-skills-'));
+   const home = path.join(root, 'home');
+-- 
+2.53.0
+
