@@ -2559,7 +2559,7 @@ describe('first-class review protocol', () => {
     const reviewed = await requestAndReviewer(w, { provider: 'antigravity' });
     expect(reviewed.response.text).toContain('Google 条款可能将此用法视为第三方 agent 循环');
     expect(reviewed.reviewer.provider).toBe('antigravity');
-    expect(store.run(w.runId)).toMatchObject({ antigravityWarned: true });
+    expect(store.run(w.runId)).toMatchObject({ warnedProviders: ['antigravity'] });
     expect(store.events(w.runId).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
   });
 

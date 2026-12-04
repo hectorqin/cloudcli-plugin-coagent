@@ -35,13 +35,14 @@
  *    Cache counts are dropped by CloudCLI (no cacheReadTokens field).
  *  - Hence for Codex the context window and its occupancy are unknown, and are recorded as null.
  *
- * Antigravity ACP:
+ * ACP providers (`usage: 'acp'` in shared/providers.ts; Antigravity so far):
  *  - `usage_update` is context occupancy (`used` / optional `size`) and has no input/output billing fields. It is a
  *    snapshot, even when a missing size makes total=0.
  *  - `session/prompt` returns one per-turn bill carrying inputTokens/outputTokens. Only that pair is summable. A later
  *    post-settle `usage_update` may update occupancy but must not erase the bill.
  */
 import type { Provider } from '../shared/protocol.js';
+import { isProvider, providerSpec } from '../shared/providers.js';
 
 export interface TurnUsage {
   /**
@@ -66,7 +67,9 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
   if (!b || typeof b !== 'object') return null;
   const budget = b as Record<string, unknown>;
   const provider = typeof event.provider === 'string' && event.provider ? event.provider : fallbackProvider;
-  if (provider === 'claude') {
+  if (!isProvider(provider)) return null;
+  const shape = providerSpec(provider).usage;
+  if (shape === 'context') {
     return {
       kind: 'context',
       contextTokens: num(budget.used),
@@ -77,9 +80,9 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
       cacheCreationTokens: num(budget.cacheCreationTokens),
     };
   }
-  if (provider === 'antigravity') {
+  if (shape === 'acp') {
     // ACP usage_update has no billing fields, and size may be absent (total=0). A real session/prompt bill is the
-    // only Antigravity event carrying inputTokens/outputTokens, irrespective of total.
+    // only ACP event carrying inputTokens/outputTokens, irrespective of total.
     const total = num(budget.total);
     const inputTokens = num(budget.inputTokens);
     const outputTokens = num(budget.outputTokens);
@@ -89,24 +92,16 @@ export function extractUsage(event: Record<string, unknown>, fallbackProvider: P
         inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null,
       };
     }
-    return {
-      kind: 'turn', contextTokens: null, contextWindow: null,
-      inputTokens, outputTokens,
-      cacheReadTokens: num(budget.cacheReadTokens), cacheCreationTokens: num(budget.cacheCreationTokens),
-    };
   }
-  if (provider === 'codex') {
-    return {
-      kind: 'turn',
-      contextTokens: null,
-      contextWindow: null,
-      inputTokens: num(budget.inputTokens),
-      outputTokens: num(budget.outputTokens),
-      cacheReadTokens: num(budget.cacheReadTokens),
-      cacheCreationTokens: num(budget.cacheCreationTokens),
-    };
-  }
-  return null;
+  return {
+    kind: 'turn',
+    contextTokens: null,
+    contextWindow: null,
+    inputTokens: num(budget.inputTokens),
+    outputTokens: num(budget.outputTokens),
+    cacheReadTokens: num(budget.cacheReadTokens),
+    cacheCreationTokens: num(budget.cacheCreationTokens),
+  };
 }
 
 /** A late ACP context snapshot updates occupancy without erasing the turn bill already observed. */

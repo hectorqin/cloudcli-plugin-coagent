@@ -1,5 +1,6 @@
 /** CoAgent tab. Bundled into one ES module (the host imports it from a Blob URL). */
-import type { AgentDTO, EventDTO, GateDTO, MessageDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
+import type { AgentDTO, EventDTO, GateDTO, MessageDTO, Provider, RunDetailDTO, StateDTO } from '../shared/protocol.js';
+import { PROVIDER_IDS, providerSpec } from '../shared/providers.js';
 import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageText } from './usage.js';
@@ -35,8 +36,9 @@ const esc = (s: unknown) => String(s ?? '').replace(/[&<>"']/g, (c) => `&#${c.ch
 const httpsUrl = (s: unknown) => typeof s === 'string' && s.startsWith('https://') ? s : null;
 const clip = (s: string, n: number) => (s.length > n ? `${s.slice(0, Math.max(1, n - 1))}…` : s);
 const hms = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-const capText = (caps: Partial<Record<'claude' | 'codex' | 'antigravity', number>> | undefined) =>
-  `claude ${caps?.claude ?? '∞'}, codex ${caps?.codex ?? '∞'}, antigravity ${caps?.antigravity ?? 1}`;
+const capText = (caps: Partial<Record<Provider, number>> | undefined) => PROVIDER_IDS
+  .map((id) => `${id} ${caps?.[id] ?? providerSpec(id).defaultCap ?? '∞'}`).join(', ');
+const providerLabels = PROVIDER_IDS.map((id) => providerSpec(id).label).join('/');
 const sessionRunsSignature = (runs: StateDTO['sessionRuns']) => runs ? JSON.stringify(runs.map((run) =>
   [run.id, run.status, run.archived === true, run.planStatus, run.parentRunId ?? null, run.phase])) : null;
 
@@ -373,8 +375,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const counts = notificationCounts(state!.current);
     const attention = `${counts.pendingGates ? `<span class="badge b-pending" data-badge="gates">${counts.pendingGates} pending</span>` : ''}
       ${counts.attentionAgents ? `<span class="badge b-error" data-badge="agents">${counts.attentionAgents} paused/error</span>` : ''}`;
-    const enabled = state!.setup.providersEnabled ?? { claude: true, codex: true, antigravity: true };
-    const providerToggles = (['claude', 'codex', 'antigravity'] as const).map((provider) =>
+    const enabled: Partial<Record<Provider, boolean>> = state!.setup.providersEnabled ?? {};
+    const providerToggles = PROVIDER_IDS.map((provider) =>
       `<label class="sub"><input style="width:auto" type="checkbox" data-act="provider-toggle" data-provider="${provider}"${enabled[provider] !== false ? ' checked' : ''}> ${provider}</label>`).join('');
     return `<div class="global-bar"><div class="global-title"><h2>CoAgent</h2>
       <span class="badge ${registrationOk ? 't-ok' : 't-warn'}" title="${esc(`MCP + skill: ${regText} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}`)}">MCP ${mcpOk ? '✓' : '!'} · skills ${skillsOk ? '✓' : '!'}</span>${attention}</div>
@@ -382,7 +384,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         <div class="registration-detail sub">MCP + skill: ${esc(regText)} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}</div>
         <div class="row"><span class="sub">Participating providers:</span>${providerToggles}</div>
         <div class="row"><label class="sub"><input style="width:auto" type="checkbox" data-act="notifications"${notificationsEnabled ? ' checked' : ''}> Browser notifications</label></div>
-        <div class="row"><button data-act="register">Register MCP (Claude/Codex/agy) + skills</button><button class="danger" data-act="unregister">Unregister MCP (Claude/Codex/agy) + skills</button>
+        <div class="row"><button data-act="register">Register MCP (${providerLabels}) + skills</button><button class="danger" data-act="unregister">Unregister MCP (${providerLabels}) + skills</button>
           <button data-act="diagnostics">${diagnosticsOpen ? 'Hide diagnostics' : 'Diagnostics'}</button></div>
       </div></details></div>${diagnosticsView()}`;
   }
@@ -500,8 +502,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${d.run.parentRunId ? `<span class="meta-item"><span>parent:</span><b>${esc(d.run.parentRunId)}</b></span>` : ''}${d.run.template ? `<span class="meta-item"><span>template:</span><b>${esc(d.run.template)}</b></span>` : ''}
         ${d.run.usage ? `<span class="meta-item"><span>usage:</span><b>${esc(runUsageText(d.run.usage))}</b></span>` : ''}
       </div>${d.run.usage && d.run.budgetTokens != null ? `<div class="run-budget">${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>` : ''}
-      ${d.run.antigravityWarned === true
-        ? '<div class="pending"><span class="grow"><b>Antigravity risk:</b> Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。</span></div>' : ''}
+      ${(d.run.warnedProviders ?? []).map((id) => providerSpec(id)).filter((spec) => spec.tosWarning)
+        .map((spec) => `<div class="pending"><span class="grow"><b>${esc(spec.label)} risk:</b> ${esc(spec.tosWarning)}</span></div>`).join('')}
       ${templateSummary}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
@@ -987,11 +989,11 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         if (diagnosticsOpen) void api.rpc('GET', 'diagnostics').then((value) => { diagnostics = value; render(); }, (e) => { error = (e as Error).message; render(); });
         break;
       case 'register':
-        if (!confirm('Register CoAgent as a user-level MCP server for Claude, Codex, and Antigravity (agy), plus the Claude/Codex skills?')) return;
+        if (!confirm(`Register CoAgent as a user-level MCP server for ${providerLabels}, plus the CoAgent skills?`)) return;
         void act(() => api.rpc('POST', 'registration', { action: 'register' }));
         break;
       case 'unregister':
-        if (!confirm('Unregister the CoAgent MCP server from Claude, Codex, and Antigravity (agy), plus the Claude/Codex skills? Active sessions may keep their existing tools until restarted.')) return;
+        if (!confirm(`Unregister the CoAgent MCP server from ${providerLabels}, plus the CoAgent skills? Active sessions may keep their existing tools until restarted.`)) return;
         void act(() => api.rpc('POST', 'registration', { action: 'unregister' }));
         break;
       case 'newtab': window.open(`/session/${encodeURIComponent(id)}`, '_blank', 'noopener'); break;

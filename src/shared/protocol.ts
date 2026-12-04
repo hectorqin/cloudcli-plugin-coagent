@@ -1,7 +1,9 @@
 /** Wire types shared by the broker, the MCP shim and the tab UI. */
 
-export type Provider = 'claude' | 'codex' | 'antigravity';
-export const SUPPORTED_PROVIDERS: readonly Provider[] = ['claude', 'codex', 'antigravity'];
+import { PROVIDER_IDS, type Provider } from './providers.js';
+
+export type { Provider };
+export const SUPPORTED_PROVIDERS: readonly Provider[] = PROVIDER_IDS;
 export type PermissionMode = 'bypassPermissions' | 'default' | 'acceptEdits' | 'plan';
 export interface WorkerConfig { model?: string | null; permissionMode?: PermissionMode | null; effort?: string | null }
 
@@ -30,7 +32,7 @@ export type ToolName =
 /** Who is calling a coagent tool, as observed by the MCP shim (not self-reported). */
 export interface Caller {
   provider: Provider | null;
-  /** Provider-native session id: Antigravity conversation id, Codex `_meta` thread_id, or CLAUDE_CODE_SESSION_ID. */
+  /** Provider-native session id, as recognized by the provider's `identify` (shared/providers.ts). */
   providerSessionId: string | null;
   cwd: string | null;
 }
@@ -156,11 +158,14 @@ export interface RunDTO {
   providerCaps?: Partial<Record<Provider, number>>;
   /** Minutes a usage-limited pause waits before a cross-provider handoff; null disables it. */
   autoHandoffAfterMinutes?: number | null;
-  /** Soft budget of reliably summable tokens (Codex/Antigravity per-turn input + output only). */
+  /** Soft budget of reliably summable tokens (per-turn bills only, e.g. Codex/Antigravity). */
   budgetTokens?: number | null;
   budgetWarned?: boolean;
-  /** Stable run fact; unlike paged events this remains true after the warning scrolls out of the timeline window. */
-  antigravityWarned?: boolean;
+  /**
+   * Providers whose ToS warning this run has shown. Stable run fact: unlike paged events it stays after the warning
+   * scrolls out of the timeline window.
+   */
+  warnedProviders?: Provider[];
   createdAt: string;
   endedAt?: string | null;
   /** Totals over every turn the broker ran in this run (lead and workers). */

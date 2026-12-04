@@ -8,6 +8,7 @@ import type {
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
+import { isProvider } from '../shared/providers.js';
 
 type Row = Record<string, unknown>;
 /** VACUUM INTO copies on the order of 100+ MiB/s, so this stays well inside CloudCLI's 10 s startup limit. */
@@ -725,13 +726,12 @@ export class Store {
       .run(id, leadAgentId, projectPath, mergeStrategy, parentRunId, this.ts());
   }
   run(id: string): RunDTO | null {
-    const r = this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
-      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r WHERE r.id = ?`).get(id) as Row | undefined;
+    const r = this.db.prepare(`SELECT r.*, ${WARNED_PROVIDERS_SQL} FROM runs r WHERE r.id = ?`).get(id) as Row | undefined;
     return r ? this.toRun(r) : null;
   }
   runs(limit?: number, includeArchived = true): RunDTO[] {
     const usage = this.runUsages();
-    const sql = `SELECT r.*, EXISTS(SELECT 1 FROM events e WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned
+    const sql = `SELECT r.*, ${WARNED_PROVIDERS_SQL}
       FROM runs r${includeArchived ? '' : ' WHERE archived=0'} ORDER BY created_at DESC${limit === undefined ? '' : ' LIMIT ?'}`;
     const rows = (limit === undefined ? this.db.prepare(sql).all() : this.db.prepare(sql).all(limit)) as Row[];
     return rows.map((r) => this.toRun(r, usage));
@@ -819,8 +819,7 @@ export class Store {
   }
   saveRunReport(runId: string, report: string) { this.db.prepare('UPDATE runs SET report=? WHERE id=?').run(report, runId); }
   latestEndedRunForLead(provider: Provider, providerSessionId: string): RunDTO | null {
-    const row = this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
-      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r JOIN agents a ON a.id=r.lead_agent_id
+    const row = this.db.prepare(`SELECT r.*, ${WARNED_PROVIDERS_SQL} FROM runs r JOIN agents a ON a.id=r.lead_agent_id
       WHERE a.provider=? AND a.provider_session_id=? AND r.status='ended' ORDER BY r.ended_at DESC, r.created_at DESC LIMIT 1`)
       .get(provider, providerSessionId) as Row | undefined;
     return row ? this.toRun(row) : null;
@@ -838,8 +837,7 @@ export class Store {
   }
   /** Runs that endRun has marked, active (stop not finished) or ended: what recovery must complete. */
   markedRuns(): RunDTO[] {
-    return (this.db.prepare(`SELECT r.*, EXISTS(SELECT 1 FROM events e
-      WHERE e.run_id=r.id AND e.type='provider_warning') AS antigravity_warned FROM runs r WHERE ending_at IS NOT NULL`)
+    return (this.db.prepare(`SELECT r.*, ${WARNED_PROVIDERS_SQL} FROM runs r WHERE ending_at IS NOT NULL`)
       .all() as Row[]).map((r) => this.toRun(r));
   }
   /** Active runs whose stop has not finished yet, oldest first, with their age on this store's clock. */
@@ -847,6 +845,10 @@ export class Store {
     const now = this.now().getTime();
     return (this.db.prepare("SELECT id, ending_at FROM runs WHERE status = 'active' AND ending_at IS NOT NULL ORDER BY ending_at")
       .all() as Row[]).map((r) => ({ runId: String(r.id), endingAt: String(r.ending_at), ageMs: Math.max(0, now - Date.parse(String(r.ending_at))) }));
+  }
+  hasProviderWarning(runId: string, provider: Provider): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM events WHERE run_id = ? AND type = 'provider_warning'
+      AND json_extract(data, '$.provider') = ? LIMIT 1`).get(runId, provider);
   }
   hasEvent(runId: string, type: EventType): boolean {
     return !!this.db.prepare('SELECT 1 FROM events WHERE run_id = ? AND type = ? LIMIT 1').get(runId, type);
@@ -1374,7 +1376,7 @@ export class Store {
       providerCaps: parseProviderCaps(r.provider_caps),
       autoHandoffAfterMinutes: n(r.auto_handoff_after_minutes), budgetTokens: n(r.budget_tokens),
       budgetWarned: Number(r.budget_warned ?? 0) === 1,
-      antigravityWarned: Number(r.antigravity_warned ?? 0) === 1,
+      warnedProviders: parseWarnedProviders(r.warned_providers),
       template: s(r.template),
       ...(r.ending_at != null && String(r.status) === 'active' ? { ending: true } : {}),
       usage: usage ? usage.get(String(r.id)) ?? emptyRunUsage() : this.runUsage(String(r.id)),
@@ -1390,11 +1392,16 @@ function parseProviderCaps(value: unknown): Partial<Record<Provider, number>> {
   if (typeof value !== 'string') return {};
   try {
     const parsed = JSON.parse(value) as Record<string, unknown>;
-    return Object.fromEntries(Object.entries(parsed).filter(([k, v]) => SUPPORTED_PROVIDER_KEYS.has(k)
+    return Object.fromEntries(Object.entries(parsed).filter(([k, v]) => isProvider(k)
       && typeof v === 'number' && Number.isInteger(v) && v >= 0)) as Partial<Record<Provider, number>>;
   } catch { return {}; }
 }
-const SUPPORTED_PROVIDER_KEYS = new Set<string>(['claude', 'codex', 'antigravity']);
+/** Providers whose ToS warning this run has shown (one `provider_warning` event per provider). */
+const WARNED_PROVIDERS_SQL = `(SELECT group_concat(DISTINCT json_extract(e.data, '$.provider')) FROM events e
+      WHERE e.run_id=r.id AND e.type='provider_warning') AS warned_providers`;
+function parseWarnedProviders(value: unknown): Provider[] {
+  return typeof value === 'string' ? [...new Set(value.split(','))].filter(isProvider) : [];
+}
 
 const emptyAgentUsage = (): AgentUsageDTO => ({
   turns: 0, totalMs: null, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null,

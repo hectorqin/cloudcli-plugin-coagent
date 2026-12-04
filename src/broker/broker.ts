@@ -1,5 +1,6 @@
 import type { AgentDTO, Provider, RunDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
+import { PROVIDER_SPECS, providerSlashList, providerSpec } from '../shared/providers.js';
 import type { CloudCli } from './cloudcli.js';
 import type { GitOps } from './git.js';
 import type { Prompts } from './prompts.js';
@@ -248,7 +249,8 @@ export class Broker {
   providerCaps(): Partial<Record<Provider, number>> {
     let env: unknown = {};
     try { env = JSON.parse(process.env.COAGENT_PROVIDER_CAPS ?? '{}'); } catch { /* invalid env is ignored */ }
-    const raw = { antigravity: 1, ...(env && typeof env === 'object' ? env : {}),
+    const defaults = Object.fromEntries(PROVIDER_SPECS.flatMap((spec) => spec.defaultCap === undefined ? [] : [[spec.id, spec.defaultCap]]));
+    const raw = { ...defaults, ...(env && typeof env === 'object' ? env : {}),
       ...this.d.store.getJson<Record<string, unknown>>('providerCaps', {}) } as Record<string, unknown>;
     return Object.fromEntries(SUPPORTED_PROVIDERS.flatMap((p) => {
       const v = raw[p]; return typeof v === 'number' && Number.isInteger(v) && v >= 0 ? [[p, v]] : [];
@@ -259,7 +261,7 @@ export class Broker {
     const caps: Partial<Record<Provider, number>> = {};
     for (const [p, v] of Object.entries(value as Record<string, unknown>)) {
       if (!SUPPORTED_PROVIDERS.includes(p as Provider) || typeof v !== 'number' || !Number.isInteger(v) || v < 0) {
-        fail(`providerCaps entries must be claude/codex/antigravity non-negative integers`);
+        fail(`providerCaps entries must be ${providerSlashList()} non-negative integers`);
       }
       caps[p as Provider] = Number(v);
     }
@@ -278,7 +280,7 @@ export class Broker {
     const next = this.providersEnabled();
     for (const [provider, enabled] of Object.entries(value as Record<string, unknown>)) {
       if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof enabled !== 'boolean') {
-        fail('providersEnabled entries must be claude/codex/antigravity booleans');
+        fail(`providersEnabled entries must be ${providerSlashList()} booleans`);
       }
       next[provider as Provider] = enabled as boolean;
     }
@@ -298,8 +300,9 @@ export class Broker {
     const cap = this.effectiveProviderCap(runId, provider);
     const used = this.providerWorkersMatching(runId, provider, except, active);
     if (cap === null || used.length < cap) return null;
-    if (provider === 'antigravity' && unit === 'working') {
-      return `antigravity concurrency cap reached (${used.length}/${cap} working). Call wait_for_agents first, then retry; requests are not queued.`;
+    // A provider with a default cap is meant to run one at a time (e.g. ToS limits): wait, do not switch.
+    if (providerSpec(provider).defaultCap !== undefined && unit === 'working') {
+      return `${provider} concurrency cap reached (${used.length}/${cap} working). Call wait_for_agents first, then retry; requests are not queued.`;
     }
     return `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`;
   }

@@ -5,8 +5,9 @@ import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, posit
 import { formatUtc } from './quota.js';
 import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
-import { ANTIGRAVITY_TOS_WARNING, GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
-import { markAntigravityWarning, PROVIDER_PERMISSION_MODES } from './provider-policy.js';
+import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
+import { markProviderWarning, PROVIDER_PERMISSION_MODES } from './provider-policy.js';
+import { providerSlashList } from '../shared/providers.js';
 export interface ToolRouterContext extends BaseFeatureContext {
   autoEndReportedReadOnly(agentId: string): void;
   decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO>;
@@ -253,7 +254,7 @@ export class ToolRouter {
           }
           cwd = worktreePath!;
         }
-        let antigravityWarning = false;
+        let providerWarning: string | null = null;
         try {
           // Agent, spawn event and task message land together, before any dispatch: a crash after this point
           // leaves a queued task that is delivered (or recovered) like any other message.
@@ -270,7 +271,7 @@ export class ToolRouter {
               enabled: true, maxRounds: positiveInt(a.max_rounds, inherited.maxRounds || 3, 'max_rounds'),
             });
             store.addEvent(run.id, id, 'spawned', { by: lead.id, role, provider, branch });
-            antigravityWarning = markAntigravityWarning(store, run.id, id, provider);
+            providerWarning = markProviderWarning(store, run.id, id, provider);
             store.addMessage(run.id, lead.id, id, 'message', task);
           });
         } catch (e) {
@@ -282,7 +283,7 @@ export class ToolRouter {
         this.context.deliver(id);
         return `Spawned ${id} (role ${role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}. `
           + 'Spawn any other workers you need, then call wait_for_agents (mode "all" for independent parallel tasks, '
-          + `"any" when later steps depend on earlier results).${antigravityWarning ? `\n\n${ANTIGRAVITY_TOS_WARNING}` : ''}`;
+          + `"any" when later steps depend on earlier results).${providerWarning ? `\n\n${providerWarning}` : ''}`;
       }
 
       case 'send_message': {
@@ -602,7 +603,7 @@ export class ToolRouter {
       providerCaps = {};
       for (const [provider, value] of Object.entries(args.provider_caps as Record<string, unknown>)) {
         if (!SUPPORTED_PROVIDERS.includes(provider as Provider) || typeof value !== 'number' || !Number.isInteger(value) || value < 0) {
-          fail('provider_caps entries must be claude/codex/antigravity non-negative integers.');
+          fail(`provider_caps entries must be ${providerSlashList()} non-negative integers.`);
         }
         providerCaps[provider as Provider] = Number(value);
       }

@@ -5,6 +5,7 @@ import { DATA_DIR } from './paths.js';
 import standardPipeline from '../../templates/standard-pipeline.md?raw';
 import featurePair from '../../templates/feature-pair.md?raw';
 import bugfix from '../../templates/bugfix.md?raw';
+import { isProvider, providerList } from '../shared/providers.js';
 
 export interface PlanTemplate extends TemplateDTO {
   body: string;
@@ -74,7 +75,7 @@ export function parseTemplate(markdown: string, origin = '<template>'): PlanTemp
     const role = current.role && stringValue(current.role, origin, 'steps.role');
     if (!role || !ROLE.test(role)) error(origin, 'each step role must use lowercase letters, digits, _ or -');
     const provider = current.provider === undefined ? undefined : stringValue(current.provider, origin, 'steps.provider') as Provider;
-    if (provider !== undefined && !['claude', 'codex', 'antigravity'].includes(provider)) error(origin, 'steps.provider must be claude, codex, or antigravity');
+    if (provider !== undefined && !isProvider(provider)) error(origin, `steps.provider must be ${providerList()}`);
     const note = current.note === undefined ? undefined : stringValue(current.note, origin, 'steps.note');
     steps.push({ role, ...(provider ? { provider } : {}), ...(note ? { note } : {}) });
     current = null;
