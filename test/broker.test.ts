@@ -185,6 +185,26 @@ describe('identity and promotion', () => {
     expect(store.events(run.id).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
   });
 
+  it('warns an Antigravity lead that was promoted by spawn_agent before submitting a plan', async () => {
+    const caller = workerCaller('agy-lead-prov', 'antigravity');
+    cc.sessions.set('agy-lead-prov', { appSessionId: 'agy-lead-app', providerSessionId: 'agy-lead-prov',
+      provider: 'antigravity', projectPath: repo });
+    const premature = await call('spawn_agent', { role: 'planner', task: 'too early' }, caller);
+    expect(premature.ok).toBe(false);
+    expect(premature.text).toMatch(/plan must be approved/i);
+    const [run] = store.runs();
+    expect(run.warnedProviders).toEqual([]);
+
+    const submitted = await call('submit_plan', { plan: 'p1' }, caller);
+    expect(submitted.ok).toBe(true);
+    expect(submitted.text).toContain('Google 条款可能将此用法视为第三方 agent 循环');
+    expect(store.run(run.id)!.warnedProviders).toEqual(['antigravity']);
+    const resubmitted = await call('submit_plan', { plan: 'p2' }, caller);
+    expect(resubmitted.ok).toBe(true);
+    expect(resubmitted.text).not.toContain('Google 条款');
+    expect(store.events(run.id).filter((event) => event.type === 'provider_warning')).toHaveLength(1);
+  });
+
   it('warns an Antigravity lead again when continue_from creates a new run', async () => {
     const caller = workerCaller('agy-lead-prov', 'antigravity');
     cc.sessions.set('agy-lead-prov', { appSessionId: 'agy-lead-app', providerSessionId: 'agy-lead-prov',

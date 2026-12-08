@@ -87,7 +87,6 @@ export class ToolRouter {
     if (!me && (req.tool === 'submit_plan' || req.tool === 'spawn_agent')) {
       me = this.promote(req);
       const run = store.run(me.runId)!;
-      if (req.tool === 'submit_plan') providerWarning = markProviderWarning(store, run.id, me.id, me.provider);
       preface = this.context.deps.prompts.lead({ run_id: run.id, agent_id: me.id, max_workers: String(MAX_WORKERS) }) + '\n\n---\n\n';
     }
     if (!me) {
@@ -151,11 +150,12 @@ export class ToolRouter {
             gateId = store.addGate(newRunId, 'plan', newLeadId, null, plan);
             store.setPlanStatus(newRunId, 'pending');
             store.addEvent(newRunId, newLeadId, 'gate_opened', { gate: gateId, kind: 'plan' });
+            providerWarning = markProviderWarning(store, newRunId, newLeadId, lead.provider);
           });
-          providerWarning = markProviderWarning(store, result.runId, result.leadId, lead.provider);
           return { text: `Started ${result.runId} from ${run.id}. Carried: ${result.carried.join(', ') || 'none'}. Ended: ${result.ended.join(', ') || 'none'}. Plan gate #${gateId} awaits approval. END YOUR TURN NOW.${providerWarning ? `\n\n${providerWarning}` : ''}`,
             gate: { id: gateId, kind: 'plan', title: `Approve phase plan from ${result.leadId}?`, body: plan } };
         }
+        providerWarning = markProviderWarning(store, run.id, lead.id, lead.provider);
         let expiredBudgetGates: number[] = [];
         let id = 0;
         store.transaction(() => {
