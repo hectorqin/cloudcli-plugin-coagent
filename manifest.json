@@ -12,5 +12,11 @@
   "permissions": [],
   "toolRenderers": [
     "mcp__coagent__*"
+  ],
+  "inputCompletions": [
+    {
+      "trigger": "#",
+      "position": "line-start"
+    }
   ]
 }

@@ -115,15 +115,18 @@ export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): T
     let row: Row | null = null;
     switch (e.type) {
       case 'run_started': row = { kind: 'node', ts: e.createdAt, lane, label: 'became lead', tone: 'accent', shape: 'square', ref }; break;
-      case 'run_ended': row = { kind: 'node', ts: e.createdAt, lane, label: 'ended the run', tone: 'muted', shape: 'square', ref }; break;
-      case 'spawned': row = { kind: 'node', ts: e.createdAt, lane, label: e.data.handoffFrom ? `took over from ${String(e.data.handoffFrom)} · ${String(e.data.provider ?? '')}` : `spawned · ${String(e.data.provider ?? '')}`, tone: 'accent', shape: 'square', ref }; break;
+      case 'run_ended': row = { kind: 'node', ts: e.createdAt, lane, label: runEndedLabel(e.data), tone: 'muted', shape: 'square', ref }; break;
+      case 'spawned': row = { kind: 'node', ts: e.createdAt, lane, label: e.data.handoffFrom ? `took over from ${String(e.data.handoffFrom)} · ${String(e.data.provider ?? '')}`
+        : `${e.data.requestId ? 'delegated' : 'spawned'} · ${String(e.data.provider ?? '')}`, tone: 'accent', shape: 'square', ref }; break;
       case 'gate_opened': {
         const g = gateById.get(Number(e.data.gate));
         const status = g?.status ?? 'pending';
-        const what = e.data.kind === 'plan' ? `plan #${e.data.gate}` : e.data.kind === 'budget'
-          ? `budget spawn #${e.data.gate}` : `merge ${String(e.data.subject ?? '')} #${e.data.gate}`;
+        const what = e.data.kind === 'plan' ? `${d.run.kind === 'adhoc' ? 'upgrade plan' : 'plan'} #${e.data.gate}` : e.data.kind === 'budget'
+          ? `budget ${e.data.requestId ? 'delegation' : 'spawn'} #${e.data.gate}`
+          : `${g?.unreviewed || e.data.unreviewed ? 'unreviewed ' : ''}merge ${String(e.data.subject ?? '')} #${e.data.gate}`;
+        const shown = status === 'expired' && g?.comment === 'sent for review' ? 'sent for review' : status;
         row = {
-          kind: 'node', ts: e.createdAt, lane, label: `${what} · ${status}`, shape: 'diamond',
+          kind: 'node', ts: e.createdAt, lane, label: `${what} · ${shown}`, shape: 'diamond',
           tone: status === 'pending' ? 'warn' : status === 'approved' ? 'ok' : 'error', ref: { type: 'gate', id: Number(e.data.gate) },
         };
         break;
@@ -211,6 +214,13 @@ export function buildTimeline(d: RunDetailDTO, options: TimelineOptions = {}): T
     if (bar.kind === 'turn' ? !agent?.busy : false) bar.end = rows.length - 1;
   }
   return { lanes, rows, bars };
+}
+
+/** `run_ended` node label; an ad-hoc run closed by its idle timer says so. */
+export function runEndedLabel(data: Record<string, unknown>): string {
+  if (data.reason === 'adhoc_idle') return 'ended (idle timeout, adhoc_idle)';
+  if (data.nextPhase) return `ended → next phase ${String(data.nextPhase)}`;
+  return 'ended the run';
 }
 
 function messageRow(m: MessageDTO, from: number, to: number): Row {

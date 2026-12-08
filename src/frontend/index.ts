@@ -4,7 +4,8 @@ import { PROVIDER_IDS, providerLabelList, providerSpec } from '../shared/provide
 import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageText } from './usage.js';
-import { controlsLocked, runPhase, runPhaseBadge } from './runPhase.js';
+import { controlsLocked, runKindBadge, runPhase, runPhaseBadge } from './runPhase.js';
+import { defaultRunView, firstWritableHelper, type RunViewMode, sessionTreeHtml } from './sessionTree.js';
 import { cleanupTarget, recordedCleanupFailure, recordedCleanupStatus, safeWorkerProject } from './workspaceCleanup.js';
 import { utcClock } from './clock.js';
 import { loadNotificationOptIn, notificationCounts, NotificationDeduper, safeStorage, saveNotificationOptIn } from './notifications.js';
@@ -95,6 +96,17 @@ const CSS = `
 .ca .spin{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--warn);animation:ca-p 1s infinite}
 @keyframes ca-p{50%{opacity:.25}}
 .ca .pulse{animation:ca-p 1.2s infinite}
+.ca .b-adhoc{color:var(--accent);border-color:var(--accent)}.ca .t-muted{color:var(--muted)}
+.ca .view-switch{display:flex;gap:4px;align-items:center}.ca .view-switch button[aria-pressed="true"]{border-color:var(--accent);color:var(--accent)}
+.ca .session-tree{padding:8px 16px}
+.ca .tree-node{padding:6px 8px 6px calc(8px + var(--depth,0) * 22px);border-bottom:1px solid var(--line)}
+.ca .tree-node.selected{background:var(--card)}.ca .tree-node.me{box-shadow:inset 2px 0 0 var(--accent)}
+.ca .tree-main{cursor:pointer}.ca .tree-main:hover b{text-decoration:underline}
+.ca .tree-toggle{padding:0 6px;min-width:42px}.ca .tree-toggle-spacer{display:inline-block;width:42px}
+.ca .tree-summary{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.ca .tree-warn{color:var(--warn)}
+.ca .unreviewed{border:1px solid var(--bad);border-radius:8px;padding:8px 10px;margin:8px 0;background:color-mix(in srgb,var(--bad) 8%,var(--bg))}
+.ca .settings-field{display:flex;gap:6px;align-items:center}.ca .settings-field input,.ca .settings-field select{width:auto;max-width:180px}
+.ca .notice{display:flex;gap:8px;align-items:center;padding:6px 16px;background:color-mix(in srgb,var(--accent) 10%,var(--bg));border-top:1px solid var(--line)}
 @media(max-width:600px){
   .ca .global-bar,.ca .run-bar{padding:8px 10px;align-items:flex-start}.ca .global-title{padding-top:2px}.ca .run-identity,.ca .run-actions{flex-basis:100%;justify-content:flex-start}
   .ca .run-bar{flex-wrap:wrap}.ca .run-meta{padding:0 10px 8px}.ca .run-budget{padding-left:10px;padding-right:10px}.ca .meta-path{flex-basis:100%}.ca .menu-panel{position:fixed;right:10px;top:auto;margin-top:5px}
@@ -135,6 +147,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const openMenus = new Set<string>();
   /** Gate diffs the user opened: kept open across re-renders (the diff itself is cached by diffView). */
   const openDiffs = new Set<number>();
+  /** Unreviewed merge gates open their full diff once by default; afterwards the user's toggle wins. */
+  const autoOpened = new Set<number>();
+  /** The last batch archive of ended adhoc runs had failures (its result line is shown as an error). */
+  let archiveFailed = false;
   const notificationDeduper = new NotificationDeduper();
   let notificationsEnabled = loadNotificationOptIn(safeStorage());
   let versionChecks = true;
@@ -143,6 +159,14 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   let lastHiddenPoll = 0;
   const expandedByRun = new Map<string, Record<string, boolean>>();
   const filters = { onlyActive: false, provider: '', role: '', text: '' };
+  /** Per run: the user's choice between the session tree and the swimlane timeline (default from the run kind). */
+  const viewModes = new Map<string, RunViewMode>();
+  /** Per run: session tree fold overrides. */
+  const treeFolds = new Map<string, Record<string, boolean>>();
+  /** adhoc runs whose one-time "writable helper runs in its own worktree" notice was dismissed. */
+  const writableNoticeSeen = new Set<string>(loadSeenNotices());
+  const viewMode = (run: RunDetailDTO['run']) => viewModes.get(run.id) ?? defaultRunView(run);
+  const treeFold = (runId: string) => { let v = treeFolds.get(runId); if (!v) { v = {}; treeFolds.set(runId, v); } return v; };
 
   const foldKey = (runId: string) => `coagent.timeline.expanded.${runId}`;
   const expansions = (runId: string) => {
@@ -336,6 +360,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       el.value = drafts.get(el.dataset.draft!) ?? '';
       el.addEventListener('input', () => drafts.set(el.dataset.draft!, el.value));
     }
+    for (const el of root.querySelectorAll<HTMLDetailsElement>('details[data-diff][data-auto-open]')) {
+      const id = Number(el.dataset.diff);
+      if (!autoOpened.has(id)) { autoOpened.add(id); openDiffs.add(id); }
+    }
     for (const el of root.querySelectorAll<HTMLDetailsElement>('details[data-diff]')) {
       const id = Number(el.dataset.diff);
       if (!openDiffs.has(id)) continue;
@@ -384,9 +412,45 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         <div class="registration-detail sub">MCP + skill: ${esc(regText)} · automatic registration ${state!.setup.autoRegister ? 'on' : 'off'}</div>
         <div class="row"><span class="sub">Participating providers:</span>${providerToggles}</div>
         <div class="row"><label class="sub"><input style="width:auto" type="checkbox" data-act="notifications"${notificationsEnabled ? ' checked' : ''}> Browser notifications</label></div>
+        ${delegationSettings()}
         <div class="row"><button data-act="register">Register MCP (${providerLabels}) + skills</button><button class="danger" data-act="unregister">Unregister MCP (${providerLabels}) + skills</button>
           <button data-act="diagnostics">${diagnosticsOpen ? 'Hide diagnostics' : 'Diagnostics'}</button></div>
       </div></details></div>${diagnosticsView()}`;
+  }
+
+  function delegationSettings(): string {
+    const setup = state!.setup;
+    const idle = setup.adhocIdleMinutes ?? 120;
+    const budget = setup.adhocBudgetTokens ?? null;
+    const provider = setup.delegateDefaultProvider ?? null;
+    const options = [['', '自动（优先另一可用 provider）'], ['claude', 'claude'], ['codex', 'codex'], ['antigravity', 'antigravity']]
+      .map(([value, label]) => `<option value="${value}"${(provider ?? '') === value ? ' selected' : ''}>${label}</option>`).join('');
+    return `<div class="delegation-settings" data-delegation-settings><div class="sub"><b>委派（delegate）</b></div>
+      <div class="row settings-field"><label class="sub" for="ca-adhoc-idle">空闲自动结束（分钟）</label>
+        <input id="ca-adhoc-idle" type="number" min="1" step="1" data-setting="adhocIdleMinutes" value="${esc(idle)}" placeholder="120"></div>
+      <div class="row settings-field"><label class="sub" for="ca-adhoc-budget">委派 token 预算</label>
+        <input id="ca-adhoc-budget" type="number" min="1" step="1" data-setting="adhocBudgetTokens" value="${budget == null ? '' : esc(budget)}" placeholder="不限"></div>
+      <div class="sub">留空表示不限；只统计 Codex / Antigravity 轮次用量，Claude 不计入。</div>
+      <div class="row settings-field"><label class="sub" for="ca-delegate-provider">默认委派 provider</label>
+        <select id="ca-delegate-provider" data-setting="delegateDefaultProvider">${options}</select></div>
+      ${cleanupResults.get('settings') ? `<div class="sub ${cleanupResults.get('settings')!.startsWith('Error:') ? 'err' : ''}" data-settings-result>${esc(cleanupResults.get('settings'))}</div>` : ''}</div>`;
+  }
+
+  async function saveSetting(key: string, raw: string) {
+    let value: number | string | null;
+    if (key === 'delegateDefaultProvider') value = raw || null;
+    else if (key === 'adhocBudgetTokens' && raw.trim() === '') value = null;
+    else {
+      const n = Number(raw);
+      if (!Number.isInteger(n) || n <= 0) { cleanupResults.set('settings', `Error: ${key} 必须是正整数`); render(true); return; }
+      value = n;
+    }
+    try {
+      await api.rpc('PUT', 'config', { [key]: value });
+      cleanupResults.set('settings', '已保存');
+    } catch (e) { cleanupResults.set('settings', `Error: ${(e as Error).message}`); }
+    await refresh(true);
+    render(true);
   }
 
   function diagnosticsView() {
@@ -404,12 +468,59 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       <div class="sub">${esc(template.description)}</div><div class="sub">${template.steps.map((step) => esc(step.role)).join(' → ')}</div></div>`).join('')}`;
     const byId = new Map(runs.map((run) => [run.id, run]));
     const phase = (run: typeof runs[number]) => { let n = 1; let current = run; const seen = new Set<string>(); while (current.parentRunId && !seen.has(current.id)) { seen.add(current.id); n++; const parent = byId.get(current.parentRunId); if (!parent) break; current = parent; } return n; };
-    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}<label class="sub"><input style="width:auto" type="checkbox" data-act="show-archived"${showArchived ? ' checked' : ''}> Show archived (${state!.archivedRunsCount ?? 0})</label>${runs.length ? `<h3>Runs by phase chain</h3>${runs.map((r) => `<div class="card row">
+    const endedAdhoc = runs.filter((r) => r.kind === 'adhoc' && r.status === 'ended');
+    const listed = runs.filter((r) => !endedAdhoc.includes(r));
+    const unarchivedAdhoc = endedAdhoc.filter((r) => !r.archived);
+    const archivableAdhoc = adhocArchiveTargets();
+    const archiveHint = !unarchivedAdhoc.length ? '没有待归档的委派 run。'
+      : !archivableAdhoc.length ? '只有该委派 run 的 lead 会话才能归档：请在 lead 会话中打开 CoAgent 标签页。'
+        : archivableAdhoc.length < unarchivedAdhoc.length ? `另有 ${unarchivedAdhoc.length - archivableAdhoc.length} 个不属于当前会话，将跳过。` : '';
+    const archiveResult = cleanupResults.get('archive-adhoc');
+    const runCard = (r: typeof runs[number]) => `<div class="card row" data-run-card="${esc(r.id)}">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)} <span class="badge">Phase ${phase(r)}</span>${r.archived ? ' <span class="badge">archived</span>' : ''}
-        <span class="badge b-${esc(r.planStatus)}">plan ${esc(r.planStatus)}</span>${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
+        ${runKindBadge(r)}${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
         <div class="sub">${r.parentRunId ? `parent: ${esc(r.parentRunId)} · ` : ''}${esc(r.projectPath)} · ${r.agentCount} agents · merge: ${esc(r.mergeStrategy ?? 'local')} · caps: ${esc(capText(r.providerCaps))} · auto-handoff: ${esc(r.autoHandoffAfterMinutes == null ? 'off' : `${r.autoHandoffAfterMinutes}m`)} · ${esc(new Date(r.createdAt).toLocaleString())}</div>
         ${r.usage ? `<div class="sub">${esc(runUsageText(r.usage))}</div>` : ''}${budgetHtml(r.usage, r.budgetTokens)}</div>
-      <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`).join('')}` : ''}</div>`;
+      <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`;
+    const adhocGroup = endedAdhoc.length ? `<details class="adhoc-ended" data-menu="adhoc-ended"><summary>委派 · 已结束 (${endedAdhoc.length})</summary>
+      <div class="row" style="margin:6px 0"><button data-act="archive-adhoc"${!archivableAdhoc.length || cleanupPending.has('archive-adhoc') ? ' disabled' : ''}>批量归档 (${archivableAdhoc.length})</button>
+        <span class="sub">归档 run 记录并清理已合并的 worktree 与分支；未合并的 worktree、分支及 CloudCLI 会话会保留。</span>
+        ${archiveHint ? `<span class="sub" data-archive-adhoc-hint>${esc(archiveHint)}</span>` : ''}
+        ${archiveResult ? `<span class="sub${archiveFailed ? ' err' : ''}" data-archive-adhoc-result>${esc(archiveResult)}</span>` : ''}</div>
+      ${endedAdhoc.map(runCard).join('')}</details>` : '';
+    return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}<label class="sub"><input style="width:auto" type="checkbox" data-act="show-archived"${showArchived ? ' checked' : ''}> Show archived (${state!.archivedRunsCount ?? 0})</label>${runs.length ? `<h3>Runs by phase chain</h3>${listed.map(runCard).join('')}${adhocGroup}` : ''}</div>`;
+  }
+
+  /** Ended, unarchived adhoc runs this session may manage; archived as the current session only (never as another lead). */
+  function adhocArchiveTargets() {
+    const me = state?.me;
+    if (!me) return [];
+    return state!.runs.filter((r) => r.kind === 'adhoc' && r.status === 'ended' && !r.archived && r.canManage === true);
+  }
+
+  async function archiveAdhocRuns() {
+    if (!state || cleanupPending.has('archive-adhoc')) return;
+    const me = state.me;
+    const targets = adhocArchiveTargets();
+    if (!me || !targets.length) return;
+    archiveFailed = false;
+    cleanupPending.add('archive-adhoc');
+    cleanupResults.set('archive-adhoc', `归档中… 0/${targets.length}`);
+    render();
+    let ok = 0;
+    const failed: string[] = [];
+    for (const r of targets) {
+      try {
+        await api.rpc('POST', `runs/${r.id}/archive`, { agentId: me });
+        ok++;
+      } catch (e) { failed.push(`${r.id} (${(e as Error).message})`); }
+      cleanupResults.set('archive-adhoc', `归档中… ${ok + failed.length}/${targets.length}`);
+      render();
+    }
+    archiveFailed = failed.length > 0;
+    cleanupResults.set('archive-adhoc', `已归档 ${ok} 个委派 run${failed.length ? `；失败：${failed.join(', ')}` : ''}。`);
+    cleanupPending.delete('archive-adhoc');
+    await refresh(true);
   }
 
   function runView(d: RunDetailDTO, errHtml: string): string {
@@ -491,8 +602,14 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const runStatus = ended ? '<span class="badge">ended</span>' : runPhaseBadge(d.run);
     const activeActions = ending ? '<span class="sub">The run is being ended; approvals and messages are disabled.</span>'
       : !ended && isLead ? `<button class="danger" data-act="end" data-id="${esc(d.run.id)}">End run</button>` : '';
+    const adhoc = d.run.kind === 'adhoc';
+    const kindBadge = adhoc ? runKindBadge(d.run) : '';
+    const helper = firstWritableHelper(d);
+    const writableNotice = helper && !writableNoticeSeen.has(d.run.id) ? `<div class="notice" data-writable-notice><span class="grow">
+      可写 helper <b>${esc(helper.id)}</b> 在独立 worktree${helper.branch ? `（${esc(helper.branch)}）` : ''}中运行，不会直接改动 lead 工作区；合并仍需你在合并关卡中人工审批。</span>
+      <button data-act="dismiss-writable-notice" data-id="${esc(d.run.id)}">知道了</button></div>` : '';
     const top = `<div class="top">${header()}
-      <div class="run-bar"><div class="run-identity">${runSwitcher}<button data-act="back">All runs</button><b>${esc(d.run.id)}</b><span class="badge">Phase ${phaseNumber}</span>${runStatus}${d.run.archived ? '<span class="badge">archived</span>' : ''}</div>
+      <div class="run-bar"><div class="run-identity">${runSwitcher}<button data-act="back">All runs</button><b>${esc(d.run.id)}</b><span class="badge">Phase ${phaseNumber}</span>${kindBadge}${runStatus}${d.run.archived ? '<span class="badge">archived</span>' : ''}</div>
         <div class="run-actions">${endedActions}${activeActions}${cleanupMenu}</div></div>
       <div class="run-meta">
         <span class="meta-item meta-path"><span>path:</span><b title="${esc(d.run.projectPath)}">${esc(d.run.projectPath)}</b></span>
@@ -504,15 +621,25 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       </div>${d.run.usage && d.run.budgetTokens != null ? `<div class="run-budget">${budgetHtml(d.run.usage, d.run.budgetTokens)}</div>` : ''}
       ${(d.run.warnedProviders ?? []).map((id) => providerSpec(id)).filter((spec) => spec.tosWarning)
         .map((spec) => `<div class="pending"><span class="grow"><b>${esc(spec.label)} risk:</b> ${esc(spec.tosWarning)}</span></div>`).join('')}
-      ${templateSummary}
+      ${adhoc ? '' : templateSummary}
+      ${writableNotice}
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
-        ? `plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `budget-exceeded spawn (#${g.id})` : `merge ${esc(g.subjectAgent)} (#${g.id})`}</b></span>
+        ? `${adhoc ? 'upgrade-to-plan' : 'plan'} #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `budget-exceeded ${adhoc ? 'delegation' : 'spawn'} (#${g.id})`
+          : `merge ${esc(g.subjectAgent)} (#${g.id})${g.unreviewed ? ' · <span class="err">未经 agent 审查</span>' : ''}`}</b></span>
         <button class="primary" data-act="select" data-type="gate" data-id="${g.id}">Review</button></div>`).join('')}
       ${errHtml}</div>`;
     const older = state!.history && (state!.history.beforeEvent || state!.history.beforeMessage)
       ? '<div class="pad" style="text-align:center"><button data-act="load-older">Load older timeline</button></div>' : '';
-    return top + timelineToolbar(d) + older + timelineView(tl, d, folded) + drawer(d);
+    const mode = viewMode(d.run);
+    const switcher = `<div class="timeline-tools view-switch" data-view-switch><span class="sub">View:</span>
+      <button data-act="view-mode" data-mode="tree" aria-pressed="${mode === 'tree'}">会话树</button>
+      <button data-act="view-mode" data-mode="timeline" aria-pressed="${mode === 'timeline'}">时间线</button></div>`;
+    if (mode === 'tree') {
+      return top + switcher + sessionTreeHtml(d, { overrides: treeFold(d.run.id), selectedId: selected?.type === 'agent' ? selected.id : null,
+        me: state!.me, locked: controlsLocked(d.run), canManage: isLead }) + drawer(d);
+    }
+    return top + switcher + timelineToolbar(d) + older + timelineView(tl, d, folded) + drawer(d);
   }
 
   function timelineToolbar(d: RunDetailDTO): string {
@@ -653,7 +780,20 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   function gateDetail(g: GateDTO, ended: boolean, close: string): string {
     const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `Budget exceeded · allow one spawn? (#${g.id})` : g.mergeStrategy === 'pull_request'
       ? `Publish PR for ${esc(g.subjectAgent)} (#${g.id})` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
-    const actions = g.status === 'pending' && !ended
+    const unreviewed = g.kind === 'merge' && g.unreviewed === true;
+    const reviewBtn = g.reviewProvider
+      ? `<button data-act="gate-review" data-id="${g.id}">先让 ${esc(g.reviewProvider)} 审查</button>`
+      : '<button data-act="gate-review" disabled title="没有可用的审查 provider">先让其他 provider 审查</button><span class="sub">无可用审查 provider</span>';
+    const banner = unreviewed ? `<div class="unreviewed" data-unreviewed-gate="${g.id}"><b class="err">⚠ 未经 agent 审查</b>
+      <div class="sub">这个可写 helper 的改动没有经过任何 agent 审查。请先查看下面的完整 diff。</div>
+      </div>` : '';
+    const dirty = g.kind === 'merge' && g.leadDirty === true && g.status === 'pending'
+      ? '<div class="err" data-lead-dirty><b>lead 工作区存在未提交改动</b>：合并前请先提交或暂存，否则合并可能失败或混入无关改动。</div>' : '';
+    const actions = g.status === 'pending' && !ended && unreviewed
+      ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
+        <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">直接合并</button>
+        ${reviewBtn}<button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
+      : g.status === 'pending' && !ended
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
         <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">${g.mergeStrategy === 'pull_request' ? 'Publish PR' : 'Approve'}</button>
         <button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
@@ -662,10 +802,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const review = g.snapshot ? `<div class="sub">Reviewed worker ${esc(g.snapshot.workerHead.slice(0, 10))} · base ${esc(g.snapshot.mergeBase.slice(0, 10))}</div>
       <div class="files">${g.snapshot.files.map((f) => `<div class="file"><span>${esc(f.status)}</span><span class="path">${f.oldPath ? `${esc(f.oldPath)} → ` : ''}${esc(f.path)}</span>${f.binary
         ? '<span>binary</span>' : `<span class="plus">+${f.additions ?? 0}</span><span class="minus">-${f.deletions ?? 0}</span>`}</div>`).join('')}</div>
-      ${rounds}<details data-diff="${g.id}"><summary>View diff${g.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details>` : '';
+      ${rounds}<details data-diff="${g.id}"${unreviewed && g.status === 'pending' ? ' data-auto-open' : ''}><summary>View diff${g.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details>` : '';
     const worker = g.kind === 'merge' ? state?.current?.agents.find((a) => a.id === g.subjectAgent) : undefined;
     const cleanup = g.status === 'approved' && worker?.status === 'merged' ? workspaceActions(worker) : '';
-    return `<div class="row"><b class="grow">${title}</b>${close}</div><pre>${esc(g.payload)}</pre>${review}${actions}${cleanup}`;
+    return `<div class="row"><b class="grow">${title}</b>${close}</div>${banner}${dirty}<pre>${esc(g.payload)}</pre>${review}${actions}${cleanup}`;
   }
 
   function agentDetail(a: AgentDTO, ended: boolean, close: string): string {
@@ -689,6 +829,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${a.resultFiles?.length ? `<div class="sub"><b>Files:</b> ${esc(a.resultFiles.join(', '))}</div>` : ''}
         ${fullResults.has(a.id) ? `<details open><summary>Full text</summary><pre>${esc(fullResults.get(a.id))}</pre></details>`
           : `<button data-act="load-result" data-id="${esc(a.id)}">Load full text</button>`}` : ''}
+      ${agentGateDiff(a)}
       ${(state?.current?.reviews ?? []).filter((r) => r.subjectWorker === a.id).map((r) => `<div class="sub">Review round ${r.round} · ${esc(r.verdict ?? r.status)}</div>`).join('')}
       ${a.status === 'interrupted' ? '<div class="sub">Interrupted (a broker restart, or its auto-resume was cancelled). Resume it in its session, send it a message, or end it.</div>' : ''}
       ${!ended ? resumeRow(a) : ''}
@@ -696,6 +837,15 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         <button data-act="msg" data-id="${esc(a.id)}">Send</button></div>` : ''}
       ${canMsg && a.role !== 'lead' && !a.busy ? `<div class="row" style="margin-top:8px"><span class="grow sub">Ending frees its worker slot; it stops receiving messages.</span>
         <button class="danger" data-act="end-agent" data-id="${esc(a.id)}" data-wt="${a.worktreePath ? '1' : ''}">End agent</button></div>` : ''}${cleanup}`;
+  }
+
+  /** The newest merge gate snapshot of a worker, as a lazily mounted diff (the drawer of a session tree node). */
+  function agentGateDiff(a: AgentDTO): string {
+    const gate = [...(state?.current?.gates ?? [])].reverse().find((g) => g.kind === 'merge' && g.subjectAgent === a.id && g.snapshot);
+    if (!gate?.snapshot) return '';
+    return `<h3>Diff (merge gate #${gate.id} · ${esc(gate.status)})</h3>${gate.unreviewed ? '<div class="sub err">未经 agent 审查</div>' : ''}
+      <details data-diff="${gate.id}"><summary>View diff${gate.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details>
+      ${gate.status === 'pending' ? `<button data-act="select" data-type="gate" data-id="${gate.id}">Open merge gate</button>` : ''}`;
   }
 
   /** Resume controls (see toolCards.resumeControls): Resume for failed/interrupted, Resume now / Cancel for paused. */
@@ -834,6 +984,28 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         render();
         break;
       case 'close': selected = null; render(); break;
+      case 'view-mode':
+        if (state?.current && (ds.mode === 'tree' || ds.mode === 'timeline')) { viewModes.set(state.current.run.id, ds.mode); render(); }
+        break;
+      case 'tree-toggle':
+        if (state?.current) { treeFold(state.current.run.id)[id] = ds.expanded !== '1'; render(); }
+        break;
+      case 'tree-end':
+        if (!confirm(`停止接收 ${id} 的结果？它会被结束并释放槽位；正在进行的轮次不会被中止。`)) return;
+        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/end`, { removeWorktree: false }));
+        break;
+      case 'tree-abandon':
+        if (!confirm(`放弃 ${id} 的未合并改动并释放槽位？worktree 与分支会保留，可稍后手动清理。`)) return;
+        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/end`, { removeWorktree: false }));
+        break;
+      case 'gate-review':
+        el.setAttribute('disabled', '');
+        void act(() => api.rpc('POST', `gates/${id}/review`, {}));
+        break;
+      case 'dismiss-writable-notice':
+        writableNoticeSeen.add(id); saveSeenNotices([...writableNoticeSeen]); render();
+        break;
+      case 'archive-adhoc': void archiveAdhocRuns(); break;
       case 'notifications': {
         const checkbox = el as HTMLInputElement;
         if (!checkbox.checked) {
@@ -1011,6 +1183,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       selectedRun = el.value; allRuns = false; selected = null; firstPaint = true; notificationDeduper.reset(); el.blur(); void refresh(true);
       return;
     }
+    if (ev.type === 'change' && el.dataset.setting) { void saveSetting(el.dataset.setting, el.value); return; }
     const filter = el.dataset.filter as 'provider' | 'role' | 'text' | undefined;
     if (!filter) return;
     filters[filter] = el.value;
@@ -1081,3 +1254,17 @@ export function unmount() {
 
 /** CloudCLI plugin tool-renderer slot: draws coagent tool calls in chat (manifest `toolRenderers`). */
 export { renderTool } from './toolCards.js';
+/** CloudCLI composer completion slot: `#agent` / `#agent:model` at the start of a message (manifest `inputCompletions`). */
+export { getInputCompletions } from './completions.js';
+export type { PluginCompletionContext, PluginCompletionHostApi, PluginCompletionItem, PluginProviderInfo } from './completions.js';
+
+const SEEN_NOTICES_KEY = 'coagent.writableNotice.seen';
+function loadSeenNotices(): string[] {
+  try {
+    const parsed = JSON.parse(safeStorage()?.getItem(SEEN_NOTICES_KEY) ?? '[]') as unknown;
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch { return []; }
+}
+function saveSeenNotices(ids: string[]) {
+  try { safeStorage()?.setItem(SEEN_NOTICES_KEY, JSON.stringify(ids.slice(-200))); } catch { /* blocked storage */ }
+}

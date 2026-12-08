@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildTimeline, USER_LANE } from '../src/frontend/timeline.js';
+import { buildTimeline, runEndedLabel, USER_LANE } from '../src/frontend/timeline.js';
 import type { AgentDTO, RunDetailDTO } from '../src/shared/protocol.js';
 
 const t = (s: number) => new Date(Date.UTC(2026, 10, 25, 9, 0, s)).toISOString();
@@ -128,5 +128,27 @@ describe('buildTimeline', () => {
     const d = detail();
     d.agents[1].busy = false;
     expect(buildTimeline(d).bars[1].end).toBe(8);
+  });
+
+  it('labels adhoc delegations, unreviewed merges, sent-for-review gates and idle endings', () => {
+    const d = detail();
+    d.run.kind = 'adhoc';
+    d.gates.push({ id: 2, runId: 'r', kind: 'merge', requestedBy: 'lead', subjectAgent: 'coder-1', payload: '', status: 'expired',
+      comment: 'sent for review', createdAt: t(8), snapshot: null, unreviewed: true });
+    d.gates.push({ id: 3, runId: 'r', kind: 'plan', requestedBy: 'lead', subjectAgent: null, payload: '', status: 'pending',
+      comment: null, createdAt: t(8), snapshot: null });
+    d.events.push(
+      { id: 20, runId: 'r', agentId: 'coder-1', type: 'spawned', data: { provider: 'codex', requestId: 'delegate-1' }, createdAt: t(8) },
+      { id: 21, runId: 'r', agentId: 'lead', type: 'gate_opened', data: { gate: 2, kind: 'merge', subject: 'coder-1' }, createdAt: t(9) },
+      { id: 22, runId: 'r', agentId: 'lead', type: 'gate_opened', data: { gate: 3, kind: 'plan' }, createdAt: t(9) },
+      { id: 23, runId: 'r', agentId: 'lead', type: 'run_ended', data: { reason: 'adhoc_idle' }, createdAt: t(10) },
+    );
+    const labels = buildTimeline(d).rows.flatMap((r) => (r.kind === 'tick' ? [] : [r.label]));
+    expect(labels).toContain('delegated · codex');
+    expect(labels).toContain('unreviewed merge coder-1 #2 · sent for review');
+    expect(labels).toContain('upgrade plan #3 · pending');
+    expect(labels).toContain('ended (idle timeout, adhoc_idle)');
+    expect(runEndedLabel({})).toBe('ended the run');
+    expect(runEndedLabel({ nextPhase: 'r2' })).toBe('ended → next phase r2');
   });
 });
