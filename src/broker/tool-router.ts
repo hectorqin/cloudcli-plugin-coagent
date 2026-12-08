@@ -18,6 +18,7 @@ export interface ToolRouterContext extends BaseFeatureContext {
   handoffAgent(runId: string, lead: AgentDTO, workerId: string, provider: Provider, note: string | null,
     automatic?: boolean, config?: WorkerConfig): Promise<string>;
   budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
+  budgetSpawnBlocked(runId: string): { used: number; limit: number } | null;
   providerCapError(runId: string, provider: Provider): string | null;
   providerUnavailableUntil(provider: Provider): number | null;
   consumeBudgetSpawnAuthorization(runId: string): void;
@@ -70,7 +71,6 @@ export class ToolRouter {
     const lead = store.agent(request.leadAgentId);
     const run = store.run(request.runId);
     if (!lead || !run || !this.context.runOpen(run.id)) {
-      if (run) store.consumeBudgetSpawnOverride(run.id);
       store.updateDelegationRequest(requestId, 'failed', { error: 'run ended before approved delegation could spawn' });
       return;
     }
@@ -79,11 +79,10 @@ export class ToolRouter {
     try {
       await this.spawnService.spawn({ runId: run.id, lead, role, provider, task, config: workerConfig(args, provider),
         writable: Boolean(args.writable), resultDeliveryPolicy: String(args.notify) as 'each' | 'batch' | 'none',
-        replyToAgentId: lead.id, requestId });
+        replyToAgentId: lead.id, requestId, consumeBudget: false });
       this.context.kick();
     } catch (error) {
       const message = firstLine(error);
-      store.consumeBudgetSpawnOverride(run.id);
       store.updateDelegationRequest(requestId, 'failed', { error: message });
       store.addMessage(run.id, null, lead.id, 'system', `Approved delegation ${requestId} failed to spawn: ${message}`);
       this.context.kick();
@@ -224,7 +223,7 @@ export class ToolRouter {
         this.context.checkBudgetWarning(run.id);
         return {
           text: `${preface}Plan submitted as gate #${id}${prepared.template ? ` using template ${prepared.template.name}` : ''}.`
-            + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because the budget changed.` : ''} The user reviews it in the CoAgent tab. `
+            + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because ${upgrading ? 'the ad-hoc run upgrade was submitted' : 'the budget changed'}.` : ''} The user reviews it in the CoAgent tab. `
             + `END YOUR TURN NOW; the decision will arrive as a new message.${providerWarning ? `\n\n${providerWarning}` : ''}`,
           gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: planBody },
         };
@@ -330,21 +329,19 @@ export class ToolRouter {
           ...(config.model ? { model: config.model } : {}), ...(config.effort ? { effort: config.effort } : {}),
           ...(config.permissionMode ? { permissionMode: config.permissionMode } : {}) };
         store.createDelegationRequest(requestId, run.id, lead.id, resolved);
-        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
-        if (budgetGate?.gate) {
-          let gate = budgetGate.gate;
-          const existing = store.gate(gate.id);
-          if (existing?.delegationRequestId !== requestId) {
-            const id = store.addGate(run.id, 'budget', lead.id, null, gate.body, null, [], null, null,
-              { delegationRequestId: requestId });
-            store.addEvent(run.id, lead.id, 'gate_opened', { gate: id, kind: 'budget', requestId });
-            gate = { ...gate, id };
-          }
+        const budget = this.context.budgetSpawnBlocked(run.id);
+        if (budget) {
+          const payload = `Budget exceeded (${budget.used}/${budget.limit}). Allow this delegation?`;
+          let gateId = 0;
           store.transaction(() => {
-            store.updateDelegationRequest(requestId, 'budget_pending', { gateId: gate.id });
-            store.bindGateDelegation(gate.id, requestId);
+            gateId = store.addGate(run.id, 'budget', lead.id, null, payload, null, [], null, null,
+              { delegationRequestId: requestId });
+            store.updateDelegationRequest(requestId, 'budget_pending', { gateId });
+            store.addEvent(run.id, lead.id, 'gate_opened', { gate: gateId, kind: 'budget', requestId,
+              used: budget.used, limit: budget.limit });
           });
-          return { ...budgetGate, gate, ...delegationResponse(store.delegationRequest(requestId), resolved) };
+          return { ...delegationResponse(store.delegationRequest(requestId), resolved),
+            gate: { id: gateId, kind: 'budget', title: 'Allow one delegation over budget?', body: payload } };
         }
         try {
           store.updateDelegationRequest(requestId, 'spawning');

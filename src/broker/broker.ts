@@ -107,6 +107,7 @@ export class Broker {
       handoffAgent: (run, lead, worker, provider, note, automatic, config) =>
         this.handoffAgent(run, lead, worker, provider, note, automatic, config),
       budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
+      budgetSpawnBlocked: (run) => this.budgetSpawnBlocked(run),
       providerCapError: (run, provider) => this.providerCapError(run, provider),
       providerUnavailableUntil: (provider) => this.providerUnavailableUntil(provider),
       consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
@@ -186,12 +187,10 @@ export class Broker {
     const result = await this.turnService.recover(...args);
     for (const request of this.d.store.delegationRequestsForRecovery()) {
       if (request.status === 'budget_pending' && request.gateStatus === 'approved') {
-        if (!this.d.store.hasBudgetSpawnOverride(request.runId)) this.d.store.grantBudgetSpawnOverride(request.runId);
         await this.toolRouter.spawnDelegation(request.requestId);
         continue;
       }
       if (request.status === 'spawning' && !request.agentId) {
-        if (request.gateId) this.d.store.consumeBudgetSpawnOverride(request.runId);
         this.d.store.updateDelegationRequest(request.requestId, 'failed', { error: 'broker restarted while delegation was spawning' });
         this.d.store.addMessage(request.runId, null, request.leadAgentId, 'system',
           `Delegation ${request.requestId} failed because the broker restarted while it was spawning; retry with a new request_id.`);
@@ -362,19 +361,24 @@ export class Broker {
       'turns working');
   }
   private budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null {
-    const run = this.d.store.run(runId)!;
-    const used = reliableTokenTotal(run.usage);
-    if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded') return null;
-    if (this.d.store.hasBudgetSpawnOverride(runId)) return null;
+    const blocked = this.budgetSpawnBlocked(runId);
+    if (!blocked) return null;
+    const { used, limit } = blocked;
     let gate = this.d.store.pendingUnboundBudgetGate(runId);
     if (!gate) {
-      const payload = `Budget exceeded (${used}/${run.budgetTokens}). Allow this spawn?`;
+      const payload = `Budget exceeded (${used}/${limit}). Allow this spawn?`;
       const id = this.d.store.addGate(runId, 'budget', leadId, null, payload);
-      this.d.store.addEvent(runId, leadId, 'gate_opened', { gate: id, kind: 'budget', used, limit: run.budgetTokens });
+      this.d.store.addEvent(runId, leadId, 'gate_opened', { gate: id, kind: 'budget', used, limit });
       gate = this.d.store.gate(id)!;
     }
-    return { text: `Budget exceeded (${used}/${run.budgetTokens}). Spawn requires user approval (gate #${gate.id}).`,
+    return { text: `Budget exceeded (${used}/${limit}). Spawn requires user approval (gate #${gate.id}).`,
       gate: { id: gate.id, kind: 'budget', title: 'Allow one spawn over budget?', body: gate.payload } };
+  }
+  private budgetSpawnBlocked(runId: string): { used: number; limit: number } | null {
+    const run = this.d.store.run(runId)!;
+    const used = reliableTokenTotal(run.usage);
+    if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded' || this.d.store.hasBudgetSpawnOverride(runId)) return null;
+    return { used: used ?? 0, limit: run.budgetTokens! };
   }
   /** Called inside the create-agent transaction, so any later failure rolls the one-shot approval back. */
   private consumeBudgetSpawnAuthorization(runId: string) {

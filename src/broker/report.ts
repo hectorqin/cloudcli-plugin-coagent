@@ -47,7 +47,8 @@ export function generateRunReport(store: Store, runId: string): string {
   const used = reliableTokenTotal(run.usage);
   const unprocessed = workers.filter((worker) => worker.writable && worker.status !== 'merged' && worker.worktreePath)
     .map((worker) => `${worker.id}: ${worker.worktreePath}${worker.status === 'ended' ? ' (abandoned; retained for cleanup)' : ''}`);
-  const idleEnd = lifecycleEvents.find((event) => event.type === 'run_ended' && event.data.reason === 'adhoc_idle');
+  const endEvent = lifecycleEvents.findLast((event) => event.type === 'run_ended');
+  const endReason = typeof endEvent?.data.reason === 'string' ? endEvent.data.reason : run.endedAt ? 'ended' : 'Not ended';
   return `# CoAgent run ${run.id}
 
 ## Run
@@ -55,7 +56,7 @@ export function generateRunReport(store: Store, runId: string): string {
 - Created: ${run.createdAt}
 - Ended: ${run.endedAt ?? 'Not ended'}
 - Kind: ${run.kind ?? 'planned'}
-- End reason: ${idleEnd ? 'adhoc_idle' : run.endedAt ? 'manual' : 'Not ended'}
+- End reason: ${endReason}
 - Parent run: ${run.parentRunId ?? 'None'}
 - Template: ${run.template ?? 'None'}
 - Merge strategy: ${run.mergeStrategy ?? 'local'}

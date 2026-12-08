@@ -77,8 +77,13 @@ export class SpawnService {
         if (input.requestId) store.updateDelegationRequest(input.requestId, 'spawned', { agentId: id });
       });
     } catch (error) {
-      if (worktreePath && branch) await git.discardWorktree(input.lead.cwd, worktreePath, branch).catch(() => undefined);
-      if (worktreePath) store.completeOperation(operationId);
+      if (worktreePath && branch) {
+        const cleaned = await git.discardWorktree(input.lead.cwd, worktreePath, branch).then(() => true).catch((cleanupError) => {
+          this.context.log('spawn compensation failed; operation retained', { operationId, worktreePath, branch, error: cleanupError });
+          return false;
+        });
+        if (cleaned) store.completeOperation(operationId);
+      }
       throw error;
     }
     if (worktreePath) store.completeOperation(operationId);

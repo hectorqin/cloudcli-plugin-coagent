@@ -609,6 +609,7 @@ describe('flexible delegation', () => {
     const submitted = await call('submit_plan', { plan: 'formal work' });
     const run = store.runs()[0];
     expect(store.run(run.id)).toMatchObject({ kind: 'adhoc', upgradeStatus: 'pending', planStatus: 'pending' });
+    expect(submitted.text).toContain(`Budget gate(s) #${budgetGate} expired because the ad-hoc run upgrade was submitted.`);
     expect(store.gate(budgetGate)!.status).toBe('expired');
     expect(store.delegationRequest('upgrade-pending')!.status).toBe('rejected');
     expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
@@ -647,11 +648,14 @@ describe('flexible delegation', () => {
     store.updateDelegationRequest('recover-approved', 'budget_pending', { gateId: gate });
     store.decideGate(gate, 'approved', null);
     store.createDelegationRequest('recover-spawning', run.id, lead.id, { ...args, task: 'interrupted' }, 'spawning');
+    // An unrelated one-shot spawn approval must survive recovery of the bound delegation.
+    store.grantBudgetSpawnOverride(run.id);
 
     broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock });
     await broker.recover(); await broker.settle();
     expect(store.delegationRequest('recover-approved')).toMatchObject({ status: 'spawned', agentId: expect.stringMatching(/^helper-/) });
     expect(store.delegationRequest('recover-spawning')).toMatchObject({ status: 'failed', error: expect.stringMatching(/restarted/) });
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(true);
   });
 
   it('keeps notify:none results readable without preventing ad-hoc idle collection', async () => {
@@ -1585,6 +1589,18 @@ describe('crash recovery', () => {
     expect(result.text).toMatch(/Could not persist the new coder worktree/);
     expect(store.pendingOperations()).toHaveLength(1);
     expect(store.pendingOperations()[0]).toMatchObject({ kind: 'spawn_worktree', state: 'pending' });
+  });
+
+  it('retains the spawn operation when the agent transaction and worktree compensation both fail', async () => {
+    await startApprovedRun();
+    store.createAgent = () => { throw new Error('injected createAgent failure'); };
+    broker = new Broker({ store, cloudcli: cc, prompts: filePrompts(PROMPTS), now: () => clock,
+      git: { ...Git, discardWorktree: async () => { throw new Error('injected cleanup failure'); } } });
+    const result = await call('spawn_agent', { role: 'coder', task: 'keep recovery intent' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/injected createAgent failure/);
+    expect(store.pendingOperations()).toHaveLength(1);
+    expect(store.pendingOperations()[0]).toMatchObject({ kind: 'spawn_worktree', state: 'created' });
   });
 
   it('compensates a persisted writable spawn that died after worktree creation but before its agent row', async () => {
@@ -3530,6 +3546,33 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     expect(retry.delegation).toMatchObject({ status: 'spawned', agentId: request.agentId });
     expect(store.agents(run.id)).toHaveLength(before + 1);
     expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+  });
+
+  it('opens exactly one bound budget gate for a first over-budget delegate and still lets the run idle out', async () => {
+    cc.events.push([codexBudget(1, 0)]);
+    const base = await call('delegate', { task: 'establish usage', provider: 'codex', request_id: 'gc-base' });
+    await broker.settle();
+    const run = store.runs()[0];
+    store.setRunQuotaPolicy(run.id, {}, null, 1);
+    const pendingBudget = () => store.gates(run.id).filter((gate) => gate.kind === 'budget' && gate.status === 'pending');
+    expect(pendingBudget()).toHaveLength(0);
+    const pending = await call('delegate', { task: 'over budget', provider: 'claude', request_id: 'gc-over' });
+    expect(pending.delegation).toMatchObject({ requestId: 'gc-over', status: 'budget_pending' });
+    expect(pendingBudget()).toHaveLength(1);
+    expect(pendingBudget()[0]).toMatchObject({ id: pending.gate!.id, delegationRequestId: 'gc-over' });
+    await broker.decideGate(pending.gate!.id, true, null); await broker.settle();
+    expect(pendingBudget()).toHaveLength(0);
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+    const helper = store.delegationRequest('gc-over')!.agentId!;
+    expect(helper).toMatch(/^helper-/);
+    for (const id of [base.delegation!.agentId!, helper]) expect((await call('end_agent', { worker: id })).ok).toBe(true);
+    await broker.settle();
+    broker.setAdhocIdleMinutes(1);
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.status).toBe('ended');
+    expect(store.events(run.id).find((event) => event.type === 'run_ended')!.data.reason).toBe('adhoc_idle');
   });
 
   it('keeps an approved override across failed spawn and handoff attempts', async () => {

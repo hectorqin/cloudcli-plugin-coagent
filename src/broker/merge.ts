@@ -89,11 +89,15 @@ export class MergeService {
     const fb = comment ? `\n\nUser comment: ${comment}` : '';
 
     if (gate.kind === 'budget') {
-      if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
-      const delegation = store.delegationRequestForGate(gate.id);
-      if (approve) store.grantBudgetSpawnOverride(run.id);
-      if (!approve && delegation) store.updateDelegationRequest(delegation.requestId, 'rejected', { error: comment ?? 'user rejected budget approval' });
-      store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'budget', status: approve ? 'approved' : 'rejected', comment });
+      const delegation = store.transaction(() => {
+        if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
+        const delegation = store.delegationRequestForGate(gate.id);
+        // A bound delegation is authorised by its own approved gate; only unbound gates grant the shared one-shot override.
+        if (approve && !delegation) store.grantBudgetSpawnOverride(run.id);
+        if (!approve && delegation) store.updateDelegationRequest(delegation.requestId, 'rejected', { error: comment ?? 'user rejected budget approval' });
+        store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'budget', status: approve ? 'approved' : 'rejected', comment });
+        return delegation;
+      });
       if (approve && delegation) await this.context.spawnDelegation(delegation.requestId);
       const latest = delegation ? store.delegationRequest(delegation.requestId) : null;
       store.addMessage(run.id, null, lead, 'gate', approve

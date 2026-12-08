@@ -8,7 +8,7 @@ exports[`run report > renders persisted run facts as stable Markdown 1`] = `
 - Created: 2026-12-01T00:00:00.000Z
 - Ended: 2026-12-01T00:00:00.000Z
 - Kind: planned
-- End reason: manual
+- End reason: ended
 - Parent run: None
 - Template: None
 - Merge strategy: pull_request
