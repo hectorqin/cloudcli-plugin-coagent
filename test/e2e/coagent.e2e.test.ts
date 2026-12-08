@@ -280,7 +280,7 @@ describe('hermetic CloudCLI chain', () => {
     await until(async () => !(await state(fixture, summary.id)).current.agents.find((a: any) => a.role === 'lead')?.busy,
       'lead gate delivery stayed busy');
     await expect(leadCall(fixture, 'spawn_agent', { role: 'coder', provider: 'claude', task: 'must be capped' }))
-      .rejects.toThrow(/claude concurrency cap reached \(0\/0 working\).*other provider/i);
+      .rejects.toThrow(/claude concurrency cap reached \(0\/0 working\).*another available provider/i);
     expect((await state(fixture, summary.id)).current.agents).toHaveLength(1);
   });
 

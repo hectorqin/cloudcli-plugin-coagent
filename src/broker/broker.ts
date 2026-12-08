@@ -304,7 +304,7 @@ export class Broker {
     if (providerSpec(provider).defaultCap !== undefined && unit === 'working') {
       return `${provider} concurrency cap reached (${used.length}/${cap} working). Call wait_for_agents first, then retry; requests are not queued.`;
     }
-    return `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use the other provider${unit === 'working' ? '; paused workers do not count' : ''}.`;
+    return `${provider} concurrency cap reached (${used.length}/${cap} ${unit}). Wait for a ${provider} ${unit === 'working' ? 'worker' : 'turn'} to finish or use another available provider${unit === 'working' ? '; paused workers do not count' : ''}.`;
   }
   providerCapError(runId: string, provider: Provider, except?: string): string | null {
     if (!this.providersEnabled()[provider]) return `Provider "${provider}" is disabled in CoAgent settings. Enable it before spawn_agent or handoff_agent.`;
