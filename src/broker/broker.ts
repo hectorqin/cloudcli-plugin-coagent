@@ -190,7 +190,7 @@ export class Broker {
         await this.toolRouter.spawnDelegation(request.requestId);
         continue;
       }
-      if (request.status === 'spawning' && !request.agentId) {
+      if ((request.status === 'spawning' || request.status === 'created') && !request.agentId) {
         this.d.store.updateDelegationRequest(request.requestId, 'failed', { error: 'broker restarted while delegation was spawning' });
         this.d.store.addMessage(request.runId, null, request.leadAgentId, 'system',
           `Delegation ${request.requestId} failed because the broker restarted while it was spawning; retry with a new request_id.`);

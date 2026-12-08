@@ -63,6 +63,22 @@ export class ToolRouter {
   private spawnService: SpawnService;
   constructor(private context: ToolRouterContext) { this.spawnService = new SpawnService(context); }
 
+  /**
+   * When a provider is quota-paused for this run: a reviewer-recorded pause, or any worker of the run paused on that
+   * provider (its resumeAt). Null when the provider is usable now. Infinity when paused with no known resume time.
+   */
+  private providerPausedUntil(runId: string, provider: Provider): number | null {
+    const now = this.context.now();
+    const until = [this.context.providerUnavailableUntil(provider) ?? 0];
+    for (const agent of this.context.deps.store.agents(runId)) {
+      if (agent.provider !== provider || agent.status !== 'paused') continue;
+      const resume = agent.resumeAt ? Date.parse(agent.resumeAt) : NaN;
+      until.push(Number.isFinite(resume) && resume > now ? resume : Infinity);
+    }
+    const latest = Math.max(...until);
+    return latest > now ? latest : null;
+  }
+
   async spawnDelegation(requestId: string): Promise<void> {
     const { store } = this.context.deps;
     const request = store.delegationRequest(requestId);
@@ -305,19 +321,19 @@ export class ToolRouter {
             : this.context.delegateDefaultProvider() ? 'delegateDefaultProvider setting' : `roleProviders.${role} setting`;
         } else {
           const other = SUPPORTED_PROVIDERS.find((candidate) => candidate !== lead.provider
-            && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+            && this.providerPausedUntil(run.id, candidate) === null
             && !this.context.providerCapError(run.id, candidate));
           provider = other ?? lead.provider;
           providerReason = other ? `available provider different from caller ${lead.provider}` : 'caller provider fallback';
         }
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
         const cap = this.context.providerCapError(run.id, provider);
-        const pausedUntil = this.context.providerUnavailableUntil(provider) ?? 0;
-        if (cap || pausedUntil > this.context.now()) {
+        const pausedUntil = this.providerPausedUntil(run.id, provider);
+        if (cap || pausedUntil !== null) {
           const alternatives = SUPPORTED_PROVIDERS.filter((candidate) => candidate !== provider
-            && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+            && this.providerPausedUntil(run.id, candidate) === null
             && !this.context.providerCapError(run.id, candidate));
-          fail(`${cap ?? `${provider} is temporarily paused until ${new Date(pausedUntil).toISOString()}.`} Available alternatives: ${alternatives.join(', ') || 'none'}.`, 409);
+          fail(`${cap ?? `${provider} is temporarily paused by a usage limit${Number.isFinite(pausedUntil) ? ` until ${new Date(pausedUntil!).toISOString()}` : ''}.`} Available alternatives: ${alternatives.join(', ') || 'none'}.`, 409);
         }
         const notify = run.kind === 'planned' ? 'batch' : a.notify === 'none' ? 'none' : 'each';
         const configArgs = { ...a };
@@ -562,7 +578,7 @@ export class ToolRouter {
             const unreviewed = run.kind === 'adhoc' && (!latest || latest.status !== 'passed' || latest.workerHead !== snapshot.workerHead);
             const reviewProvider = unreviewed
               ? SUPPORTED_PROVIDERS.find((candidate) => candidate !== w!.provider
-                && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+                && this.providerPausedUntil(run.id, candidate) === null
                 && !this.context.providerCapError(run.id, candidate)) ?? null
               : null;
             const gateId = store.addGate(run.id, 'merge', agent.id, wid, note, snapshot, rounds, skipReason, strategy,

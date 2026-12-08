@@ -36,6 +36,7 @@ export class LifecycleService {
           || ['starting', 'running', 'idle', 'paused', 'error', 'interrupted'].includes(worker.status))
         || workers.some((worker) => worker.writable && worker.status !== 'ended' && worker.status !== 'merged' && !!worker.worktreePath)
         || store.runHasPendingMessages(run.id)
+        || store.runHasOpenDelegations(run.id)
         || store.gates(run.id).some((gate) => gate.status === 'pending')
         || store.reviews(run.id).some((review) => review.status === 'pending' || review.status === 'running')
         || !lead || store.busy.has(lead.id) || this.context.runtime.waiting.has(lead.id)

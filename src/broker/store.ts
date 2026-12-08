@@ -1106,6 +1106,11 @@ export class Store {
       .get(agentId) as Row;
     return Number(r.n);
   }
+  /** Delegations that may still create a worker (an ad-hoc run must not idle out underneath them). */
+  runHasOpenDelegations(runId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM delegation_requests WHERE run_id=?
+      AND status IN ('created','budget_pending','spawning') LIMIT 1`).get(runId);
+  }
   runHasPendingMessages(runId: string): boolean {
     return !!this.db.prepare(`SELECT 1 FROM messages WHERE run_id=? AND delivery_state IN ('queued','dispatching')
       AND NOT (kind='result' AND delivery_policy='none' AND delivery_state='queued') LIMIT 1`).get(runId);
@@ -1457,15 +1462,19 @@ export class Store {
   }
   delegationRequestsForRecovery(): (DelegationRequestDTO & { gateStatus: GateStatus | null })[] {
     return (this.db.prepare(`SELECT d.*,g.status AS gate_status FROM delegation_requests d LEFT JOIN gates g ON g.id=d.gate_id
-      WHERE (d.status='budget_pending' AND g.status='approved') OR (d.status='spawning' AND d.agent_id IS NULL)
+      WHERE (d.status='budget_pending' AND g.status='approved') OR (d.status IN ('created','spawning') AND d.agent_id IS NULL)
       ORDER BY d.created_at`).all() as Row[]).map((row) => ({ ...toDelegationRequest(row),
       gateStatus: s(row.gate_status) as GateStatus | null }));
   }
   createDelegationRequest(requestId: string, runId: string, leadAgentId: string, args: Record<string, unknown>,
     status: DelegationRequestStatus = 'created'): DelegationRequestDTO {
     const ts = this.ts();
-    this.db.prepare(`INSERT INTO delegation_requests(request_id,run_id,lead_agent_id,args_json,status,created_at,updated_at)
-      VALUES(?,?,?,?,?,?,?)`).run(requestId, runId, leadAgentId, JSON.stringify(args), status, ts, ts);
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO delegation_requests(request_id,run_id,lead_agent_id,args_json,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)`).run(requestId, runId, leadAgentId, JSON.stringify(args), status, ts, ts);
+      // New delegation work resets the ad-hoc idle clock before any await can let a tick end the run.
+      this.db.prepare('UPDATE runs SET adhoc_idle_since=NULL WHERE id=?').run(runId);
+    });
     return this.delegationRequest(requestId)!;
   }
   updateDelegationRequest(requestId: string, status: DelegationRequestStatus,

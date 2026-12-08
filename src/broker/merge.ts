@@ -106,18 +106,22 @@ export class MergeService {
           : `The user APPROVED one spawn over budget (gate #${gate.id}). Retry the spawn or handoff now; this approval is consumed once.${fb}`
         : `The user REJECTED spawning over budget (gate #${gate.id}).${fb}`, gate.id);
     } else if (gate.kind === 'plan') {
-      if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
-      const upgrading = run.kind === 'adhoc' && run.upgradeStatus === 'pending';
-      if (upgrading) {
-        store.setRunKind(run.id, approve ? 'planned' : 'adhoc', 'none');
-        store.setPlanStatus(run.id, approve ? 'approved' : 'none');
-      } else store.setPlanStatus(run.id, approve ? 'approved' : 'rejected');
-      store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'plan', status: approve ? 'approved' : 'rejected', comment });
-      store.addMessage(run.id, null, lead, 'gate', approve
-        ? `The user APPROVED your plan (gate #${gate.id}).${fb}\n\nProceed: spawn_agent for each sub-task, then wait_for_agents.`
-        : upgrading
-          ? `The user REJECTED the upgrade plan (gate #${gate.id}).${fb}\n\nThe run remains ad-hoc; continue with delegate or submit_plan again.`
-          : `The user REJECTED your plan (gate #${gate.id}).${fb}\n\nRevise it and call submit_plan again.`, gate.id);
+      // Decision, run kind/plan status and the lead's notice commit together so a crash cannot strand an upgrade.
+      store.transaction(() => {
+        if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
+        const current = store.run(run.id)!;
+        const upgrading = current.kind === 'adhoc' && current.upgradeStatus === 'pending';
+        if (upgrading) {
+          store.setRunKind(run.id, approve ? 'planned' : 'adhoc', 'none');
+          store.setPlanStatus(run.id, approve ? 'approved' : 'none');
+        } else store.setPlanStatus(run.id, approve ? 'approved' : 'rejected');
+        store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'plan', status: approve ? 'approved' : 'rejected', comment });
+        store.addMessage(run.id, null, lead, 'gate', approve
+          ? `The user APPROVED your plan (gate #${gate.id}).${fb}\n\nProceed: spawn_agent for each sub-task, then wait_for_agents.`
+          : upgrading
+            ? `The user REJECTED the upgrade plan (gate #${gate.id}).${fb}\n\nThe run remains ad-hoc; continue with delegate or submit_plan again.`
+            : `The user REJECTED your plan (gate #${gate.id}).${fb}\n\nRevise it and call submit_plan again.`, gate.id);
+      });
     } else {
       const workerId = gate.subjectAgent!;
       const leadAgent = store.agent(lead)!;

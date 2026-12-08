@@ -588,6 +588,71 @@ describe('flexible delegation', () => {
     expect(paused.text).toMatch(/temporarily paused.*Available alternatives:/);
   });
 
+  it('treats a provider with a quota-paused worker in the run as unavailable for delegate and review recommendation', async () => {
+    clock = Date.parse('2026-11-26T18:00:00Z');
+    cc.next.push('accepted-error');
+    cc.errorText.push("You've hit your usage limit. To get more access now, send a request to your admin or try again at 7:13 PM.");
+    const first = await call('delegate', { task: 'hits the limit', provider: 'codex' });
+    await broker.settle();
+    const paused = store.agent(first.delegation!.agentId!)!;
+    expect(paused.status).toBe('paused');
+    expect(store.getJson('reviewProviderUnavailableUntil', {})).toEqual({});
+    const explicit = await call('delegate', { task: 'explicit codex', provider: 'codex' });
+    expect(explicit.ok).toBe(false);
+    expect(explicit.text).toMatch(/codex is temporarily paused by a usage limit until 2026-11-26T19:14:00.000Z.*Available alternatives: claude, antigravity/);
+    const chosen = await call('delegate', { task: 'default pick' });
+    expect(chosen.ok).toBe(true);
+    expect(chosen.delegation!.provider).not.toBe('codex');
+    await broker.settle();
+
+    const writer = store.agent((await call('delegate', { task: 'write', write: true, provider: 'claude' })).delegation!.agentId!)!;
+    await broker.settle();
+    fs.writeFileSync(path.join(writer.worktreePath!, 'paused.txt'), 'x\n');
+    sh(writer.worktreePath!, 'add', '-A'); sh(writer.worktreePath!, 'commit', '-q', '-m', 'paused');
+    await call('report_result', { summary: 'done' }, workerCaller(writer.providerSessionId!, writer.provider));
+    const merge = await call('request_merge', { worker: writer.id });
+    expect(merge.ok).toBe(true);
+    expect(store.gate(merge.gate!.id)!.reviewProvider).not.toBe('codex');
+  });
+
+  it('commits an ad-hoc upgrade decision atomically', async () => {
+    await call('delegate', { task: 'inspect', provider: 'codex' });
+    const submitted = await call('submit_plan', { plan: 'formal work' });
+    const run = store.runs()[0];
+    const original = store.setRunKind.bind(store);
+    store.setRunKind = () => { throw new Error('injected crash'); };
+    await expect(broker.decideGate(submitted.gate!.id, true, null)).rejects.toThrow(/injected crash/);
+    expect(store.gate(submitted.gate!.id)!.status).toBe('pending');
+    expect(store.run(run.id)).toMatchObject({ kind: 'adhoc', upgradeStatus: 'pending', planStatus: 'pending' });
+    expect(store.events(run.id).some((event) => event.type === 'gate_decided' && event.data.gate === submitted.gate!.id)).toBe(false);
+    store.setRunKind = original;
+    await broker.decideGate(submitted.gate!.id, true, null); await broker.settle();
+    expect(store.run(run.id)).toMatchObject({ kind: 'planned', upgradeStatus: 'none', planStatus: 'approved' });
+  });
+
+  it('does not idle out an ad-hoc run while a delegation is still being created', async () => {
+    broker.setAdhocIdleMinutes(1);
+    const base = await call('delegate', { task: 'base', provider: 'codex' });
+    await broker.settle();
+    await call('end_agent', { worker: base.delegation!.agentId! });
+    await broker.settle();
+    const run = store.runs()[0];
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.adhocIdleSince).not.toBeNull();
+    store.createDelegationRequest('in-flight', run.id, run.leadAgentId, { task: 'creating worktree' }, 'spawning');
+    expect(store.run(run.id)!.adhocIdleSince).toBeNull();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)).toMatchObject({ status: 'active', adhocIdleSince: null });
+    store.updateDelegationRequest('in-flight', 'failed', { error: 'test' });
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.status).toBe('ended');
+  });
+
   it('uses plan permission for read-only Claude helpers and rejects writable delegate in planned runs', async () => {
     const delegated = await call('delegate', { task: 'inspect', provider: 'claude' });
     expect(store.agent(delegated.delegation!.agentId!)!.permissionMode).toBe('plan');
