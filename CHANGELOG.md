@@ -30,6 +30,10 @@ All notable changes to this project are documented in this file. The format is b
   leave behind on every check.
 - CloudCLI fork `1.37.11-coagent.13` patch (`patches/0029`): the update check ignores the fork's version suffix, so a
   `1.37.11-coagent.N` build no longer shows "update available" for upstream `v1.37.11`.
+- CloudCLI fork `1.37.11-coagent.15` patch (`patches/0033`): model pickers list each CLI's own models instead of a
+  fixed catalog: `agy models` for Antigravity (a fresh start no longer offers only the default model), `codex debug
+  models` for Codex, and the Agent SDK's `supportedModels()` (no prompt, `persistSession: false`) for Claude. Listings
+  are cached for 5 minutes and fall back to the built-in catalogs when they fail.
 - CloudCLI fork `1.37.11-coagent.14` patches (`patches/0030`–`0032`): ACP providers are assembled from one
   `AcpProviderDefinition` (binary lookup, sign-in probe, model cache, sessions, MCP and skills come from a shared ACP
   layer), so another ACP harness needs only a definition. Antigravity behaves as before.

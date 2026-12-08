@@ -1,0 +1,700 @@
+From 9e3c4e31068e68aee632e780562376af7963744a Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 09:19:04 +0000
+Subject: [PATCH] feat(providers): list models from each CLI instead of a fixed
+ catalog
+
+The model picker showed only built-in catalogs. For Antigravity that was a
+single default until the first agy session reported more, so a fresh start
+could not pick Neon, and adding it by hand failed once a session had
+reported it. Codex's catalog missed the account's newer models.
+
+- CachedModelListing: first read waits for the listing, later reads are
+  served from a 5-minute cache and refreshed in the background; failures
+  keep the previous listing and retry after 30 s.
+- ACP definitions take an optional listModels (agy: `agy models`).
+- Codex reads `codex debug models` from the install chats run.
+- Claude asks the SDK for supportedModels() with persistSession: false and
+  no prompt, appending models the curated catalog does not know.
+- Every provider falls back to its built-in catalog when listing fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ .../modules/providers/acp/acp-cli-models.ts   |  50 ++++++++
+ .../modules/providers/acp/acp-model-cache.ts  |  10 +-
+ server/modules/providers/acp/acp-provider.ts  |  21 +++-
+ .../list/antigravity/antigravity.provider.ts  |   5 +-
+ .../list/claude/claude-models.provider.ts     |  91 +++++++++++++--
+ .../list/codex/codex-models.provider.ts       |  97 +++++++++++++++-
+ .../shared/models/cached-model-listing.ts     |  49 ++++++++
+ .../providers/tests/acp-cli-models.test.ts    | 107 ++++++++++++++++++
+ .../tests/provider-model-listing.test.ts      |  78 +++++++++++++
+ 9 files changed, 487 insertions(+), 21 deletions(-)
+ create mode 100644 server/modules/providers/acp/acp-cli-models.ts
+ create mode 100644 server/modules/providers/shared/models/cached-model-listing.ts
+ create mode 100644 server/modules/providers/tests/acp-cli-models.test.ts
+ create mode 100644 server/modules/providers/tests/provider-model-listing.test.ts
+
+diff --git a/server/modules/providers/acp/acp-cli-models.ts b/server/modules/providers/acp/acp-cli-models.ts
+new file mode 100644
+index 00000000..7c68697b
+--- /dev/null
++++ b/server/modules/providers/acp/acp-cli-models.ts
+@@ -0,0 +1,50 @@
++import { execFile } from 'node:child_process';
++
++export type AcpModelEntry = { value: string; label: string };
++
++/** How long a model-listing CLI may run before the cached list stands in. */
++export const ACP_CLI_MODELS_TIMEOUT_MS = 15_000;
++
++const MODEL_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:/+-]*$/;
++
++/**
++ * Parses `<id>\t<label>` lines (the `agy models` layout). The output is
++ * untrusted: lines without a plausible model id are dropped, and a missing
++ * label falls back to the id.
++ */
++export function parseTabSeparatedModels(output: string): AcpModelEntry[] {
++  const models: AcpModelEntry[] = [];
++  for (const line of output.split(/\r?\n/)) {
++    const [rawId, ...rest] = line.split('\t');
++    const value = rawId?.trim() ?? '';
++    if (!MODEL_ID_PATTERN.test(value) || models.some((entry) => entry.value === value)) continue;
++    models.push({ value, label: rest.join('\t').trim() || value });
++  }
++  return models;
++}
++
++/**
++ * Runs an agent's model-listing command without a shell and parses its
++ * stdout. Any failure (missing CLI, non-zero exit, timeout) yields an empty
++ * list, so the caller keeps whatever it already had.
++ */
++export function listModelsFromCli(
++  command: string,
++  args: string[],
++  parse: (stdout: string) => AcpModelEntry[] = parseTabSeparatedModels,
++  timeoutMs = ACP_CLI_MODELS_TIMEOUT_MS,
++): Promise<AcpModelEntry[]> {
++  return new Promise((resolve) => {
++    execFile(command, args, { timeout: timeoutMs, maxBuffer: 1024 * 1024, shell: false }, (error, stdout) => {
++      if (error) {
++        resolve([]);
++        return;
++      }
++      try {
++        resolve(parse(String(stdout)));
++      } catch {
++        resolve([]);
++      }
++    });
++  });
++}
+diff --git a/server/modules/providers/acp/acp-model-cache.ts b/server/modules/providers/acp/acp-model-cache.ts
+index b9ad52e9..fc229e4a 100644
+--- a/server/modules/providers/acp/acp-model-cache.ts
++++ b/server/modules/providers/acp/acp-model-cache.ts
+@@ -6,8 +6,9 @@ export type AcpModelCache = {
+ };
+ 
+ /**
+- * ACP agents report their models only from `session/new`, so each ACP provider
+- * keeps the last list it saw, starting from a built-in default.
++ * ACP agents report their models from `session/new` (some also from a listing
++ * command, see AcpProviderDefinition.listModels), so each ACP provider keeps
++ * the last list it saw, starting from a built-in default.
+  */
+ export function createAcpModelCache(initial: ProviderModelsDefinition): AcpModelCache {
+   let models = initial;
+@@ -15,9 +16,12 @@ export function createAcpModelCache(initial: ProviderModelsDefinition): AcpModel
+     get: () => models,
+     update(values, selected) {
+       if (values.length === 0) return;
++      // A listing command does not name the agent's current model: without a
++      // selection the current default stays while it is still offered.
++      const preferred = selected ?? models.DEFAULT;
+       models = {
+         OPTIONS: values,
+-        DEFAULT: selected && values.some((entry) => entry.value === selected) ? selected : values[0]!.value,
++        DEFAULT: preferred && values.some((entry) => entry.value === preferred) ? preferred : values[0]!.value,
+       };
+     },
+   };
+diff --git a/server/modules/providers/acp/acp-provider.ts b/server/modules/providers/acp/acp-provider.ts
+index 464aeb01..52f64f6e 100644
+--- a/server/modules/providers/acp/acp-provider.ts
++++ b/server/modules/providers/acp/acp-provider.ts
+@@ -3,6 +3,7 @@ import path from 'node:path';
+ 
+ import { AbstractProvider } from '@/modules/providers/shared/base/abstract.provider.js';
+ import { McpProvider } from '@/modules/providers/shared/mcp/mcp.provider.js';
++import { CachedModelListing } from '@/modules/providers/shared/models/cached-model-listing.js';
+ import { SkillsProvider } from '@/modules/providers/shared/skills/skills.provider.js';
+ import type {
+   IProviderAuth,
+@@ -35,6 +36,7 @@ import {
+ } from '@/shared/utils.js';
+ 
+ import type { AcpAccountProbe } from './acp-account.js';
++import type { AcpModelEntry } from './acp-cli-models.js';
+ import type { AcpModelCache } from './acp-model-cache.js';
+ import { createAcpRuntime, type AcpProviderPreset } from './acp-runtime.js';
+ import { AcpSessionsProvider } from './acp-sessions.provider.js';
+@@ -55,6 +57,12 @@ export type AcpProviderDefinition = {
+   /** Human name of the CLI, used in status and error messages, e.g. "Antigravity CLI". */
+   label: string;
+   models: AcpModelCache;
++  /**
++   * Lists the account's models without opening a session (e.g. `agy models`).
++   * When set, the picker shows these on a fresh start instead of waiting for
++   * the first `session/new` to report them. An empty result keeps the cache.
++   */
++  listModels?(): Promise<AcpModelEntry[]>;
+   account: AcpAccountProbe;
+   /** Shown as the auth method when signed in. */
+   authMethod: string;
+@@ -103,14 +111,21 @@ class AcpProviderAuth implements IProviderAuth {
+   }
+ }
+ 
+-class AcpProviderModels implements IProviderModels {
++/**
++ * Serves the model cache. With a `listModels` lister, listings go through
++ * CachedModelListing into the same cache `session/new` keeps updating.
++ */
++export class AcpProviderModels implements IProviderModels {
+   private readonly cache: AcpModelCache;
++  private readonly listing?: CachedModelListing<AcpModelEntry>;
+ 
+-  constructor(cache: AcpModelCache) {
++  constructor(cache: AcpModelCache, list?: () => Promise<AcpModelEntry[]>, now: () => number = Date.now) {
+     this.cache = cache;
++    this.listing = list ? new CachedModelListing(list, now, (listed) => cache.update(listed)) : undefined;
+   }
+ 
+   async getSupportedModels(): Promise<ProviderModelsDefinition> {
++    await this.listing?.read();
+     return this.cache.get();
+   }
+ 
+@@ -196,7 +211,7 @@ export class AcpProvider extends AbstractProvider {
+     const id = definition.preset.provider;
+     super(id);
+     this.runtime = createAcpRuntime(definition.preset);
+-    this.models = new AcpProviderModels(definition.models);
++    this.models = new AcpProviderModels(definition.models, definition.listModels?.bind(definition));
+     this.mcp = definition.createMcp?.(id) ?? new AcpJsonMcpProvider(id, definition.mcpConfig);
+     this.auth = new AcpProviderAuth(definition);
+     this.skills = new AcpSkillsProvider(id, definition.skillDirs);
+diff --git a/server/modules/providers/list/antigravity/antigravity.provider.ts b/server/modules/providers/list/antigravity/antigravity.provider.ts
+index bd438bfb..cafd246c 100644
+--- a/server/modules/providers/list/antigravity/antigravity.provider.ts
++++ b/server/modules/providers/list/antigravity/antigravity.provider.ts
+@@ -1,13 +1,16 @@
++import { listModelsFromCli } from '@/modules/providers/acp/acp-cli-models.js';
+ import { AcpProvider, type AcpProviderDefinition } from '@/modules/providers/acp/acp-provider.js';
+ 
+ import { antigravityAccountProbe } from './antigravity-account.js';
+ import { antigravityModelCache } from './antigravity-model-cache.js';
+-import { antigravityPreset } from './antigravity-preset.js';
++import { antigravityPreset, resolveAntigravityBinary } from './antigravity-preset.js';
+ 
+ export const antigravityDefinition: AcpProviderDefinition = {
+   preset: antigravityPreset,
+   label: 'Antigravity CLI',
+   models: antigravityModelCache,
++  // `agy models` prints `<id>\t<label>` lines for the signed-in account (about 1.5 s).
++  listModels: () => listModelsFromCli(resolveAntigravityBinary(), ['models']),
+   account: antigravityAccountProbe,
+   authMethod: 'agy',
+   mcpConfig: ['.gemini', 'config', 'mcp_config.json'],
+diff --git a/server/modules/providers/list/claude/claude-models.provider.ts b/server/modules/providers/list/claude/claude-models.provider.ts
+index 09669ee8..74c05e00 100644
+--- a/server/modules/providers/list/claude/claude-models.provider.ts
++++ b/server/modules/providers/list/claude/claude-models.provider.ts
+@@ -1,6 +1,11 @@
+ import { readFile } from 'node:fs/promises';
++import os from 'node:os';
++
++import { query, type ModelInfo, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+ 
+ import { sessionsDb } from '@/modules/database/index.js';
++import { CachedModelListing } from '@/modules/providers/shared/models/cached-model-listing.js';
++import { resolveClaudeCodeExecutablePath } from '@/shared/claude-cli-path.js';
+ import type { IProviderModels } from '@/shared/interfaces.js';
+ import type {
+   ProviderCurrentActiveModel,
+@@ -400,20 +405,82 @@ const readClaudeSessionModelFromJsonl = async (
+   return null;
+ };
+ 
++/** How long the SDK's model query may take before the curated catalog stands in. */
++const CLAUDE_MODELS_TIMEOUT_MS = 20_000;
++
++/**
++ * Asks Claude Code which models this account and deployment offer, without a
++ * prompt (no model call) and with `persistSession: false`, so no session file
++ * is written. Any failure or timeout yields [], so the curated catalog stands in.
++ */
++const readInstalledClaudeModels = async (): Promise<ModelInfo[]> => {
++  const executable = resolveClaudeCodeExecutablePath(process.env.CLAUDE_CLI_PATH);
++  // The query only needs its control channel: the prompt stream never yields a message.
++  const idle: AsyncIterable<SDKUserMessage> = { [Symbol.asyncIterator]: () => ({ next: () => new Promise(() => {}) }) };
++  const instance = query({
++    prompt: idle,
++    options: {
++      cwd: os.homedir(),
++      persistSession: false,
++      env: { CLAUDE_CODE_ENTRYPOINT: 'claudecodeui', ...process.env },
++      ...(executable ? { pathToClaudeCodeExecutable: executable } : {}),
++    },
++  });
++  let timer: NodeJS.Timeout | undefined;
++  try {
++    return await Promise.race([
++      instance.supportedModels(),
++      new Promise<ModelInfo[]>((resolve) => { timer = setTimeout(() => resolve([]), CLAUDE_MODELS_TIMEOUT_MS); }),
++    ]);
++  } finally {
++    clearTimeout(timer);
++    instance.close();
++  }
++};
++
++/**
++ * Adds the models Claude Code reports that the curated catalog does not know
++ * (a new release, a deployment-specific id) after the curated entries, which
++ * keep their hand-written labels, effort defaults and ultracode options.
++ */
++export function mergeClaudeModelCatalog(reported: ModelInfo[]): ProviderModelsDefinition {
++  const known = new Set(CLAUDE_PREDEFINED_MODELS.OPTIONS.map((option) => option.value));
++  const extra: ProviderModelOption[] = [];
++  for (const model of reported) {
++    const value = typeof model.value === 'string' ? model.value.trim() : '';
++    if (!value || /\s/.test(value) || known.has(value)) continue;
++    known.add(value);
++    const levels = model.supportsEffort ? (model.supportedEffortLevels ?? []) : [];
++    extra.push({
++      value,
++      label: model.displayName || value,
++      ...(model.description ? { description: model.description } : {}),
++      ...(levels.length > 0 ? {
++        effort: {
++          ...(levels.includes('high') ? { default: 'high' } : {}),
++          values: levels.map((level) => ({ value: level })),
++        },
++      } : {}),
++    });
++  }
++  return extra.length === 0
++    ? CLAUDE_PREDEFINED_MODELS
++    : { ...CLAUDE_PREDEFINED_MODELS, OPTIONS: [...CLAUDE_PREDEFINED_MODELS.OPTIONS, ...extra] };
++}
++
+ export class ClaudeProviderModels implements IProviderModels {
++  private readonly listing: CachedModelListing<ModelInfo>;
++
++  constructor(
++    readModels: () => Promise<ModelInfo[]> = readInstalledClaudeModels,
++    now: () => number = Date.now,
++  ) {
++    this.listing = new CachedModelListing(readModels, now);
++  }
++
+   async getSupportedModels(): Promise<ProviderModelsDefinition> {
+-    // claude creates a new jsonl file as a separate session for this request.
+-    // As a result, it lists the workspace where this is invoked when it shouldn't.
+-    //
+-    // Disabled for now:
+-    // const queryInstance = query({
+-    //   prompt: 'Get supported models',
+-    //   options: buildClaudeQueryOptions(),
+-    // });
+-    // const supportedModels = await queryInstance.supportedModels();
+-    // queryInstance.close();
+-    // return buildClaudeModelsDefinition(supportedModels);
+-    return CLAUDE_PREDEFINED_MODELS;
++    const reported = await this.listing.read();
++    return reported ? mergeClaudeModelCatalog(reported) : CLAUDE_PREDEFINED_MODELS;
+   }
+ 
+   async getCurrentActiveModel(sessionId?: string): Promise<ProviderCurrentActiveModel> {
+diff --git a/server/modules/providers/list/codex/codex-models.provider.ts b/server/modules/providers/list/codex/codex-models.provider.ts
+index c994fe65..8baa2a2f 100644
+--- a/server/modules/providers/list/codex/codex-models.provider.ts
++++ b/server/modules/providers/list/codex/codex-models.provider.ts
+@@ -1,12 +1,16 @@
++import { execFile } from 'node:child_process';
+ import { readFile } from 'node:fs/promises';
+ import os from 'node:os';
+ import path from 'node:path';
+ 
+ import TOML from '@iarna/toml';
+ 
++import { createCodexProcessEnv, resolveCodexCli } from '@/modules/providers/list/codex/codex-cli.js';
++import { CachedModelListing } from '@/modules/providers/shared/models/cached-model-listing.js';
+ import type { IProviderModels } from '@/shared/interfaces.js';
+ import type {
+   ProviderCurrentActiveModel,
++  ProviderModelOption,
+   ProviderModelsDefinition,
+ } from '@/shared/types.js';
+ import {
+@@ -165,10 +169,99 @@ export const CODEX_PREDEFINED_MODELS: ProviderModelsDefinition = {
+ 
+ const CODEX_CONFIG_PATH = path.join(os.homedir(), '.codex', 'config.toml');
+ 
+-/** Provider registry model adapter for Codex predefined models and active config. */
++/** How long `codex debug models` may take before the curated catalog stands in. */
++const CODEX_MODELS_TIMEOUT_MS = 15_000;
++const CODEX_MODEL_SLUG_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]*$/;
++
++/**
++ * Turns `codex debug models` JSON into picker options: the models Codex's own
++ * picker lists (`visibility: "list"`), in its priority order, with their
++ * reasoning levels. The output is untrusted: malformed entries are dropped.
++ */
++export function parseCodexModelCatalog(stdout: string): ProviderModelOption[] {
++  const parsed = readObjectRecord(JSON.parse(stdout));
++  const models = Array.isArray(parsed?.models) ? parsed.models : [];
++  const listed: Array<{ priority: number; option: ProviderModelOption }> = [];
++  for (const raw of models) {
++    const model = readObjectRecord(raw);
++    const slug = readOptionalString(model?.slug);
++    if (!model || !slug || !CODEX_MODEL_SLUG_PATTERN.test(slug) || model.visibility !== 'list') continue;
++    if (listed.some((entry) => entry.option.value === slug)) continue;
++    const levels = (Array.isArray(model.supported_reasoning_levels) ? model.supported_reasoning_levels : [])
++      .map((level) => readOptionalString(readObjectRecord(level)?.effort))
++      .filter((level): level is string => Boolean(level));
++    const defaultLevel = readOptionalString(model.default_reasoning_level);
++    const description = readOptionalString(model.description);
++    listed.push({
++      priority: typeof model.priority === 'number' ? model.priority : Number.MAX_SAFE_INTEGER,
++      option: {
++        value: slug,
++        label: readOptionalString(model.display_name) ?? slug,
++        ...(description ? { description } : {}),
++        ...(levels.length > 0 ? {
++          effort: {
++            ...(defaultLevel && levels.includes(defaultLevel) ? { default: defaultLevel } : {}),
++            values: levels.map((value) => ({ value })),
++          },
++        } : {}),
++      },
++    });
++  }
++  return listed.sort((a, b) => a.priority - b.priority).map((entry) => entry.option);
++}
++
++/**
++ * Reads the model catalog of the Codex install chats run (see resolveCodexCli).
++ * Signed in to ChatGPT, `codex debug models` returns the account's remote
++ * catalog, which lists models newer than the curated one below; otherwise the
++ * CLI's bundled one. Any failure yields [], so the curated catalog stands in.
++ */
++const readInstalledCodexModels = (): Promise<ProviderModelOption[]> => {
++  const cli = resolveCodexCli();
++  if (!cli) return Promise.resolve([]);
++  return new Promise((resolve) => {
++    execFile(cli.command, [...cli.commandArgs, 'debug', 'models'], {
++      env: createCodexProcessEnv(cli),
++      timeout: CODEX_MODELS_TIMEOUT_MS,
++      maxBuffer: 16 * 1024 * 1024,
++      shell: false,
++    }, (error, stdout) => {
++      if (error) {
++        resolve([]);
++        return;
++      }
++      try {
++        resolve(parseCodexModelCatalog(String(stdout)));
++      } catch {
++        resolve([]);
++      }
++    });
++  });
++};
++
++/**
++ * Provider registry model adapter for Codex models and active config. The
++ * picker shows the installed CLI's catalog when it can be read, and the
++ * curated catalog otherwise.
++ */
+ export class CodexProviderModels implements IProviderModels {
++  private readonly listing: CachedModelListing<ProviderModelOption>;
++
++  constructor(
++    readModels: () => Promise<ProviderModelOption[]> = readInstalledCodexModels,
++    now: () => number = Date.now,
++  ) {
++    this.listing = new CachedModelListing(readModels, now);
++  }
++
+   async getSupportedModels(): Promise<ProviderModelsDefinition> {
+-    return CODEX_PREDEFINED_MODELS;
++    const listed = await this.listing.read();
++    if (!listed) return CODEX_PREDEFINED_MODELS;
++    // The curated default stays while the CLI still lists it; else Codex's top model.
++    const DEFAULT = listed.some((option) => option.value === CODEX_PREDEFINED_MODELS.DEFAULT)
++      ? CODEX_PREDEFINED_MODELS.DEFAULT
++      : listed[0]!.value;
++    return { OPTIONS: listed, DEFAULT };
+   }
+ 
+   async getCurrentActiveModel(): Promise<ProviderCurrentActiveModel> {
+diff --git a/server/modules/providers/shared/models/cached-model-listing.ts b/server/modules/providers/shared/models/cached-model-listing.ts
+new file mode 100644
+index 00000000..416376a9
+--- /dev/null
++++ b/server/modules/providers/shared/models/cached-model-listing.ts
+@@ -0,0 +1,49 @@
++/** How long a successful model listing is served before it is refreshed. */
++export const MODEL_LISTING_CACHE_TTL_MS = 5 * 60_000;
++/** Empty listings (CLI missing, signed out, failed, timed out) are retried sooner. */
++export const MODEL_LISTING_EMPTY_CACHE_TTL_MS = 30_000;
++
++/**
++ * Caches what a provider's model-listing call (a CLI command or an SDK query)
++ * returned, for the model picker.
++ *
++ * The first read waits for the listing, so a fresh start shows the account's
++ * real models instead of the built-in catalog; later reads are served at once
++ * and refresh in the background once stale. Concurrent reads share one call.
++ * An empty or failed listing keeps the previous one (or `undefined` before the
++ * first success) and is retried on the short schedule, so callers fall back to
++ * their built-in catalog rather than to nothing.
++ */
++export class CachedModelListing<T> {
++  private value: T[] | undefined;
++  private expiresAt: number | null = null;
++  private pending: Promise<void> | null = null;
++
++  constructor(
++    private readonly list: () => Promise<T[]>,
++    private readonly now: () => number = Date.now,
++    /** Called with every non-empty listing, e.g. to feed a provider's own model cache. */
++    private readonly onListed?: (listed: T[]) => void,
++  ) {}
++
++  private refresh(): Promise<void> {
++    this.pending ??= this.list()
++      .catch(() => [] as T[])
++      .then((listed) => {
++        if (listed.length > 0) {
++          this.value = listed;
++          this.onListed?.(listed);
++        }
++        this.expiresAt = this.now() + (listed.length > 0 ? MODEL_LISTING_CACHE_TTL_MS : MODEL_LISTING_EMPTY_CACHE_TTL_MS);
++      })
++      .finally(() => { this.pending = null; });
++    return this.pending;
++  }
++
++  /** The latest non-empty listing, or undefined when none has succeeded yet. */
++  async read(): Promise<T[] | undefined> {
++    if (this.expiresAt === null) await this.refresh();
++    else if (this.now() >= this.expiresAt) void this.refresh();
++    return this.value;
++  }
++}
+diff --git a/server/modules/providers/tests/acp-cli-models.test.ts b/server/modules/providers/tests/acp-cli-models.test.ts
+new file mode 100644
+index 00000000..64087392
+--- /dev/null
++++ b/server/modules/providers/tests/acp-cli-models.test.ts
+@@ -0,0 +1,107 @@
++import assert from 'node:assert/strict';
++import fs from 'node:fs/promises';
++import os from 'node:os';
++import path from 'node:path';
++import test from 'node:test';
++
++import {
++  listModelsFromCli,
++  parseTabSeparatedModels,
++  type AcpModelEntry,
++} from '@/modules/providers/acp/acp-cli-models.js';
++import { createAcpModelCache } from '@/modules/providers/acp/acp-model-cache.js';
++import { AcpProviderModels } from '@/modules/providers/acp/acp-provider.js';
++import {
++  MODEL_LISTING_CACHE_TTL_MS,
++  MODEL_LISTING_EMPTY_CACHE_TTL_MS,
++} from '@/modules/providers/shared/models/cached-model-listing.js';
++
++const initial = () => createAcpModelCache({ OPTIONS: [{ value: 'base-high', label: 'Base (High)' }], DEFAULT: 'base-high' });
++const LISTED: AcpModelEntry[] = [
++  { value: 'neon-high', label: 'Neon (High)' },
++  { value: 'base-high', label: 'Base (High)' },
++];
++
++test('parseTabSeparatedModels reads id/label lines and drops noise and duplicates', () => {
++  const output = [
++    '⠋ Fetching available models...',
++    'gemini-4-neon-high\tGemini 4 Neon (High)',
++    'gemini-4-neon-high\tDuplicate',
++    'bare-id',
++    '',
++    '; rm -rf /\tEvil',
++  ].join('\n');
++  assert.deepEqual(parseTabSeparatedModels(output), [
++    { value: 'gemini-4-neon-high', label: 'Gemini 4 Neon (High)' },
++    { value: 'bare-id', label: 'bare-id' },
++  ]);
++});
++
++test('listModelsFromCli parses stdout and yields [] when the command fails or is missing', async () => {
++  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'acp-cli-models-'));
++  try {
++    const ok = path.join(dir, 'ok.sh');
++    await fs.writeFile(ok, '#!/bin/sh\nprintf "m-1\\tModel 1\\n" ; echo noise >&2\n', { mode: 0o755 });
++    const bad = path.join(dir, 'bad.sh');
++    await fs.writeFile(bad, '#!/bin/sh\nprintf "m-1\\tModel 1\\n"; exit 3\n', { mode: 0o755 });
++    assert.deepEqual(await listModelsFromCli(ok, []), [{ value: 'm-1', label: 'Model 1' }]);
++    assert.deepEqual(await listModelsFromCli(bad, []), []);
++    assert.deepEqual(await listModelsFromCli(path.join(dir, 'missing'), []), []);
++  } finally {
++    await fs.rm(dir, { recursive: true, force: true });
++  }
++});
++
++test('AcpProviderModels waits for the first listing, keeping the current default', async () => {
++  let calls = 0;
++  const models = new AcpProviderModels(initial(), async () => { calls += 1; return LISTED; });
++  const [a, b] = await Promise.all([models.getSupportedModels(), models.getSupportedModels()]);
++  assert.equal(calls, 1, 'concurrent first reads share one listing');
++  assert.deepEqual(a.OPTIONS.map((o) => o.value), ['neon-high', 'base-high']);
++  assert.equal(a.DEFAULT, 'base-high');
++  assert.deepEqual(b, a);
++  assert.equal((await models.getCurrentActiveModel()).model, 'base-high');
++});
++
++test('AcpProviderModels serves the cache and refreshes in the background once stale', async () => {
++  let now = 0;
++  let calls = 0;
++  let next: AcpModelEntry[] = LISTED;
++  const models = new AcpProviderModels(initial(), async () => { calls += 1; return next; }, () => now);
++  await models.getSupportedModels();
++  now = MODEL_LISTING_CACHE_TTL_MS - 1;
++  await models.getSupportedModels();
++  assert.equal(calls, 1);
++
++  now = MODEL_LISTING_CACHE_TTL_MS;
++  next = [{ value: 'carbon-low', label: 'Carbon (Low)' }];
++  const stale = await models.getSupportedModels();
++  assert.equal(calls, 2);
++  assert.deepEqual(stale.OPTIONS.map((o) => o.value), ['neon-high', 'base-high'], 'stale read is served at once');
++  await new Promise((resolve) => setImmediate(resolve));
++  const fresh = await models.getSupportedModels();
++  assert.deepEqual(fresh.OPTIONS.map((o) => o.value), ['carbon-low']);
++  assert.equal(fresh.DEFAULT, 'carbon-low', 'a default no longer offered falls back to the first model');
++});
++
++test('AcpProviderModels keeps the cache on an empty or failed listing and retries sooner', async () => {
++  let now = 0;
++  let calls = 0;
++  const models = new AcpProviderModels(initial(), async () => {
++    calls += 1;
++    if (calls === 1) throw new Error('boom');
++    return [];
++  }, () => now);
++  assert.deepEqual((await models.getSupportedModels()).OPTIONS.map((o) => o.value), ['base-high']);
++  now = MODEL_LISTING_EMPTY_CACHE_TTL_MS;
++  await models.getSupportedModels();
++  assert.equal(calls, 2);
++});
++
++test('AcpProviderModels without a lister serves the session/new cache as before', async () => {
++  const cache = initial();
++  const models = new AcpProviderModels(cache);
++  cache.update(LISTED, 'neon-high');
++  const result = await models.getSupportedModels();
++  assert.equal(result.DEFAULT, 'neon-high');
++});
+diff --git a/server/modules/providers/tests/provider-model-listing.test.ts b/server/modules/providers/tests/provider-model-listing.test.ts
+new file mode 100644
+index 00000000..b8c38006
+--- /dev/null
++++ b/server/modules/providers/tests/provider-model-listing.test.ts
+@@ -0,0 +1,78 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++
++import type { ModelInfo } from '@anthropic-ai/claude-agent-sdk';
++
++import {
++  CLAUDE_PREDEFINED_MODELS,
++  ClaudeProviderModels,
++  mergeClaudeModelCatalog,
++} from '@/modules/providers/list/claude/claude-models.provider.js';
++import {
++  CODEX_PREDEFINED_MODELS,
++  CodexProviderModels,
++  parseCodexModelCatalog,
++} from '@/modules/providers/list/codex/codex-models.provider.js';
++
++const codexCatalog = JSON.stringify({
++  models: [
++    { slug: 'gpt-b', display_name: 'GPT B', priority: 2, visibility: 'list', default_reasoning_level: 'medium',
++      supported_reasoning_levels: [{ effort: 'low' }, { effort: 'medium' }] },
++    { slug: 'gpt-hidden', display_name: 'Hidden', priority: 0, visibility: 'hide' },
++    { slug: 'gpt-a', display_name: 'GPT A', description: 'Top', priority: 1, visibility: 'list',
++      default_reasoning_level: 'nope', supported_reasoning_levels: [{ effort: 'high' }] },
++    { slug: 'bad slug', priority: 3, visibility: 'list' },
++    { display_name: 'No slug', visibility: 'list' },
++  ],
++});
++
++test('parseCodexModelCatalog keeps listed models in priority order with their reasoning levels', () => {
++  assert.deepEqual(parseCodexModelCatalog(codexCatalog), [
++    { value: 'gpt-a', label: 'GPT A', description: 'Top', effort: { values: [{ value: 'high' }] } },
++    { value: 'gpt-b', label: 'GPT B', effort: { default: 'medium', values: [{ value: 'low' }, { value: 'medium' }] } },
++  ]);
++  assert.throws(() => parseCodexModelCatalog('not json'));
++});
++
++test('CodexProviderModels serves the CLI catalog, keeping the curated default while it is listed', async () => {
++  const listed = parseCodexModelCatalog(codexCatalog);
++  const models = new CodexProviderModels(async () => listed);
++  const catalog = await models.getSupportedModels();
++  assert.deepEqual(catalog.OPTIONS.map((o) => o.value), ['gpt-a', 'gpt-b']);
++  assert.equal(catalog.DEFAULT, 'gpt-a');
++
++  const withCurated = new CodexProviderModels(async () => [...listed, { value: CODEX_PREDEFINED_MODELS.DEFAULT, label: 'x' }]);
++  assert.equal((await withCurated.getSupportedModels()).DEFAULT, CODEX_PREDEFINED_MODELS.DEFAULT);
++});
++
++test('CodexProviderModels falls back to the curated catalog when the CLI cannot be read', async () => {
++  const models = new CodexProviderModels(async () => { throw new Error('no codex'); });
++  assert.equal(await models.getSupportedModels(), CODEX_PREDEFINED_MODELS);
++});
++
++const info = (value: string, extra: Partial<ModelInfo> = {}): ModelInfo => ({ value, displayName: value, description: '', ...extra });
++
++test('mergeClaudeModelCatalog appends only models the curated catalog does not know', () => {
++  assert.equal(mergeClaudeModelCatalog([info('opus'), info('claude-opus-5-5')]), CLAUDE_PREDEFINED_MODELS);
++  const merged = mergeClaudeModelCatalog([
++    info('opus'),
++    info('claude-opus-6', { displayName: 'Opus 6', description: 'New', supportsEffort: true, supportedEffortLevels: ['low', 'high', 'max'] }),
++    info('claude-legacy', { supportsEffort: false }),
++    info('bad id'),
++    info('claude-opus-6'),
++  ]);
++  assert.deepEqual(merged.OPTIONS.slice(0, CLAUDE_PREDEFINED_MODELS.OPTIONS.length), CLAUDE_PREDEFINED_MODELS.OPTIONS);
++  assert.deepEqual(merged.OPTIONS.slice(CLAUDE_PREDEFINED_MODELS.OPTIONS.length), [
++    { value: 'claude-opus-6', label: 'Opus 6', description: 'New',
++      effort: { default: 'high', values: [{ value: 'low' }, { value: 'high' }, { value: 'max' }] } },
++    { value: 'claude-legacy', label: 'claude-legacy' },
++  ]);
++  assert.equal(merged.DEFAULT, CLAUDE_PREDEFINED_MODELS.DEFAULT);
++});
++
++test('ClaudeProviderModels falls back to the curated catalog when the SDK query fails', async () => {
++  const models = new ClaudeProviderModels(async () => { throw new Error('no claude'); });
++  assert.equal(await models.getSupportedModels(), CLAUDE_PREDEFINED_MODELS);
++  const listed = new ClaudeProviderModels(async () => [info('claude-opus-6')]);
++  assert.ok((await listed.getSupportedModels()).OPTIONS.some((o) => o.value === 'claude-opus-6'));
++});
+-- 
+2.53.0
+

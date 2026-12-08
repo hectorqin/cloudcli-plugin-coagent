@@ -1,6 +1,6 @@
 # 接入更多 harness — 方案
 
-> 状态：方案已定（2026-12-04）；第 0 步两侧重构已完成，fork 侧发布为 `1.37.11-coagent.14`（补丁 0030–0032），agy 回归已通过（2026-12-08）。
+> 状态：方案已定（2026-12-04）；第 0 步两侧重构已完成，fork 侧发布为 `1.37.11-coagent.14`（补丁 0030–0032），agy 回归已通过（2026-12-08）；`1.37.11-coagent.15`（补丁 0033）起各 provider 从自己的 CLI 读取模型列表（ACP 定义的可选 `listModels`）。
 > 模板：Antigravity（agy）的接入过程，见 [ANTIGRAVITY.md](ANTIGRAVITY.md)。
 > 范围：让 CoAgent 能把更多 coding agent CLI（下称 harness）当作 worker 使用。lead 仍是 Claude 或 Codex。
 
