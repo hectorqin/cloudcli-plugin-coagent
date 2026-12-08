@@ -3215,7 +3215,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     for (let i = 0; i < 50 && !cc.holds.length; i++) await new Promise((resolve) => setTimeout(resolve, 5));
     const capped = await broker.handleTool({ tool: 'spawn_agent', args: { role: 'planner', task: 'two', provider: 'claude' }, caller: LEAD });
     expect(capped).toMatchObject({ ok: false });
-    expect(capped.text).toMatch(/claude concurrency cap reached.*Wait.*other provider/i);
+    expect(capped.text).toMatch(/claude concurrency cap reached.*Wait.*another available provider/i);
     cc.holds.shift()!();
     await broker.settle();
     const old = store.agents(store.runs()[0].id).find((a) => a.role === 'planner')!;
