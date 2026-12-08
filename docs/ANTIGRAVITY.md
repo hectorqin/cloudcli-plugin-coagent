@@ -6,7 +6,8 @@
 
 ## 1. 范围
 
-- agy 本期只做 **worker**（coder / reviewer / tester 等），lead 仍是 Claude 或 Codex。不给 agy 注册 coagent skill。
+- agy 既可做 **worker**（coder / reviewer / tester 等），也可做 lead（见 §13）；coagent skill 通过
+  `~/.agents/skills` 与 Codex 共享。
 - 默认角色映射不变；只有 `spawn_agent` / `handoff_agent` 显式指定 `provider: 'antigravity'`，或在 tab 里改了角色映射时才用 agy。
 - 不改用 T3 Code：CoAgent 的计划/合并门、diff 审查、额度暂停续跑、handoff 是 T3 Code 没有的。
 
@@ -153,7 +154,7 @@ lead 在 `wait_for_agents` 里最长挂 30 分钟（shim 的 `WAIT_LIMIT_MS`）�
 - agy lead **不计入** agy 的并发上限：上限只统计 worker，agy lead 加一个 agy worker 就是同时两个 agy 会话。
 - agy 会话成为 lead 时提示一次 ToS 风险，和 agy worker 共用“每个 run 一次”的记录（`provider_warning` 事件）。
 
-### 13.3 改动
+### 13.3 改动（代码与测试已实现；e2e 待做）
 
 1. `registration.ts`：`mcp-json` 类注册写入 `timeoutSeconds`（由描述表给出字段名），已有的自有条目在下次注册时自动升级。
 2. `submit_plan`：lead 的 provider 有 `tosWarning` 时调用 `markProviderWarning`，提示附在返回里。

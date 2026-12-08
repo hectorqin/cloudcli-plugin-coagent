@@ -41,20 +41,28 @@ describe('codex config.toml registration', () => {
 describe('Antigravity mcp_config.json registration', () => {
   it('preserves other entries, owns its entry, and is idempotent', () => {
     const current = JSON.stringify({ mcpServers: { user: { command: 'user-command', args: [] } }, preference: true });
-    const once = upsertOwnedMcpJson(current, '/usr/bin/node', '/p/dist/mcp-shim.js');
+    const once = upsertOwnedMcpJson(current, '/usr/bin/node', '/p/dist/mcp-shim.js', 'timeoutSeconds');
     expect(once.status).toBe('registered (updated)');
     const parsed = JSON.parse(once.text!);
     expect(parsed.preference).toBe(true);
     expect(parsed.mcpServers.user.command).toBe('user-command');
     expect(parsed.mcpServers.coagent).toMatchObject({ command: '/usr/bin/node', args: ['/p/dist/mcp-shim.js'],
-      env: { [MCP_OWNER_ENV]: MCP_OWNER } });
-    expect(upsertOwnedMcpJson(once.text!, '/usr/bin/node', '/p/dist/mcp-shim.js'))
+      env: { [MCP_OWNER_ENV]: MCP_OWNER }, timeoutSeconds: 7200 });
+    expect(upsertOwnedMcpJson(once.text!, '/usr/bin/node', '/p/dist/mcp-shim.js', 'timeoutSeconds'))
       .toEqual({ text: null, status: 'registered' });
+  });
+
+  it('upgrades an owned entry that predates the tool timeout', () => {
+    const current = JSON.stringify({ mcpServers: { coagent: { command: 'node', args: ['shim'],
+      env: { [MCP_OWNER_ENV]: MCP_OWNER } } } });
+    const upgraded = upsertOwnedMcpJson(current, 'node', 'shim', 'timeoutSeconds');
+    expect(upgraded.status).toBe('registered (updated)');
+    expect(JSON.parse(upgraded.text!).mcpServers.coagent.timeoutSeconds).toBe(7200);
   });
 
   it('does not overwrite or remove a user-managed coagent entry', () => {
     const current = JSON.stringify({ mcpServers: { coagent: { command: 'mine' }, keep: { command: 'keep' } } });
-    expect(upsertOwnedMcpJson(current, 'node', 'shim')).toEqual({ text: null, status: 'skipped: user-managed entry' });
+    expect(upsertOwnedMcpJson(current, 'node', 'shim', 'timeoutSeconds')).toEqual({ text: null, status: 'skipped: user-managed entry' });
     expect(removeOwnedMcpJson(current)).toEqual({ text: null, status: 'skipped: user-managed entry' });
   });
 

@@ -6,7 +6,8 @@ export const PROVIDER_PERMISSION_MODES: Readonly<Record<Provider, readonly Permi
   PROVIDER_SPECS.map((spec) => [spec.id, spec.permissionModes])) as Record<Provider, readonly PermissionMode[]>;
 
 /**
- * Records a provider's ToS warning the first time this run uses it, atomically with worker creation.
+ * Records a provider's ToS warning the first time this run uses it. Worker callers invoke this atomically with
+ * creation; lead callers invoke it as part of plan submission.
  * Returns the warning text to append to the tool result, or null when there is none to show.
  */
 export function markProviderWarning(store: Store, runId: string, agentId: string, provider: Provider): string | null {

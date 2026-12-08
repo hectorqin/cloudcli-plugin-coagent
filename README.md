@@ -1,8 +1,8 @@
 # CoAgent for CloudCLI
 
-Multi-agent collaboration as a [CloudCLI](https://github.com/siteboon/claudecodeui) plugin: any Claude or Codex session
+Multi-agent collaboration as a [CloudCLI](https://github.com/siteboon/claudecodeui) plugin: any Claude, Codex or Antigravity session
 can become a **lead** that plans, spawns worker sessions (each writer in its own git worktree), exchanges messages with
-them, and merges their branches. Workers may also use Antigravity CLI (`agy`). The user approves the plan and every
+them, and merges their branches. The user approves the plan and every
 merge in the CoAgent tab.
 
 ![CoAgent walkthrough: plan approval, worker cards, timeline, merge approval with diff, cleanup](docs/demo.gif)
@@ -117,9 +117,11 @@ CoAgent writes the following user-level state:
 - `~/.codex/config.toml`: `[mcp_servers.coagent]` (the original file is backed up once as `config.toml.coagent.bak`).
 - `~/.gemini/config/mcp_config.json`: `mcpServers.coagent` for Antigravity. CoAgent preserves all other entries and
   marks its entry with `env.COAGENT_MCP_OWNER = "cloudcli-coagent"`; registration and unregistration skip an unmarked
-  same-name entry. The original file is backed up once as `mcp_config.json.coagent.bak`.
+  same-name entry. Its `timeoutSeconds: 7200` lets long-running calls such as `wait_for_agents` outlive agy's
+  three-minute default. The original file is backed up once as `mcp_config.json.coagent.bak`.
 - `~/.claude/skills/coagent/SKILL.md`: the Claude `/coagent` skill.
-- `~/.agents/skills/coagent/SKILL.md`: the Codex `$coagent` skill (CloudCLI and Codex also discover this global source).
+- `~/.agents/skills/coagent/SKILL.md`: the shared Codex/Antigravity `$coagent` skill (CloudCLI, Codex and Antigravity
+  discover this global source).
 - `~/.cloudcli-coagent/`: the database, migration backups, runtime discovery file, and broker log.
 
 Skill directories include a `.coagent-owned` marker. `SKILL.md` is managed content, so edits to it are overwritten on
@@ -153,13 +155,18 @@ workflow.
 
 ## Use
 
-In any CloudCLI session, invoke `/coagent <task>` in Claude or `$coagent <task>` in Codex. The session calls
-`submit_plan` and becomes the lead. You can also ask it to “plan this and delegate it to sub-agents.” Approve the plan
-in the tab; workers appear there; approve merges when the lead requests them.
+In any CloudCLI session, invoke `/coagent <task>` in Claude or `$coagent <task>` in Codex or Antigravity. The session
+calls `submit_plan` and becomes the lead. You can also ask it to “plan this and delegate it to sub-agents.” Approve the
+plan in the CoAgent tab; workers appear there; approve merges in the tab when the lead requests them. Codex and
+Antigravity cannot approve these gates inline in chat.
+
+For an Antigravity lead, use the “skip permissions” (`bypassPermissions`) mode when practical. Agy requests permission
+for every MCP tool call and its configuration cannot pre-approve them, so otherwise every CoAgent call—including
+`wait_for_agents`—needs manual approval.
 
 The globally discovered skill may also appear in plain Claude Code or other hosts, but CoAgent runs require its MCP
-tools and therefore work only in CloudCLI Claude/Codex sessions. If `submit_plan` is unavailable, the skill stops and
-explains this requirement.
+tools and therefore work only in CloudCLI Claude, Codex or Antigravity sessions. If `submit_plan` is unavailable, the
+skill stops and explains this requirement.
 
 ## Usage limits, resuming and handoff
 
@@ -218,7 +225,7 @@ boundary.
   every lead turn the broker delivers. Writers are confined only by convention to their worktree.
 - The MCP server is registered user-wide, so every Claude/Codex/Antigravity session sees the coagent tools (they do nothing
   until a session submits a plan).
-- The first Antigravity worker creation in each run (spawn, handoff, or review) shows this warning in the tool result and tab: “Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。”
+- The first Antigravity use in each run—either its lead or its first worker (spawn, handoff, or review)—shows this warning in the tool result and tab: “Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。”
 
 See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 

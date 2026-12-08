@@ -7,7 +7,7 @@ import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
 import { markProviderWarning, PROVIDER_PERMISSION_MODES } from './provider-policy.js';
-import { providerSlashList } from '../shared/providers.js';
+import { providerLabelList, providerSlashList } from '../shared/providers.js';
 export interface ToolRouterContext extends BaseFeatureContext {
   autoEndReportedReadOnly(agentId: string): void;
   decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO>;
@@ -71,6 +71,7 @@ export class ToolRouter {
     const { store } = this.context.deps;
     let me = this.identify(req);
     let preface = '';
+    let providerWarning: string | null = null;
     let preparedPlan: PreparedPlan | null = null;
     if (!me && req.tool === 'list_templates') {
       return this.formatTemplates(this.templates(this.callerRepo(req)));
@@ -149,10 +150,12 @@ export class ToolRouter {
             gateId = store.addGate(newRunId, 'plan', newLeadId, null, plan);
             store.setPlanStatus(newRunId, 'pending');
             store.addEvent(newRunId, newLeadId, 'gate_opened', { gate: gateId, kind: 'plan' });
+            providerWarning = markProviderWarning(store, newRunId, newLeadId, lead.provider);
           });
-          return { text: `Started ${result.runId} from ${run.id}. Carried: ${result.carried.join(', ') || 'none'}. Ended: ${result.ended.join(', ') || 'none'}. Plan gate #${gateId} awaits approval. END YOUR TURN NOW.`,
+          return { text: `Started ${result.runId} from ${run.id}. Carried: ${result.carried.join(', ') || 'none'}. Ended: ${result.ended.join(', ') || 'none'}. Plan gate #${gateId} awaits approval. END YOUR TURN NOW.${providerWarning ? `\n\n${providerWarning}` : ''}`,
             gate: { id: gateId, kind: 'plan', title: `Approve phase plan from ${result.leadId}?`, body: plan } };
         }
+        providerWarning = markProviderWarning(store, run.id, lead.id, lead.provider);
         let expiredBudgetGates: number[] = [];
         let id = 0;
         store.transaction(() => {
@@ -174,7 +177,7 @@ export class ToolRouter {
         return {
           text: `${preface}Plan submitted as gate #${id}${prepared.template ? ` using template ${prepared.template.name}` : ''}.`
             + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because the budget changed.` : ''} The user reviews it in the CoAgent tab. `
-            + 'END YOUR TURN NOW; the decision will arrive as a new message.',
+            + `END YOUR TURN NOW; the decision will arrive as a new message.${providerWarning ? `\n\n${providerWarning}` : ''}`,
           gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: prepared.plan },
         };
       }
@@ -662,7 +665,7 @@ export class ToolRouter {
     const { store, cloudcli } = this.context.deps;
     const { provider, providerSessionId } = req.caller;
     if (!provider || !providerSessionId) {
-      fail('Cannot identify the calling session, so it cannot become a lead. Lead from a CloudCLI Claude or Codex session.');
+      fail(`Cannot identify the calling session, so it cannot become a lead. Lead from a CloudCLI ${providerLabelList()} session.`);
     }
     const info = cloudcli.sessionByProviderId(providerSessionId!);
     if (!info) fail('This session is not managed by CloudCLI, so coagent cannot deliver messages to it. Open it in CloudCLI first.');

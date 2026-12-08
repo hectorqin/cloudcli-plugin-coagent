@@ -24,7 +24,7 @@ export type McpRegistration =
   /** A `[mcp_servers.coagent]` section in a Codex-style TOML file. */
   | { kind: 'codex-toml'; file: readonly string[] }
   /** An `mcpServers.coagent` entry in a JSON file, marked as ours through an env var. */
-  | { kind: 'mcp-json'; file: readonly string[] };
+  | { kind: 'mcp-json'; file: readonly string[]; toolTimeoutKey?: string };
 
 export interface ProviderSpec {
   id: Provider;
@@ -40,7 +40,7 @@ export interface ProviderSpec {
   usage: UsageShape;
   /** Default concurrent-worker cap. When set, an over-cap spawn tells the lead to wait instead of switching provider. */
   defaultCap?: number;
-  /** Shown once per run, on the first worker of this provider. */
+  /** Shown once per run, when this provider is first used by a lead or worker. */
   tosWarning?: string;
   /** The client can answer MCP elicitation, so gates can be approved inline. */
   inlineApproval?: boolean;
@@ -62,7 +62,7 @@ export const PROVIDER_SPECS: readonly ProviderSpec[] = [
     usage: 'acp',
     defaultCap: 1,
     tosWarning: 'Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。',
-    mcp: { kind: 'mcp-json', file: ['.gemini', 'config', 'mcp_config.json'] },
+    mcp: { kind: 'mcp-json', file: ['.gemini', 'config', 'mcp_config.json'], toolTimeoutKey: 'timeoutSeconds' },
   },
   {
     id: 'codex',
@@ -109,3 +109,9 @@ export const providerList = (conjunction = 'or') =>
 
 /** "claude/codex/antigravity" — for compact error messages. */
 export const providerSlashList = () => PROVIDER_IDS.join('/');
+
+/** "Claude, Codex or Antigravity" — provider labels for user-facing prose. */
+export const providerLabelList = (conjunction = 'or') => {
+  const labels = PROVIDER_SPECS.map((spec) => spec.label);
+  return `${labels.slice(0, -1).join(', ')} ${conjunction} ${labels[labels.length - 1]}`;
+};
