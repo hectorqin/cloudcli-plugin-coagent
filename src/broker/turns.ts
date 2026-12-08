@@ -5,7 +5,7 @@ import { clipLine, describeEvent, firstLine, pushActivity } from './helpers.js';
 import { detectQuota, formatUtc, MAX_PAUSE_MS, type QuotaHit } from './quota.js';
 import { extractUsage, mergeUsage, type TurnUsage } from './usage.js';
 import type { BaseFeatureContext } from './feature.js';
-import { BACKOFF_MAX, BACKOFF_MIN, DETACHED_CHECK_MS, ORPHAN_NOTE, READONLY_ROLES } from './constants.js';
+import { BACKOFF_MAX, BACKOFF_MIN, DETACHED_CHECK_MS, ORPHAN_NOTE } from './constants.js';
 
 export interface TurnContext extends BaseFeatureContext {
   checkBudgetWarning(runId: string): void;
@@ -264,7 +264,7 @@ export class TurnService {
         : res.status === 'aborted' ? { ok: false, aborted: true, turn: id } : { ok: true, turn: id });
     }
     const now = store.agent(agent.id)!;
-    if (!isLead && accepted && READONLY_ROLES.has(now.role) && now.status === 'reported') this.context.autoEndReportedReadOnly(agent.id);
+    if (!isLead && accepted && !now.writable && now.status === 'reported') this.context.autoEndReportedReadOnly(agent.id);
 
     if (res.status === 'busy') {
       const prev = this.context.runtime.backoff.get(agent.id)?.ms ?? 0;

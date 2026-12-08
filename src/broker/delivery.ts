@@ -3,9 +3,10 @@ import type { AgentDTO, MessageDTO, Provider, ToolResponse } from '../shared/pro
 import { fail, formatInbox, groupBy } from './helpers.js';
 import { formatUtc } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
-import { BACKOFF_MAX, BACKOFF_MIN, DISPATCH_LEASE_MS, FINISHED_STATUSES, LEASE_MS, MAX_WORKERS, NO_DELIVERY, READONLY_ROLES } from './constants.js';
+import { BACKOFF_MAX, BACKOFF_MIN, DISPATCH_LEASE_MS, FINISHED_STATUSES, LEASE_MS, MAX_WORKERS, NO_DELIVERY } from './constants.js';
 
 export interface DeliveryContext extends BaseFeatureContext {
+  tickAdhoc(): void;
   autoHandoffDue(): void;
   providerTurnCapError(runId: string, provider: Provider, except?: string): string | null;
   checkDetached(): Promise<void>;
@@ -33,7 +34,7 @@ export class DeliveryService {
     let wait: string | null = null;
     store.transaction(() => {
       let current = store.agent(worker.id) ?? fail(`No agent ${worker.id}`);
-      if (current.status === 'ended' && READONLY_ROLES.has(current.role) && store.wasAutoEndedAfterReport(current.id)) {
+      if (current.status === 'ended' && !current.writable && store.wasAutoEndedAfterReport(current.id)) {
         if (!(current.appSessionId || current.providerSessionId)) {
           fail(`${current.id} was auto-ended but its session is missing; spawn a fresh reader.`);
         }
@@ -56,6 +57,7 @@ export class DeliveryService {
   async tick() {
     const { store } = this.context.deps;
     this.context.retryStalledStops();
+    this.context.tickAdhoc();
     // A wait whose shim stopped polling (tool call cancelled, client gone) ends in the timeline too.
     for (const leadId of [...this.context.runtime.waiting]) {
       if (this.leased(leadId)) continue;
@@ -84,11 +86,16 @@ export class DeliveryService {
     const agent = store.agent(id);
     if (!agent || NO_DELIVERY.has(agent.status)) return;
     if (!this.context.runOpen(agent.runId)) return;
-    const msgs = store.undelivered(id);
+    let msgs = store.undelivered(id);
     if (!msgs.length) return;
-    // Results wake the lead once, when no worker is still working. Anything needing a reaction
-    // (user messages, gate decisions, failures, worker questions) goes out at once.
-    if (agent.role === 'lead' && msgs.every((m) => m.kind === 'result') && this.activeWorkers(agent.runId).length) return;
+    if (agent.role === 'lead') {
+      const eligible = msgs.filter((m) => !(m.kind === 'result' && m.deliveryPolicy === 'none'));
+      const active = this.activeWorkers(agent.runId).length > 0;
+      msgs = active
+        ? eligible.filter((m) => m.kind !== 'result' || m.deliveryPolicy === 'each')
+        : eligible;
+      if (!msgs.length) return;
+    }
     // A starting worker reserves its own place; an idle/reported worker waits while other turns fill its provider cap.
     if (agent.role !== 'lead' && this.context.providerTurnCapError(agent.runId, agent.provider, agent.id)) return;
     // Rework for a worker that held no slot waits for a free one.

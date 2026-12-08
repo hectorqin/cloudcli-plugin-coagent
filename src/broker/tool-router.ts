@@ -8,6 +8,7 @@ import type { BaseFeatureContext } from './feature.js';
 import { GONE, MAX_WORKERS, READONLY_ROLES } from './constants.js';
 import { markProviderWarning, PROVIDER_PERMISSION_MODES } from './provider-policy.js';
 import { providerLabelList, providerSlashList } from '../shared/providers.js';
+import { BUILTIN_ROLES, roleWritable, SpawnService } from './spawn.js';
 export interface ToolRouterContext extends BaseFeatureContext {
   autoEndReportedReadOnly(agentId: string): void;
   decideGate(gateId: number, approve: boolean, comment: string | null): Promise<GateDTO>;
@@ -18,6 +19,7 @@ export interface ToolRouterContext extends BaseFeatureContext {
     automatic?: boolean, config?: WorkerConfig): Promise<string>;
   budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null;
   providerCapError(runId: string, provider: Provider): string | null;
+  providerUnavailableUntil(provider: Provider): number | null;
   consumeBudgetSpawnAuthorization(runId: string): void;
   checkBudgetWarning(runId: string): void;
   holdLease(agentId: string): void;
@@ -28,6 +30,8 @@ export interface ToolRouterContext extends BaseFeatureContext {
   reviewExemptForAgent(lead: AgentDTO, worker: AgentDTO): Promise<boolean>;
   reviewExemptForFiles(role: string, files: MergeSnapshot['files']): boolean;
   roleProviders(): Record<string, Provider>;
+  delegateDefaultProvider(): Provider | null;
+  adhocBudgetTokens(): number | null;
   runOpen(runId: string): boolean;
   slotHolders(runId: string, except?: string): AgentDTO[];
   uniqueId(prefix: string, taken: (id: string) => boolean): string;
@@ -55,7 +59,34 @@ interface PreparedPlan {
 }
 
 export class ToolRouter {
-  constructor(private context: ToolRouterContext) { }
+  private spawnService: SpawnService;
+  constructor(private context: ToolRouterContext) { this.spawnService = new SpawnService(context); }
+
+  async spawnDelegation(requestId: string): Promise<void> {
+    const { store } = this.context.deps;
+    const request = store.delegationRequest(requestId);
+    if (!request || request.status === 'spawned') return;
+    if (!store.claimDelegationRequest(requestId)) return;
+    const lead = store.agent(request.leadAgentId);
+    const run = store.run(request.runId);
+    if (!lead || !run || !this.context.runOpen(run.id)) {
+      store.updateDelegationRequest(requestId, 'failed', { error: 'run ended before approved delegation could spawn' });
+      return;
+    }
+    const args = request.args;
+    const role = String(args.role), provider = String(args.provider) as Provider, task = String(args.task);
+    try {
+      await this.spawnService.spawn({ runId: run.id, lead, role, provider, task, config: workerConfig(args, provider),
+        writable: Boolean(args.writable), resultDeliveryPolicy: String(args.notify) as 'each' | 'batch' | 'none',
+        replyToAgentId: lead.id, requestId });
+      this.context.kick();
+    } catch (error) {
+      const message = firstLine(error);
+      store.updateDelegationRequest(requestId, 'failed', { error: message });
+      store.addMessage(run.id, null, lead.id, 'system', `Approved delegation ${requestId} failed to spawn: ${message}`);
+      this.context.kick();
+    }
+  }
 
   async handleTool(req: ToolRequest): Promise<ToolResponse> {
     try {
@@ -84,15 +115,21 @@ export class ToolRouter {
       const { provider, providerSessionId } = req.caller;
       me = provider && providerSessionId ? store.latestAgentByProviderSession(provider, providerSessionId) : null;
     }
-    if (!me && (req.tool === 'submit_plan' || req.tool === 'spawn_agent')) {
-      me = this.promote(req);
+    const latestCaller = !me && req.caller.provider && req.caller.providerSessionId
+      ? store.latestAgentByProviderSession(req.caller.provider, req.caller.providerSessionId) : null;
+    const callerEnding = latestCaller ? store.run(latestCaller.runId)?.ending === true : false;
+    if (!me && (req.tool === 'submit_plan' || (req.tool === 'spawn_agent' && !callerEnding) || req.tool === 'delegate')) {
+      const adhoc = req.tool === 'delegate';
+      me = this.promote(req, adhoc ? 'adhoc' : 'planned');
       const run = store.run(me.runId)!;
-      preface = this.context.deps.prompts.lead({ run_id: run.id, agent_id: me.id, max_workers: String(MAX_WORKERS) }) + '\n\n---\n\n';
+      const prompt = adhoc ? this.context.deps.prompts.adhocLead ?? this.context.deps.prompts.lead : this.context.deps.prompts.lead;
+      preface = prompt({ run_id: run.id, agent_id: me.id, max_workers: String(MAX_WORKERS) }) + '\n\n---\n\n';
     }
     if (!me) {
       const ended = this.context.endedRunAnswer(req);
       if (ended !== null) return ended;
-      fail('You are not part of a coagent run. A run starts when a session calls submit_plan (it becomes the lead).');
+      if (callerEnding && req.tool !== 'delegate') fail('This run has ended (shutdown is still being finalized).');
+      fail('You are not part of a coagent run. A run starts when a session calls submit_plan or delegate (it becomes the lead).');
     }
     const agent = me!;
     const run = store.run(agent.runId)!;
@@ -156,6 +193,12 @@ export class ToolRouter {
             gate: { id: gateId, kind: 'plan', title: `Approve phase plan from ${result.leadId}?`, body: plan } };
         }
         providerWarning = markProviderWarning(store, run.id, lead.id, lead.provider);
+        const upgrading = run.kind === 'adhoc';
+        const unmergedWriters = store.agents(run.id).filter((worker) => worker.writable && worker.worktreePath && worker.status !== 'merged');
+        const planBody = upgrading
+          ? `> Upgrading ad-hoc run ${run.id}: ${(run.usage.inputTokens ?? 0) + (run.usage.outputTokens ?? 0)} reliable tokens used; new budget ${quota.budget ?? 'unlimited'}.\n`
+            + `> Existing unmerged writers remain separate and must be reviewed/merged or explicitly abandoned: ${unmergedWriters.map((w) => w.id).join(', ') || 'none'}.\n\n${prepared.plan}`
+          : prepared.plan;
         let expiredBudgetGates: number[] = [];
         let id = 0;
         store.transaction(() => {
@@ -169,8 +212,9 @@ export class ToolRouter {
           if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
             store.addEvent(run.id, agent.id, 'gate_decided', { gate: prev.id, kind: 'plan', status: 'rejected', comment: 'superseded by a newer plan' });
           }
-          id = store.addGate(run.id, 'plan', agent.id, null, prepared.plan);
+          id = store.addGate(run.id, 'plan', agent.id, null, planBody);
           store.setPlanStatus(run.id, 'pending');
+          if (upgrading) store.setUpgradeStatus(run.id, 'pending');
           store.addEvent(run.id, agent.id, 'gate_opened', { gate: id, kind: 'plan' });
         });
         this.context.checkBudgetWarning(run.id);
@@ -178,7 +222,7 @@ export class ToolRouter {
           text: `${preface}Plan submitted as gate #${id}${prepared.template ? ` using template ${prepared.template.name}` : ''}.`
             + `${expiredBudgetGates.length ? ` Budget gate(s) ${expiredBudgetGates.map((gate) => `#${gate}`).join(', ')} expired because the budget changed.` : ''} The user reviews it in the CoAgent tab. `
             + `END YOUR TURN NOW; the decision will arrive as a new message.${providerWarning ? `\n\n${providerWarning}` : ''}`,
-          gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: prepared.plan },
+          gate: { id, kind: 'plan', title: `Approve the plan from ${agent.id}?`, body: planBody },
         };
       }
 
@@ -205,8 +249,113 @@ export class ToolRouter {
         return this.context.runReport(targetId, false);
       }
 
+      case 'delegate': {
+        requireLead();
+        const suppliedRequestId = typeof a.request_id === 'string' && a.request_id.trim() ? a.request_id.trim() : null;
+        const prior = suppliedRequestId ? store.delegationRequest(suppliedRequestId) : null;
+        if (!prior && run.kind === 'adhoc' && run.upgradeStatus === 'pending') {
+          fail('This ad-hoc run is waiting for plan approval. Decide that gate before delegating again.');
+        }
+        if (!prior && run.kind === 'planned' && run.planStatus !== 'approved') {
+          fail('The plan is not approved, so delegate is unavailable. Complete plan approval first.');
+        }
+        const task = prior ? String(prior.args.task) : str(a.task, 'task');
+        const roleArg = prior?.args.role ?? a.role;
+        const explicitRole = typeof roleArg === 'string' && roleArg.trim() ? roleArg.trim().toLowerCase() : null;
+        const role = explicitRole ?? (a.write === true ? 'coder' : 'helper');
+        if (!BUILTIN_ROLES.includes(role as typeof BUILTIN_ROLES[number])) {
+          fail(`Unsupported role "${role}". This release only supports built-in roles: ${BUILTIN_ROLES.join(', ')}.`);
+        }
+        const writable = roleWritable(role);
+        if (!prior && explicitRole && typeof a.write === 'boolean' && a.write !== writable) {
+          fail(`role "${role}" is ${writable ? 'writable' : 'read-only'}; omit write or use write: ${String(writable)}.`);
+        }
+        if (!prior && run.kind === 'planned' && writable) fail('A planned run only permits read-only delegate calls; use spawn_agent for writable work.');
+        const requestId = suppliedRequestId ?? this.context.uniqueId('delegate', (id) => !!store.delegationRequest(id));
+        const delegationResponse = (request: typeof prior, resolved?: Record<string, unknown>) => {
+          const args = resolved ?? request?.args ?? {};
+          const provider = String(args.provider ?? lead.provider) as Provider;
+          const agentId = request?.agentId ?? undefined;
+          const spawned = agentId ? store.agent(agentId) : null;
+          const status = request?.status ?? 'created';
+          const notify = String(args.notify ?? (run.kind === 'adhoc' ? 'each' : 'batch')) as 'each' | 'batch' | 'none';
+          const providerReason = String(args.providerReason ?? 'explicit provider');
+          return {
+            text: status === 'spawned'
+              ? `${provider}·${agentId} delegated (${providerReason}). Track it at coagent://run/${run.id}.`
+              : `Delegation ${requestId} is ${status}${request?.gateId ? ` at gate #${request.gateId}` : ''}${request?.error ? `: ${request.error}` : ''}.`,
+            delegation: { requestId, status, ...(agentId ? { agentId } : {}), ...(request?.gateId ? { gateId: request.gateId } : {}),
+              role: String(args.role ?? role), provider, providerReason, writable: Boolean(args.writable ?? writable),
+              ...(spawned?.branch ? { branch: spawned.branch } : {}), notify, tabUrl: `coagent://run/${run.id}`,
+              ...(request?.error ? { error: request.error } : {}) },
+          };
+        };
+        if (prior) return delegationResponse(prior);
+
+        const configured = typeof a.provider === 'string' && a.provider ? a.provider
+          : this.context.delegateDefaultProvider() ?? this.context.roleProviders()[role];
+        let provider: Provider;
+        let providerReason: string;
+        if (configured) {
+          provider = configured as Provider;
+          providerReason = typeof a.provider === 'string' && a.provider ? 'explicit provider'
+            : this.context.delegateDefaultProvider() ? 'delegateDefaultProvider setting' : `roleProviders.${role} setting`;
+        } else {
+          const other = SUPPORTED_PROVIDERS.find((candidate) => candidate !== lead.provider
+            && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+            && !this.context.providerCapError(run.id, candidate));
+          provider = other ?? lead.provider;
+          providerReason = other ? `available provider different from caller ${lead.provider}` : 'caller provider fallback';
+        }
+        if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
+        const cap = this.context.providerCapError(run.id, provider);
+        const pausedUntil = this.context.providerUnavailableUntil(provider) ?? 0;
+        if (cap || pausedUntil > this.context.now()) {
+          const alternatives = SUPPORTED_PROVIDERS.filter((candidate) => candidate !== provider
+            && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+            && !this.context.providerCapError(run.id, candidate));
+          fail(`${cap ?? `${provider} is temporarily paused until ${new Date(pausedUntil).toISOString()}.`} Available alternatives: ${alternatives.join(', ') || 'none'}.`, 409);
+        }
+        const notify = run.kind === 'planned' ? 'batch' : a.notify === 'none' ? 'none' : 'each';
+        const configArgs = { ...a };
+        if (configArgs.permissionMode === undefined && !writable && (provider === 'claude' || provider === 'antigravity')) {
+          configArgs.permissionMode = 'plan';
+        }
+        const config = workerConfig(configArgs, provider);
+        const resolved = { ...a, task, role, provider, providerReason, writable, notify,
+          model: config.model, effort: config.effort, permissionMode: config.permissionMode };
+        store.createDelegationRequest(requestId, run.id, lead.id, resolved);
+        const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
+        if (budgetGate?.gate) {
+          let gate = budgetGate.gate;
+          const existing = store.gate(gate.id);
+          if (existing?.delegationRequestId && existing.delegationRequestId !== requestId) {
+            const id = store.addGate(run.id, 'budget', lead.id, null, gate.body, null, [], null, null,
+              { delegationRequestId: requestId });
+            store.addEvent(run.id, lead.id, 'gate_opened', { gate: id, kind: 'budget', requestId });
+            gate = { ...gate, id };
+          }
+          store.transaction(() => {
+            store.updateDelegationRequest(requestId, 'budget_pending', { gateId: gate.id });
+            store.bindGateDelegation(gate.id, requestId);
+          });
+          return { ...budgetGate, gate, ...delegationResponse(store.delegationRequest(requestId), resolved) };
+        }
+        try {
+          store.updateDelegationRequest(requestId, 'spawning');
+          const spawned = await this.spawnService.spawn({ runId: run.id, lead, role, provider, task, config, writable,
+            resultDeliveryPolicy: notify, replyToAgentId: lead.id, requestId });
+          return { ...delegationResponse(store.delegationRequest(requestId), resolved),
+            text: `${preface}${provider}·${spawned.id} delegated (${providerReason})${spawned.branch ? ` on ${spawned.branch}` : ''}. Track it at coagent://run/${run.id}.` };
+        } catch (error) {
+          store.updateDelegationRequest(requestId, 'failed', { error: firstLine(error) });
+          throw error;
+        }
+      }
+
       case 'spawn_agent': {
         requireLead();
+        if (run.kind === 'adhoc') fail('Ad-hoc runs use delegate. Call submit_plan and get approval before using spawn_agent.');
         if (run.planStatus !== 'approved') {
           fail(`${preface}The plan must be approved before spawning (plan status: ${run.planStatus}). Call submit_plan first.`);
         }
@@ -215,76 +364,16 @@ export class ToolRouter {
         const provider = (typeof a.provider === 'string' && a.provider ? a.provider : this.context.roleProviders()[role] ?? 'claude') as Provider;
         if (!SUPPORTED_PROVIDERS.includes(provider)) fail(`Unsupported provider "${provider}". Use one of: ${SUPPORTED_PROVIDERS.join(', ')}.`);
         const config = workerConfig(a, provider);
-        const capped = this.context.providerCapError(run.id, provider);
-        if (capped) fail(capped, 409);
-        const full = () => {
-          const used = this.context.slotHolders(run.id);
-          if (used.length >= MAX_WORKERS) {
-            fail(`Worker limit reached (${MAX_WORKERS} in use: ${used.map((x) => `${x.id} ${x.status}`).join(', ')}). `
-              + 'Merge the ones that are done, or end_agent the ones you no longer need.');
-          }
-        };
-        full();
         const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
         if (budgetGate) return budgetGate;
-        const id = this.context.uniqueId(role, (x) => !!store.agent(x));
-        let cwd = lead.cwd;
-        let branch: string | null = null;
-        let worktreePath: string | null = null;
-        const operationId = `spawn:${id}`;
-        if (!READONLY_ROLES.has(role)) {
-          let operationCreated = false;
-          try {
-            store.assertOwner();
-            const planned = await this.context.deps.git.worktreePlan(lead.cwd, run.id, id);
-            store.addOperation(operationId, 'spawn_worktree', { agentId: id, repo: planned.repo,
-              worktreePath: planned.worktreePath, branch: planned.branch });
-            store.assertOwner();
-            ({ worktreePath, branch } = await this.context.deps.git.createWorktree(lead.cwd, run.id, id));
-            operationCreated = true;
-          } catch (e) {
-            if (!operationCreated) store.completeOperation(operationId); // git itself failed: nothing can be orphaned
-            fail(`Could not create a worktree for the ${role}: ${(e as Error).message.split('\n')[0]}`);
-          }
-          try { store.setOperationState(operationId, 'created'); } catch (error) {
-            // Git succeeded but persistence failed. Delete only what this call just created; if cleanup itself fails,
-            // keep the pending operation so recovery/diagnostics never lose the orphan.
-            try {
-              await this.context.deps.git.discardWorktree(lead.cwd, worktreePath!, branch!);
-              store.completeOperation(operationId);
-            } catch { /* retained as an ambiguous pending operation */ }
-            fail(`Could not persist the new ${role} worktree: ${firstLine(error)}.`);
-          }
-          cwd = worktreePath!;
-        }
-        let providerWarning: string | null = null;
-        try {
-          // Agent, spawn event and task message land together, before any dispatch: a crash after this point
-          // leaves a queued task that is delivered (or recovered) like any other message.
-          store.transaction(() => {
-            // ended (or is ending) while the worktree was created
-            if (!this.context.runOpen(run.id)) fail('This run has ended.');
-            full(); // re-checked: another spawn may have finished while the worktree was created
-            const cappedNow = this.context.providerCapError(run.id, provider);
-            if (cappedNow) fail(cappedNow, 409);
-            this.context.consumeBudgetSpawnAuthorization(run.id);
-            store.createAgent({ id, runId: run.id, role, provider, cwd, branch, worktreePath, status: 'starting', task, ...config });
-            const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
-            if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${id}`, {
-              enabled: true, maxRounds: positiveInt(a.max_rounds, inherited.maxRounds || 3, 'max_rounds'),
-            });
-            store.addEvent(run.id, id, 'spawned', { by: lead.id, role, provider, branch });
-            providerWarning = markProviderWarning(store, run.id, id, provider);
-            store.addMessage(run.id, lead.id, id, 'message', task);
-          });
-        } catch (e) {
-          if (worktreePath) await this.context.deps.git.discardWorktree(lead.cwd, worktreePath, branch!);
-          if (worktreePath) store.completeOperation(operationId);
-          throw e;
-        }
-        if (worktreePath) store.completeOperation(operationId);
-        this.context.deliver(id);
-        return `Spawned ${id} (role ${role}, provider ${provider}) in ${cwd}${branch ? ` on branch ${branch}` : ''}. `
+        const spawned = await this.spawnService.spawn({ runId: run.id, lead, role, provider, task, config,
+          writable: !READONLY_ROLES.has(role), resultDeliveryPolicy: 'batch' });
+        const providerWarning = markProviderWarning(store, run.id, spawned.id, provider);
+        const inherited = store.getJson<{ enabled: boolean; maxRounds: number; }>(`autoReview:${run.id}`, { enabled: false, maxRounds: 3 });
+        if (a.auto_review === true || inherited.enabled) store.setJson(`autoReview:${spawned.id}`, {
+          enabled: true, maxRounds: positiveInt(a.max_rounds, inherited.maxRounds || 3, 'max_rounds'),
+        });
+        return `Spawned ${spawned.id} (role ${role}, provider ${provider}) in ${spawned.cwd}${spawned.branch ? ` on branch ${spawned.branch}` : ''}. `
           + 'Spawn any other workers you need, then call wait_for_agents (mode "all" for independent parallel tasks, '
           + `"any" when later steps depend on earlier results).${providerWarning ? `\n\n${providerWarning}` : ''}`;
       }
@@ -334,10 +423,11 @@ export class ToolRouter {
         const autoNote = autoPlanned
           ? `\n\nAutomatic review starts by itself when ${agent.id} finishes its turn; do not call request_review. wait_for_agents delivers the verdict.`
           : '';
-        const body = formatResultSummary(agent.id, { summary, files, verification, openIssues }) + autoNote;
+        const body = `[coagent] ${agent.provider}·${agent.id} completed (${agent.writable ? 'writable' : 'read-only'}):\n`
+          + formatResultSummary(agent.id, { summary, files, verification, openIssues }) + autoNote;
         store.transaction(() => {
           store.setAgentResult(agent.id, { summary, details, files, verification, openIssues });
-          store.addMessage(run.id, agent.id, lead.id, 'result', body);
+          store.addMessage(run.id, agent.id, lead.id, 'result', body, null, agent.resultDeliveryPolicy ?? 'batch');
           // The turn that carried its task has done its job: acknowledge it now, so a crash before the stream
           // closes can never re-send the task.
           store.completeDispatch(store.dispatching(agent.id).map((m) => m.id));
@@ -446,6 +536,7 @@ export class ToolRouter {
           store.assertOwner();
           await this.context.deps.git.commitAll(worktreePath, `coagent: uncommitted work from ${w!.id}`);
           const snapshot = await this.context.deps.git.mergeSnapshot(lead.cwd, worktreePath, w!.branch!);
+          const leadDirty = Boolean(await this.context.deps.git.status(lead.cwd));
           recheck();
           if (published?.state?.toUpperCase() === 'OPEN' && published.headSha === snapshot.workerHead) {
             fail(`${wid} already has open PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status instead of publishing it again.`);
@@ -456,7 +547,7 @@ export class ToolRouter {
           }
           const exempt = this.context.reviewExemptForFiles(w!.role, snapshot.files);
           const latest = store.latestReview(run.id, wid);
-          if (!exempt && !skip) {
+          if (run.kind !== 'adhoc' && !exempt && !skip) {
             if (!latest) fail(`${wid} has no review. Call request_review first, or pass skip_review: true with a reason.`);
             const reviewed = latest!;
             if (reviewed.status !== 'passed') fail(`${wid}'s latest review (round ${reviewed.round}) is ${reviewed.status}. Address it and request_review again, or skip with a reason.`);
@@ -466,7 +557,14 @@ export class ToolRouter {
           }
           return store.transaction(() => {
             let rounds = store.reviews(run.id, wid);
-            const gateId = store.addGate(run.id, 'merge', agent.id, wid, note, snapshot, rounds, skipReason, strategy);
+            const unreviewed = run.kind === 'adhoc' && (!latest || latest.status !== 'passed' || latest.workerHead !== snapshot.workerHead);
+            const reviewProvider = unreviewed
+              ? SUPPORTED_PROVIDERS.find((candidate) => candidate !== w!.provider
+                && (this.context.providerUnavailableUntil(candidate) ?? 0) <= this.context.now()
+                && !this.context.providerCapError(run.id, candidate)) ?? null
+              : null;
+            const gateId = store.addGate(run.id, 'merge', agent.id, wid, note, snapshot, rounds, skipReason, strategy,
+              { unreviewed, leadDirty, reviewProvider });
             if (skip && (!latest || latest.status !== 'skipped' || latest.workerHead !== snapshot.workerHead)) {
               store.skipReview(run.id, wid, (latest?.round ?? 0) + 1, w!.provider, snapshot.workerHead);
               rounds = store.reviews(run.id, wid);
@@ -552,7 +650,7 @@ export class ToolRouter {
         const includeFinished = a.include_finished === true;
         const visible = includeFinished ? all : all.filter((x) => x.role === 'lead'
           || !['merged', 'ended'].includes(x.status)
-          || (x.status === 'ended' && !READONLY_ROLES.has(x.role) && !!x.worktreePath));
+          || (x.status === 'ended' && x.writable && !!x.worktreePath));
         const hidden = all.filter((x) => !visible.includes(x));
         const rows = visible.map((x) =>
           `- ${x.id}${x.id === agent.id ? ' (you)' : ''}: role=${x.role} provider=${x.provider} status=${x.status}`
@@ -639,7 +737,8 @@ export class ToolRouter {
     const { provider, providerSessionId } = req.caller;
     const claimed = typeof req.args.agent_id === 'string' ? req.args.agent_id.trim() : '';
     const claimedAgent = claimed ? store.agent(claimed) : null;
-    const claimedActive = claimedAgent && store.run(claimedAgent.runId)?.status === 'active' ? claimedAgent : null;
+    const claimedRun = claimedAgent ? store.run(claimedAgent.runId) : null;
+    const claimedActive = claimedAgent && claimedRun?.status === 'active' && !claimedRun.ending ? claimedAgent : null;
 
     if (provider && providerSessionId) {
       const known = store.agentByProviderSession(provider, providerSessionId);
@@ -661,7 +760,7 @@ export class ToolRouter {
     return claimedActive;
   }
 
-  promote(req: ToolRequest): AgentDTO {
+  promote(req: ToolRequest, kind: 'planned' | 'adhoc' = 'planned'): AgentDTO {
     const { store, cloudcli } = this.context.deps;
     const { provider, providerSessionId } = req.caller;
     if (!provider || !providerSessionId) {
@@ -672,13 +771,18 @@ export class ToolRouter {
     const projectPath = info!.projectPath || req.caller.cwd || fail('Cannot determine the project path of this session.');
     const runId = this.context.uniqueId('r', (x) => !!store.run(x));
     const leadId = this.context.uniqueId('lead', (x) => !!store.agent(x));
+    let actualLeadId = leadId;
     store.transaction(() => {
-      store.createRun(runId, leadId, projectPath);
+      const existing = store.agentByProviderSession(provider!, providerSessionId!);
+      if (existing) { actualLeadId = existing.id; return; }
+      store.createRun(runId, leadId, projectPath, 'local', null, kind);
       store.createAgent({
         id: leadId, runId, role: 'lead', provider: provider!, providerSessionId, appSessionId: info!.appSessionId,
         cwd: projectPath, status: 'lead',
       });
+      if (kind === 'adhoc') store.setRunQuotaPolicy(runId, {}, null, this.context.adhocBudgetTokens(), leadId);
     });
+    if (actualLeadId !== leadId) return store.agent(actualLeadId)!;
     store.addEvent(runId, leadId, 'run_started', { provider });
     this.context.log('run started', { runId, agentId: leadId });
     return store.agent(leadId)!;

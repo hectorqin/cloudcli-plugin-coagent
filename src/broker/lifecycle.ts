@@ -7,7 +7,7 @@ import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from './helpers.js';
 import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, reliableTokenTotal, type QuotaHit } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
-import { ENDING_RETRY_MS, GONE, MAX_WORKERS, READONLY_ROLES, RESUMABLE, type FailedWorktree } from './constants.js';
+import { ENDING_RETRY_MS, GONE, MAX_WORKERS, RESUMABLE, type FailedWorktree } from './constants.js';
 import { markProviderWarning } from './provider-policy.js';
 
 export interface LifecycleContext extends BaseFeatureContext {
@@ -24,6 +24,35 @@ export interface LifecycleContext extends BaseFeatureContext {
 
 export class LifecycleService {
   constructor(private context: LifecycleContext) { }
+
+  tickAdhoc(idleMinutes: number) {
+    const { store } = this.context.deps;
+    const now = this.context.now();
+    for (const run of store.runs().filter((candidate) => candidate.status === 'active' && candidate.kind === 'adhoc')) {
+      const lead = store.agent(run.leadAgentId);
+      const workers = store.agents(run.id).filter((agent) => agent.role !== 'lead');
+      const blocked = run.upgradeStatus !== 'none'
+        || workers.some((worker) => this.holdsSlot(worker) || this.workerInFlight(worker.id)
+          || ['starting', 'running', 'idle', 'paused', 'error', 'interrupted'].includes(worker.status))
+        || workers.some((worker) => worker.writable && worker.status !== 'ended' && worker.status !== 'merged' && !!worker.worktreePath)
+        || store.runHasPendingMessages(run.id)
+        || store.gates(run.id).some((gate) => gate.status === 'pending')
+        || store.reviews(run.id).some((review) => review.status === 'pending' || review.status === 'running')
+        || !lead || store.busy.has(lead.id) || this.context.runtime.waiting.has(lead.id)
+        || (this.context.runtime.leases.get(lead.id) ?? 0) > now;
+      if (blocked) {
+        if (run.adhocIdleSince != null) store.setAdhocIdleSince(run.id, null);
+        continue;
+      }
+      if (run.adhocIdleSince == null) { store.setAdhocIdleSince(run.id, now); continue; }
+      if (now - run.adhocIdleSince < idleMinutes * 60_000 || run.ending) continue;
+      store.transaction(() => {
+        store.markEnding(run.id);
+        store.addEvent(run.id, null, 'run_ended', { removeWorktrees: false, reason: 'adhoc_idle' });
+      });
+      this.context.track(this.endRun(run.id, false));
+    }
+  }
 
   userMessage(agentId: string, body: string) {
     const { store } = this.context.deps;
@@ -282,7 +311,7 @@ export class LifecycleService {
         fail(`${wid} is in the middle of a turn; wait for it to finish (or fail or pause), then hand it off.`);
       }
       if (!mine && this.context.runtime.handingOff.has(wid)) fail(`${wid} is already being handed off.`);
-      if (!READONLY_ROLES.has(w.role) && (!w.branch || !w.worktreePath)) fail(`${wid} has no worktree to hand off.`);
+      if (w.writable && (!w.branch || !w.worktreePath)) fail(`${wid} has no worktree to hand off.`);
       return w;
     };
     check();
@@ -313,7 +342,7 @@ export class LifecycleService {
         let worktreePath: string | null = null;
         let branch: string | null = null;
         const operationId = `handoff:${id}`;
-        if (!READONLY_ROLES.has(old.role)) {
+        if (old.writable) {
           try { snap = await git.snapshotWorkingTree(old.worktreePath!); } catch (e) {
             fail(`Handoff refused: cannot capture the worktree of ${wid} (${old.worktreePath}): ${firstLine(e)}. Nothing was changed.`);
           }

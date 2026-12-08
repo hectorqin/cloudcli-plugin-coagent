@@ -1,5 +1,5 @@
 /** Merge gates, immutable snapshots, repository locking, merge decisions, and branch cleanup. */
-import type { AgentDTO, GateDTO, MergeStrategyName, PullRequestDTO } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, MergeStrategyName, Provider, PullRequestDTO } from '../shared/protocol.js';
 import { fail, withRepoMutex } from './helpers.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE } from './constants.js';
@@ -8,6 +8,9 @@ export interface MergeContext extends BaseFeatureContext {
   kick(): void;
   runOpen(runId: string): boolean;
   workerInFlight(agentId: string): boolean;
+  spawnDelegation(requestId: string): Promise<void>;
+  requestReview(runId: string, lead: AgentDTO, workerId: string, focus: string | null,
+    override: Provider | null, auto: boolean): Promise<string>;
 }
 
 type StrategyInput = { gate: GateDTO; worker: AgentDTO; lead: AgentDTO; leadHead: string; comment: string | null };
@@ -87,18 +90,30 @@ export class MergeService {
 
     if (gate.kind === 'budget') {
       if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
+      const delegation = store.delegationRequestForGate(gate.id);
       if (approve) store.grantBudgetSpawnOverride(run.id);
+      if (!approve && delegation) store.updateDelegationRequest(delegation.requestId, 'rejected', { error: comment ?? 'user rejected budget approval' });
       store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'budget', status: approve ? 'approved' : 'rejected', comment });
+      if (approve && delegation) await this.context.spawnDelegation(delegation.requestId);
+      const latest = delegation ? store.delegationRequest(delegation.requestId) : null;
       store.addMessage(run.id, null, lead, 'gate', approve
-        ? `The user APPROVED one spawn over budget (gate #${gate.id}). Retry the spawn or handoff now; this approval is consumed once.${fb}`
+        ? delegation
+          ? `The user APPROVED delegation ${delegation.requestId} over budget (gate #${gate.id}); status is ${latest?.status}${latest?.agentId ? ` (${latest.agentId})` : ''}.${fb}`
+          : `The user APPROVED one spawn over budget (gate #${gate.id}). Retry the spawn or handoff now; this approval is consumed once.${fb}`
         : `The user REJECTED spawning over budget (gate #${gate.id}).${fb}`, gate.id);
     } else if (gate.kind === 'plan') {
       if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
-      store.setPlanStatus(run.id, approve ? 'approved' : 'rejected');
+      const upgrading = run.kind === 'adhoc' && run.upgradeStatus === 'pending';
+      if (upgrading) {
+        store.setRunKind(run.id, approve ? 'planned' : 'adhoc', 'none');
+        store.setPlanStatus(run.id, approve ? 'approved' : 'none');
+      } else store.setPlanStatus(run.id, approve ? 'approved' : 'rejected');
       store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'plan', status: approve ? 'approved' : 'rejected', comment });
       store.addMessage(run.id, null, lead, 'gate', approve
         ? `The user APPROVED your plan (gate #${gate.id}).${fb}\n\nProceed: spawn_agent for each sub-task, then wait_for_agents.`
-        : `The user REJECTED your plan (gate #${gate.id}).${fb}\n\nRevise it and call submit_plan again.`, gate.id);
+        : upgrading
+          ? `The user REJECTED the upgrade plan (gate #${gate.id}).${fb}\n\nThe run remains ad-hoc; continue with delegate or submit_plan again.`
+          : `The user REJECTED your plan (gate #${gate.id}).${fb}\n\nRevise it and call submit_plan again.`, gate.id);
     } else {
       const workerId = gate.subjectAgent!;
       const leadAgent = store.agent(lead)!;
@@ -187,6 +202,30 @@ export class MergeService {
     }
     this.context.kick();
     return store.gate(gate.id)!;
+  }
+
+  async sendGateToReview(gateId: number): Promise<{ gate: GateDTO; text: string }> {
+    const { store } = this.context.deps;
+    const gate = store.gate(gateId) ?? fail(`No gate #${gateId}`);
+    const run = store.run(gate.runId) ?? fail(`No run ${gate.runId}`);
+    if (gate.kind !== 'merge' || gate.status !== 'pending' || !gate.unreviewed || run.kind !== 'adhoc') {
+      fail('Only a pending, unreviewed ad-hoc merge gate can be sent for review.', 409);
+    }
+    const worker = gate.subjectAgent ?? fail('Merge gate has no worker.');
+    const lead = store.agent(run.leadAgentId)!;
+    store.transaction(() => {
+      if (!store.decideGate(gate.id, 'expired', 'sent for review')) fail(`Gate #${gate.id} was already decided.`, 409);
+    });
+    let text: string;
+    try {
+      text = await this.context.requestReview(run.id, lead, worker, 'Review this ad-hoc writer before merge.', gate.reviewProvider ?? null, false);
+    } catch (error) {
+      store.reopenGate(gate.id, 'sent for review');
+      throw error;
+    }
+    store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: worker, status: 'expired', reason: 'sent for review' });
+    this.context.kick();
+    return { gate: store.gate(gate.id)!, text };
   }
 
   gateDiff(gateId: number) {

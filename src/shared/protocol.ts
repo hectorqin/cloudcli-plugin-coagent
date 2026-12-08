@@ -13,6 +13,7 @@ export type ToolName =
   | 'archive_run'
   | 'get_run_report'
   | 'spawn_agent'
+  | 'delegate'
   | 'send_message'
   | 'read_inbox'
   | 'report_result'
@@ -53,9 +54,23 @@ export interface ToolResponse {
   progress?: string;
   /** A gate was opened; the shim may ask the user inline (MCP elicitation) instead of returning `text`. */
   gate?: { id: number; kind: GateKind; title: string; body: string; snapshot?: MergeSnapshot | null };
+  delegation?: {
+    requestId: string; status: DelegationRequestStatus; agentId?: string; gateId?: number;
+    role: string; provider: Provider; providerReason: string; writable: boolean;
+    branch?: string; notify: ResultDeliveryPolicy; tabUrl: string; error?: string;
+  };
 }
 
 export type RunStatus = 'active' | 'ended';
+export type RunKind = 'planned' | 'adhoc';
+export type UpgradeStatus = 'none' | 'pending';
+export type ResultDeliveryPolicy = 'each' | 'batch' | 'none';
+export type DelegationRequestStatus = 'created' | 'budget_pending' | 'spawning' | 'spawned' | 'rejected' | 'failed';
+export interface DelegationRequestDTO {
+  requestId: string; runId: string; leadAgentId: string; args: Record<string, unknown>;
+  status: DelegationRequestStatus; gateId: number | null; agentId: string | null; error: string | null;
+  createdAt: string; updatedAt: string;
+}
 export type MergeStrategyName = 'local' | 'pull_request';
 export type PlanStatus = 'none' | 'pending' | 'approved' | 'rejected';
 export interface TemplateStepDTO { role: string; provider?: Provider; note?: string }
@@ -144,6 +159,9 @@ export interface RunDTO {
   leadAgentId: string;
   projectPath: string;
   status: RunStatus;
+  kind?: RunKind;
+  upgradeStatus?: UpgradeStatus;
+  adhocIdleSince?: number | null;
   archived?: boolean;
   archivedAt?: string | null;
   parentRunId?: string | null;
@@ -215,6 +233,11 @@ export interface AgentDTO {
   branch: string | null;
   worktreePath: string | null;
   status: AgentStatus;
+  writable?: boolean;
+  resultDeliveryPolicy?: ResultDeliveryPolicy;
+  replyToAgentId?: string | null;
+  deliveredResult?: boolean;
+  unmergedWarning?: boolean;
   task: string | null;
   model?: string | null;
   permissionMode?: PermissionMode | null;
@@ -263,6 +286,7 @@ export interface MessageDTO {
   state: DeliveryState;
   /** How many turns were started to deliver it (a value > 1 means it was retried). */
   attempts: number;
+  deliveryPolicy?: ResultDeliveryPolicy | null;
 }
 
 export interface GateDTO {
@@ -277,6 +301,10 @@ export interface GateDTO {
   createdAt: string;
   snapshot: MergeSnapshot | null;
   mergeStrategy?: MergeStrategyName | null;
+  unreviewed?: boolean;
+  leadDirty?: boolean;
+  reviewProvider?: Provider | null;
+  delegationRequestId?: string | null;
 }
 
 export type EventType =
@@ -331,12 +359,15 @@ export interface StateVersionDTO {
 export type SessionRunDTO = Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus'> & {
   /** One-based phase within the run's parent chain. */
   phase: number;
+  kind?: RunKind;
+  upgradeStatus?: UpgradeStatus;
 };
 
 /** Response of GET /state for the tab. */
 export interface StateDTO {
   setup: { apiKeyConfigured: boolean; registration: Record<string, string>; autoRegister: boolean;
-    providersEnabled?: Record<Provider, boolean> };
+    providersEnabled?: Record<Provider, boolean>;
+    adhocIdleMinutes?: number; adhocBudgetTokens?: number | null; delegateDefaultProvider?: Provider | null };
   /** Agent id of the session the user is currently viewing, if it belongs to a run. */
   me: string | null;
   current: RunDetailDTO | null;

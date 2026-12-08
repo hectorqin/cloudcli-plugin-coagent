@@ -1,7 +1,7 @@
 /** Shared broker policy and timing constants; keep public compatibility exports in broker.ts. */
 export const MAX_WORKERS = 4;
 /** Roles that only read. Every other role (including custom ones) writes and gets its own worktree. */
-export const READONLY_ROLES = new Set(['planner', 'reviewer']);
+export const READONLY_ROLES = new Set(['helper', 'planner', 'reviewer']);
 export const BACKOFF_MIN = 3_000;
 export const BACKOFF_MAX = 60_000;
 /** A shim blocked on wait_for_agents/gate_wait polls every few seconds; it holds the lead's inbox while the lease is fresh. */

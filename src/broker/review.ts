@@ -4,7 +4,7 @@ import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { fail, firstLine, isTestPath, reviewTask } from './helpers.js';
 import { formatUtc } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
-import { MAX_WORKERS, READONLY_ROLES } from './constants.js';
+import { MAX_WORKERS } from './constants.js';
 import { markProviderWarning } from './provider-policy.js';
 
 export interface ReviewContext extends BaseFeatureContext {
@@ -173,7 +173,7 @@ export class ReviewService {
   autoEndReportedReadOnly(agentId: string) {
     const { store } = this.context.deps;
     const worker = store.agent(agentId);
-    if (!worker || !READONLY_ROLES.has(worker.role) || worker.status !== 'reported' || store.busy.has(worker.id)
+    if (!worker || worker.writable || worker.status !== 'reported' || store.busy.has(worker.id)
       || this.context.runtime.detached.has(worker.id) || store.pendingCount(worker.id) > 0 || store.hasActiveReview(worker.id)) return;
     store.transaction(() => {
       const current = store.agent(agentId)!;

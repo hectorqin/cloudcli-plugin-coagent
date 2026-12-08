@@ -1,0 +1,86 @@
+import type { AgentDTO, Provider, ResultDeliveryPolicy, WorkerConfig } from '../shared/protocol.js';
+import { fail, firstLine } from './helpers.js';
+import { MAX_WORKERS } from './constants.js';
+import type { BaseFeatureContext } from './feature.js';
+
+export const BUILTIN_ROLES = ['helper', 'planner', 'reviewer', 'coder', 'tester'] as const;
+export const roleWritable = (role: string) => role === 'coder' || role === 'tester';
+
+export interface SpawnContext extends BaseFeatureContext {
+  deliver(agentId: string): void;
+  providerCapError(runId: string, provider: Provider): string | null;
+  consumeBudgetSpawnAuthorization(runId: string): void;
+  runOpen(runId: string): boolean;
+  slotHolders(runId: string): AgentDTO[];
+  uniqueId(prefix: string, taken: (id: string) => boolean): string;
+}
+
+export interface SpawnInput {
+  runId: string; lead: AgentDTO; role: string; provider: Provider; task: string; config: WorkerConfig;
+  writable: boolean; resultDeliveryPolicy?: ResultDeliveryPolicy; replyToAgentId?: string | null;
+  requestId?: string; consumeBudget?: boolean;
+}
+
+/** Shared, compensating worker creation used by planned spawn and ad-hoc delegation. */
+export class SpawnService {
+  constructor(private context: SpawnContext) {}
+
+  async spawn(input: SpawnInput): Promise<AgentDTO> {
+    const { store, git } = this.context.deps;
+    const full = () => {
+      const used = this.context.slotHolders(input.runId);
+      if (used.length >= MAX_WORKERS) fail(`Worker limit reached (${MAX_WORKERS} in use: ${used.map((x) => `${x.id} ${x.status}`).join(', ')}).`);
+    };
+    full();
+    const capped = this.context.providerCapError(input.runId, input.provider);
+    if (capped) fail(capped, 409);
+    const id = this.context.uniqueId(input.role, (x) => !!store.agent(x));
+    let cwd = input.lead.cwd, branch: string | null = null, worktreePath: string | null = null;
+    const operationId = `spawn:${id}`;
+    if (input.writable) {
+      let created = false;
+      try {
+        store.assertOwner();
+        const planned = await git.worktreePlan(input.lead.cwd, input.runId, id);
+        store.addOperation(operationId, 'spawn_worktree', { agentId: id, repo: planned.repo, worktreePath: planned.worktreePath, branch: planned.branch });
+        store.assertOwner();
+        ({ worktreePath, branch } = await git.createWorktree(input.lead.cwd, input.runId, id));
+        created = true;
+        try { store.setOperationState(operationId, 'created'); } catch (error) {
+          await git.discardWorktree(input.lead.cwd, worktreePath!, branch!);
+          store.completeOperation(operationId);
+          fail(`Could not persist the new ${input.role} worktree: ${firstLine(error)}`);
+        }
+        cwd = worktreePath;
+      } catch (error) {
+        if (created && worktreePath && branch) await git.discardWorktree(input.lead.cwd, worktreePath, branch).catch(() => undefined);
+        store.completeOperation(operationId);
+        if (error instanceof Error && error.message.startsWith('Could not persist the new')) throw error;
+        fail(`Could not create a worktree for the ${input.role}: ${firstLine(error)}`);
+      }
+    }
+    try {
+      store.transaction(() => {
+        if (!this.context.runOpen(input.runId)) fail('This run has ended.');
+        full();
+        const cap = this.context.providerCapError(input.runId, input.provider);
+        if (cap) fail(cap, 409);
+        if (input.consumeBudget !== false) this.context.consumeBudgetSpawnAuthorization(input.runId);
+        store.createAgent({ id, runId: input.runId, role: input.role, provider: input.provider, cwd, branch, worktreePath,
+          status: 'starting', task: input.task, ...input.config, writable: input.writable,
+          resultDeliveryPolicy: input.resultDeliveryPolicy ?? 'batch', replyToAgentId: input.replyToAgentId ?? input.lead.id });
+        store.addEvent(input.runId, id, 'spawned', { by: input.lead.id, role: input.role, provider: input.provider, branch,
+          requestId: input.requestId });
+        store.addMessage(input.runId, input.lead.id, id, 'message', input.task);
+        if (input.requestId) store.updateDelegationRequest(input.requestId, 'spawned', { agentId: id });
+      });
+    } catch (error) {
+      if (worktreePath && branch) await git.discardWorktree(input.lead.cwd, worktreePath, branch).catch(() => undefined);
+      if (worktreePath) store.completeOperation(operationId);
+      throw error;
+    }
+    if (worktreePath) store.completeOperation(operationId);
+    this.context.deliver(id);
+    return store.agent(id)!;
+  }
+}
