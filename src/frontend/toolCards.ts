@@ -2,7 +2,7 @@
  * Chat cards for coagent tool calls, drawn by CloudCLI's plugin tool-renderer slot (`renderTool`).
  * spawn_agent / wait_for_agents read like native subagent calls: one row per worker with live status and activity.
  */
-import type { AgentDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { mountDiff } from './diffView.js';
 import { CTX_CAVEAT, cardUsageText } from './usage.js';
 import { cleanupTarget, recordedCleanupFailure, recordedCleanupStatus } from './workspaceCleanup.js';
@@ -203,11 +203,38 @@ export function agentsFor(ctx: ToolContext, run: RunDetailDTO | null): AgentDTO[
     return workersOf(run).filter((a) => ids.includes(a.id));
   }
   if (name === 'request_merge') return run.agents.filter((a) => a.id === input(ctx).worker);
+  if (name === 'delegate') {
+    const id = delegatedAgentId(text);
+    return id ? run.agents.filter((a) => a.id === id) : [];
+  }
   if (name === 'request_review') {
     const reviewer = text.match(/Spawned (reviewer-[a-z0-9]+)/)?.[1];
     return run.agents.filter((a) => a.id === input(ctx).worker || a.id === reviewer);
   }
   return [];
+}
+
+/** The helper id in a delegate result ("codex·helper-1a2b delegated (…)"), or null while pending/failed. */
+export function delegatedAgentId(text: string): string | null {
+  return text.match(/[\w-]+·([\w-]+) delegated\b/)?.[1] ?? null;
+}
+
+/**
+ * Unreviewed ad-hoc merge gate controls for a chat card: the 「未经 agent 审查」 banner, a dirty-lead warning, and
+ * Merge now / Review by <provider> first / Reject. Empty for any other gate.
+ */
+export function unreviewedGateHtml(gate: GateDTO | undefined, pending = false, note = ''): string {
+  if (!gate || gate.kind !== 'merge' || gate.unreviewed !== true) return '';
+  const dis = pending ? ' disabled' : '';
+  const open = gate.status === 'pending';
+  return `<div class="cat-a cat-unreviewed" data-unreviewed-gate="${gate.id}"><div class="row"><span class="cat-b bad">未经 agent 审查</span>
+    <span class="m">This writer's work was not reviewed by an agent.</span></div>
+    ${gate.leadDirty ? '<div class="m cat-dirty" style="color:var(--bad)"><b>⚠ lead 工作区存在未提交改动</b>：合并前请先提交或暂存。</div>' : ''}
+    ${open ? `<div class="row" style="margin-top:4px"><button data-gate-approve="${gate.id}"${dis}>直接合并</button>
+      ${gate.reviewProvider ? `<button data-gate-review="${gate.id}"${dis}>先让 ${esc(gate.reviewProvider)} 审查</button>`
+        : `<button data-gate-review="${gate.id}" disabled title="没有可用的审查 provider">先让其他 provider 审查</button><span class="m">无可用审查 provider</span>`}
+      <button data-gate-reject="${gate.id}"${dis}>拒绝</button></div>` : ''}
+    ${note ? `<div class="m">${esc(note)}</div>` : ''}</div>`;
 }
 
 interface CleanupState { pending: boolean; result: string; action?: 'archive' | 'delete' }
@@ -245,7 +272,7 @@ function cleanupHtml(worker: AgentDTO | undefined, run: RunDetailDTO | null, cle
 
 export function cardHtml(ctx: ToolContext, state: StateDTO | null, cleanup: CleanupView = {
   archiveProject: false, deleteProject: false, archiveSession: false, deleteSession: false,
-}, resumes: Map<string, ResumeState> = new Map()): string {
+}, resumes: Map<string, ResumeState> = new Map(), gateActions: Map<number, ResumeState> = new Map()): string {
   const name = shortName(ctx.toolName);
   const run = state?.current ?? null;
   const args = input(ctx);
@@ -297,10 +324,27 @@ export function cardHtml(ctx: ToolContext, state: StateDTO | null, cleanup: Clea
         <div class="cat-files">${gate.snapshot.files.map((f) => `<div class="cat-file"><span>${esc(f.status)}</span><span class="path">${f.oldPath ? `${esc(f.oldPath)} → ` : ''}${esc(f.path)}</span>${f.binary
           ? '<span>binary</span>' : `<span class="plus">+${f.additions ?? 0}</span><span class="minus">-${f.deletions ?? 0}</span>`}</div>`).join('')}</div>
         <details data-diff="${gate.id}"><summary>View diff${gate.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details></div>` : '';
+      const unreviewed = kind === 'merge' ? unreviewedGateHtml(gate, gate ? gateActions.get(gate.id)?.pending : false,
+        gate ? gateActions.get(gate.id)?.result : '') : '';
       return head(title, gate?.comment ? `comment: ${gate.comment}` : '', badge)
         + `<div class="cat-a"><details ${st === 'pending' ? 'open' : ''}><summary>${kind === 'plan' ? 'Plan' : 'Note'}</summary><pre>${esc(body)}</pre></details></div>`
-        + review + hint + (kind === 'merge' && st === 'approved'
+        + unreviewed + review + hint + (kind === 'merge' && st === 'approved'
           ? cleanupHtml(run?.agents.find((a) => a.id === gate?.subjectAgent), run, cleanup) : '') + resultBlock;
+    }
+    case 'delegate': {
+      const a = agentsFor(ctx, run)[0];
+      const provider = a?.provider ?? (typeof args.provider === 'string' ? args.provider : '');
+      const role = a?.role ?? (typeof args.role === 'string' && args.role ? args.role : args.write === true ? 'coder' : 'helper');
+      const writable = a ? a.writable === true : args.write === true || ['coder', 'tester'].includes(String(role));
+      const sub = `${provider ? `${provider} · ` : ''}${role} · ${writable ? '可写' : '只读'} — ${clip(String(args.task ?? a?.task ?? ''), 90)}`;
+      const silent = (a?.resultDeliveryPolicy ?? args.notify) === 'none';
+      const budget = !a && /budget_pending/.test(text) ? '<div class="cat-a m">Over budget: approve the budget gate (form below or CoAgent tab) to start it.</div>' : '';
+      return head('委派', sub, a ? statusBadge(a) : callBadge(ctx))
+        + (a ? agentRow(a, { activity: a.busy || a.status === 'running' || a.status === 'starting',
+          pending: resumes.get(a.id)?.pending, note: resumes.get(a.id)?.result }) : '')
+        + (silent ? '<div class="cat-a m">notify: none — 结果不会自动送达 lead（静默）</div>' : '')
+        + (a?.unmergedWarning ? '<div class="cat-a m" style="color:var(--warn)">⚠ 待合并或放弃：已汇报但尚未合并。</div>' : '')
+        + budget + resultBlock;
     }
     case 'send_message':
       return head('Message', `→ ${String(args.to ?? '')}: ${clip(String(args.body ?? ''), 120)}`) + resultBlock;
@@ -319,6 +363,7 @@ export function renderTool(container: HTMLElement, initial: ToolContext, host: T
   let alive = true;
   const cleanups = new Map<string, CleanupState>();
   const resumes = new Map<string, ResumeState>();
+  const gateActions = new Map<number, ResumeState>();
   const root = document.createElement('div');
   root.className = 'cat';
   container.append(root);
@@ -331,7 +376,7 @@ export function renderTool(container: HTMLElement, initial: ToolContext, host: T
       archiveProject: typeof host.archiveProject === 'function', deleteProject: typeof host.deleteProject === 'function',
       archiveSession: typeof host.archiveSession === 'function', deleteSession: typeof host.deleteSession === 'function',
       state: (id) => cleanups.get(id),
-    }, resumes);
+    }, resumes, gateActions);
     root.querySelectorAll('details').forEach((d, i) => { if (keep.has(i)) d.open = true; });
   }
   const live = () => ctx.status === 'running'
@@ -354,6 +399,21 @@ export function renderTool(container: HTMLElement, initial: ToolContext, host: T
         if (body) body.textContent = String(result.details ?? result.summary ?? '(none)');
         full.remove();
       }, (e) => { full.disabled = false; full.textContent = `Error: ${(e as Error).message}`; });
+      return;
+    }
+    const gateBtn = (ev.target as Element).closest<HTMLButtonElement>('[data-gate-approve],[data-gate-reject],[data-gate-review]');
+    if (gateBtn) {
+      const ds = gateBtn.dataset;
+      const id = Number(ds.gateApprove ?? ds.gateReject ?? ds.gateReview);
+      if (!Number.isInteger(id) || gateActions.get(id)?.pending) return;
+      gateActions.set(id, { pending: true, result: '' });
+      draw();
+      const call = ds.gateReview !== undefined ? host.rpc('POST', `gates/${id}/review`, {})
+        : host.rpc('POST', `gates/${id}`, { approve: ds.gateApprove !== undefined });
+      void Promise.resolve().then(() => call)
+        .then((r) => { gateActions.set(id, { pending: false, result: String((r as { text?: unknown })?.text ?? (ds.gateReview !== undefined ? 'Sent for review' : 'Done')) }); },
+          (e) => { gateActions.set(id, { pending: false, result: `Error: ${(e as Error).message}` }); })
+        .finally(() => { void refresh(true); });
       return;
     }
     const btn = (ev.target as Element).closest<HTMLElement>('[data-open]');

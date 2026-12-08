@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { controlsLocked, runPhase, runPhaseBadge } from '../src/frontend/runPhase.js';
+import { controlsLocked, isAdhoc, runKindBadge, runPhase, runPhaseBadge } from '../src/frontend/runPhase.js';
 
 describe('run phase in the tab', () => {
   it('an active run marked ending shows "Ending…" and locks the controls', () => {
@@ -12,4 +12,17 @@ describe('run phase in the tab', () => {
     expect(runPhaseBadge({ status: 'active', ending: true })).toBe('<span class="badge b-ending">Ending…</span>');
     expect(runPhaseBadge({ status: 'ended' })).toBe('<span class="badge b-ended">ended</span>');
   });
+
+  it('shows 委派 / 升级计划审批中 for adhoc runs instead of a plan badge', () => {
+    expect(runKindBadge({ kind: 'adhoc', planStatus: 'none' })).toBe('<span class="badge b-adhoc" data-kind="adhoc">委派</span>');
+    const upgrading = runKindBadge({ kind: 'adhoc', upgradeStatus: 'pending', planStatus: 'pending' });
+    expect(upgrading).toContain('委派');
+    expect(upgrading).toContain('升级计划审批中');
+    expect(upgrading).not.toContain('plan pending');
+    expect(runKindBadge({ kind: 'planned', planStatus: 'approved' })).toBe('<span class="badge b-approved" data-kind="planned">plan approved</span>');
+    expect(runKindBadge({ planStatus: 'none' })).toContain('plan none');
+    expect(isAdhoc({ kind: 'adhoc' })).toBe(true);
+    expect(isAdhoc({})).toBe(false);
+  });
 });
+

@@ -79,6 +79,36 @@ describe('tab attention notifications', () => {
     expect(container.textContent).toContain('Budget 100/100 · exceeded');
   });
 
+  it('flags unreviewed merges, merge-or-abandon edges and the end of an adhoc run (adhoc_idle)', () => {
+    const d = detail();
+    d.run.kind = 'adhoc';
+    d.agents.push(agent('coder-1', 'running'));
+    const deduper = new NotificationDeduper();
+    expect(deduper.next(d)).toEqual([]);
+    d.gates.push({ ...gate(5), kind: 'merge', subjectAgent: 'coder-1', unreviewed: true, leadDirty: true });
+    d.agents[1] = { ...agent('coder-1', 'reported'), writable: true, unmergedWarning: true };
+    const out = deduper.next(d);
+    expect(out.map((n) => n.key)).toEqual(['gate:5', 'unmerged:coder-1']);
+    expect(out[0].title).toContain('未经 agent 审查');
+    expect(out[0].body).toContain('not reviewed');
+    expect(out[0].body).toContain('uncommitted');
+    expect(out[1].body).toContain('abandon');
+    expect(deduper.next(d)).toEqual([]);
+    d.run.status = 'ended';
+    d.events.push({ id: 50, runId: 'r', agentId: null, type: 'run_ended', data: { reason: 'adhoc_idle' }, createdAt: '' });
+    const ended = deduper.next(d);
+    expect(ended.map((n) => n.key)).toEqual(['ended:r']);
+    expect(ended[0].body).toContain('adhoc_idle');
+    expect(deduper.next(d)).toEqual([]);
+    // Budget/plan gates use delegation wording in adhoc runs.
+    const e = detail();
+    e.run.kind = 'adhoc';
+    const fresh = new NotificationDeduper();
+    fresh.next(e);
+    e.gates.push({ ...gate(6), kind: 'budget' }, gate(7));
+    expect(fresh.next(e).map((n) => n.body)).toEqual(['Budget-exceeded delegation #6 is waiting', 'Upgrade-to-plan #7 is waiting']);
+  });
+
   it('re-baselines when the run changes or on reset, so switching runs does not flood', () => {
     const a = detail();
     const deduper = new NotificationDeduper();

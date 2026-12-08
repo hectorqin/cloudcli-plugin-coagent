@@ -24,6 +24,9 @@ export class NotificationDeduper {
   private agents = new Set<string>();
   /** wait_end event ids already seen: one "workers finished" notification per wait. */
   private waits = new Set<number>();
+  /** Writable workers currently flagged "unmerged" (reported, worktree kept): one reminder per edge. */
+  private unmerged = new Set<string>();
+  private ended = false;
 
   reset() { this.runId = null; }
 
@@ -40,21 +43,41 @@ export class NotificationDeduper {
       : detail.events.filter((e) => e.type === 'wait_end' && e.data.reason === 'done' && e.data.allFinished === true);
     // Agents leave the set when they recover, so pausing again later notifies again.
     const attentionIds = new Set(attention.map((a) => a.id));
+    const unmergedIds = new Set(detail.agents.filter((a) => a.unmergedWarning === true).map((a) => a.id));
+    const adhoc = detail.run.kind === 'adhoc';
+    const ended = detail.run.status === 'ended';
     if (this.runId !== detail.run.id) {
       this.runId = detail.run.id;
       this.gates = new Set(pending.map((g) => g.id));
       this.agents = attentionIds;
       this.waits = new Set(finishedWaits.map((e) => e.id));
+      this.unmerged = unmergedIds;
+      this.ended = ended;
       return [];
     }
     const out: NotificationIntent[] = [];
     for (const gate of pending) if (!this.gates.has(gate.id)) {
       this.gates.add(gate.id);
-      out.push({ key: `gate:${gate.id}`, title: 'CoAgent needs your approval',
-        body: gate.kind === 'plan' ? `Plan #${gate.id} is waiting` : gate.kind === 'budget'
-          ? `Budget-exceeded spawn #${gate.id} is waiting` : `Merge for ${gate.subjectAgent ?? 'a worker'} is waiting`,
+      out.push({ key: `gate:${gate.id}`, title: gate.kind === 'merge' && gate.unreviewed
+        ? 'CoAgent: unreviewed merge (未经 agent 审查)' : 'CoAgent needs your approval',
+        body: gate.kind === 'plan' ? adhoc ? `Upgrade-to-plan #${gate.id} is waiting` : `Plan #${gate.id} is waiting` : gate.kind === 'budget'
+          ? `Budget-exceeded ${adhoc ? 'delegation' : 'spawn'} #${gate.id} is waiting`
+          : gate.unreviewed ? `Merge for ${gate.subjectAgent ?? 'a worker'} is waiting and was not reviewed by an agent${gate.leadDirty ? '; the lead worktree has uncommitted changes' : ''}`
+            : `Merge for ${gate.subjectAgent ?? 'a worker'} is waiting`,
         target: { type: 'gate', id: gate.id } });
     }
+    for (const id of unmergedIds) if (!this.unmerged.has(id)) {
+      out.push({ key: `unmerged:${id}`, title: 'CoAgent: merge or abandon',
+        body: `${id} reported writable work that is not merged yet. Merge it or abandon it to free its slot.`,
+        target: { type: 'agent', id } });
+    }
+    this.unmerged = unmergedIds;
+    if (ended && !this.ended && adhoc) {
+      const idle = detail.events.some((e) => e.type === 'run_ended' && e.data.reason === 'adhoc_idle');
+      out.push({ key: `ended:${detail.run.id}`, title: 'CoAgent delegation run ended',
+        body: idle ? `${detail.run.id} ended after being idle (adhoc_idle).` : `${detail.run.id} ended.`, target: null });
+    }
+    this.ended = ended;
     for (const agent of attention) if (!this.agents.has(agent.id)) {
       out.push({ key: `agent:${agent.id}`, title: `CoAgent worker ${agent.status}`,
         body: `${agent.id}${agent.lastError ? `: ${agent.lastError}` : ' needs attention'}`,
