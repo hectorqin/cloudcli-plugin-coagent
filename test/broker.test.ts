@@ -542,6 +542,222 @@ describe('workers', () => {
   });
 });
 
+describe('flexible delegation', () => {
+  it('atomically promotes concurrent first delegations into one run', async () => {
+    const [a, b] = await Promise.all([
+      broker.handleTool({ tool: 'delegate', args: { task: 'a', provider: 'codex', request_id: 'concurrent-a' }, caller: LEAD }),
+      broker.handleTool({ tool: 'delegate', args: { task: 'b', provider: 'claude', request_id: 'concurrent-b' }, caller: LEAD }),
+    ]);
+    await broker.settle();
+    expect(a.ok).toBe(true); expect(b.ok).toBe(true);
+    expect(store.runs()).toHaveLength(1);
+    expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toHaveLength(2);
+  });
+
+  it('creates one ad-hoc run, validates roles/write, and returns idempotent results', async () => {
+    const first = await call('delegate', { task: 'inspect only', request_id: 'req-one', provider: 'codex' });
+    expect(first.ok).toBe(true);
+    expect(first.delegation).toMatchObject({ requestId: 'req-one', status: 'spawned', role: 'helper', provider: 'codex', writable: false, notify: 'each' });
+    const run = store.runs()[0];
+    expect(run).toMatchObject({ kind: 'adhoc', planStatus: 'none', upgradeStatus: 'none' });
+    expect(store.agent(first.delegation!.agentId!)).toMatchObject({ writable: false, resultDeliveryPolicy: 'each', replyToAgentId: run.leadAgentId });
+    const count = store.agents(run.id).length;
+    const retry = await call('delegate', { request_id: 'req-one' });
+    expect(retry.delegation).toMatchObject({ status: 'spawned', agentId: first.delegation!.agentId });
+    expect(store.agents(run.id)).toHaveLength(count);
+
+    expect((await call('delegate', { task: 'bad', role: 'reviewer', write: true })).text).toMatch(/read-only/);
+    expect((await call('delegate', { task: 'bad', role: 'invented' })).text).toMatch(/only supports built-in roles/);
+  });
+
+  it('honors provider settings and fails fast for capped or quota-paused targets', async () => {
+    broker.setRoleProviders({ helper: 'antigravity' });
+    const roleDefault = await call('delegate', { task: 'role default' });
+    expect(roleDefault.delegation).toMatchObject({ provider: 'antigravity', providerReason: 'roleProviders.helper setting' });
+
+    broker.setDelegateDefaultProvider('codex');
+    broker.setProviderCaps({ codex: 0 });
+    const capped = await call('delegate', { task: 'capped default' });
+    expect(capped.ok).toBe(false);
+    expect(capped.text).toMatch(/codex concurrency cap reached.*Available alternatives:/);
+
+    broker.setProviderCaps({});
+    store.setJson('reviewProviderUnavailableUntil', { codex: new Date(clock + 60_000).toISOString() });
+    const paused = await call('delegate', { task: 'paused', provider: 'codex' });
+    expect(paused.ok).toBe(false);
+    expect(paused.text).toMatch(/temporarily paused.*Available alternatives:/);
+  });
+
+  it('treats a provider with a quota-paused worker in the run as unavailable for delegate and review recommendation', async () => {
+    clock = Date.parse('2026-11-26T18:00:00Z');
+    cc.next.push('accepted-error');
+    cc.errorText.push("You've hit your usage limit. To get more access now, send a request to your admin or try again at 7:13 PM.");
+    const first = await call('delegate', { task: 'hits the limit', provider: 'codex' });
+    await broker.settle();
+    const paused = store.agent(first.delegation!.agentId!)!;
+    expect(paused.status).toBe('paused');
+    expect(store.getJson('reviewProviderUnavailableUntil', {})).toEqual({});
+    const explicit = await call('delegate', { task: 'explicit codex', provider: 'codex' });
+    expect(explicit.ok).toBe(false);
+    expect(explicit.text).toMatch(/codex is temporarily paused by a usage limit until 2026-11-26T19:14:00.000Z.*Available alternatives: claude, antigravity/);
+    const chosen = await call('delegate', { task: 'default pick' });
+    expect(chosen.ok).toBe(true);
+    expect(chosen.delegation!.provider).not.toBe('codex');
+    await broker.settle();
+
+    const writer = store.agent((await call('delegate', { task: 'write', write: true, provider: 'claude' })).delegation!.agentId!)!;
+    await broker.settle();
+    fs.writeFileSync(path.join(writer.worktreePath!, 'paused.txt'), 'x\n');
+    sh(writer.worktreePath!, 'add', '-A'); sh(writer.worktreePath!, 'commit', '-q', '-m', 'paused');
+    await call('report_result', { summary: 'done' }, workerCaller(writer.providerSessionId!, writer.provider));
+    const merge = await call('request_merge', { worker: writer.id });
+    expect(merge.ok).toBe(true);
+    expect(store.gate(merge.gate!.id)!.reviewProvider).not.toBe('codex');
+  });
+
+  it('commits an ad-hoc upgrade decision atomically', async () => {
+    await call('delegate', { task: 'inspect', provider: 'codex' });
+    const submitted = await call('submit_plan', { plan: 'formal work' });
+    const run = store.runs()[0];
+    const original = store.setRunKind.bind(store);
+    store.setRunKind = () => { throw new Error('injected crash'); };
+    await expect(broker.decideGate(submitted.gate!.id, true, null)).rejects.toThrow(/injected crash/);
+    expect(store.gate(submitted.gate!.id)!.status).toBe('pending');
+    expect(store.run(run.id)).toMatchObject({ kind: 'adhoc', upgradeStatus: 'pending', planStatus: 'pending' });
+    expect(store.events(run.id).some((event) => event.type === 'gate_decided' && event.data.gate === submitted.gate!.id)).toBe(false);
+    store.setRunKind = original;
+    await broker.decideGate(submitted.gate!.id, true, null); await broker.settle();
+    expect(store.run(run.id)).toMatchObject({ kind: 'planned', upgradeStatus: 'none', planStatus: 'approved' });
+  });
+
+  it('does not idle out an ad-hoc run while a delegation is still being created', async () => {
+    broker.setAdhocIdleMinutes(1);
+    const base = await call('delegate', { task: 'base', provider: 'codex' });
+    await broker.settle();
+    await call('end_agent', { worker: base.delegation!.agentId! });
+    await broker.settle();
+    const run = store.runs()[0];
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.adhocIdleSince).not.toBeNull();
+    store.createDelegationRequest('in-flight', run.id, run.leadAgentId, { task: 'creating worktree' }, 'spawning');
+    expect(store.run(run.id)!.adhocIdleSince).toBeNull();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)).toMatchObject({ status: 'active', adhocIdleSince: null });
+    store.updateDelegationRequest('in-flight', 'failed', { error: 'test' });
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.status).toBe('ended');
+  });
+
+  it('uses plan permission for read-only Claude helpers and rejects writable delegate in planned runs', async () => {
+    const delegated = await call('delegate', { task: 'inspect', provider: 'claude' });
+    expect(store.agent(delegated.delegation!.agentId!)!.permissionMode).toBe('plan');
+    await call('submit_plan', { plan: 'upgrade' });
+    const plan = store.gates(store.runs()[0].id).findLast((gate) => gate.kind === 'plan')!;
+    await broker.decideGate(plan.id, true, null); await broker.settle();
+    expect(store.runs()[0]).toMatchObject({ kind: 'planned', upgradeStatus: 'none', planStatus: 'approved' });
+    expect((await call('delegate', { task: 'write', write: true })).text).toMatch(/use spawn_agent/);
+  });
+
+  it('rolls a rejected in-place upgrade back to ad-hoc delegation', async () => {
+    await call('delegate', { task: 'inspect', provider: 'codex' });
+    const before = store.runs()[0], lead = store.agent(before.leadAgentId)!;
+    store.createDelegationRequest('upgrade-pending', before.id, lead.id, { task: 'later' }, 'budget_pending');
+    const budgetGate = store.addGate(before.id, 'budget', lead.id, null, 'old approval', null, [], null, null,
+      { delegationRequestId: 'upgrade-pending' });
+    store.updateDelegationRequest('upgrade-pending', 'budget_pending', { gateId: budgetGate });
+    store.grantBudgetSpawnOverride(before.id);
+    const submitted = await call('submit_plan', { plan: 'formal work' });
+    const run = store.runs()[0];
+    expect(store.run(run.id)).toMatchObject({ kind: 'adhoc', upgradeStatus: 'pending', planStatus: 'pending' });
+    expect(submitted.text).toContain(`Budget gate(s) #${budgetGate} expired because the ad-hoc run upgrade was submitted.`);
+    expect(store.gate(budgetGate)!.status).toBe('expired');
+    expect(store.delegationRequest('upgrade-pending')!.status).toBe('rejected');
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+    await broker.decideGate(submitted.gate!.id, false, 'not yet'); await broker.settle();
+    expect(store.run(run.id)).toMatchObject({ kind: 'adhoc', upgradeStatus: 'none', planStatus: 'none' });
+    expect((await call('delegate', { task: 'continue', provider: 'codex' })).ok).toBe(true);
+  });
+
+  it('opens an unreviewed ad-hoc merge gate and can atomically send it for review', async () => {
+    const delegated = await call('delegate', { task: 'write', write: true, provider: 'claude' });
+    const writer = store.agent(delegated.delegation!.agentId!)!;
+    fs.writeFileSync(path.join(writer.worktreePath!, 'adhoc.txt'), 'done\n');
+    sh(writer.worktreePath!, 'add', '-A'); sh(writer.worktreePath!, 'commit', '-q', '-m', 'adhoc');
+    await call('report_result', { summary: 'done' }, workerCaller(writer.providerSessionId!, writer.provider));
+    const requested = await call('request_merge', { worker: writer.id });
+    expect(requested.ok).toBe(true);
+    expect(store.gate(requested.gate!.id)).toMatchObject({ unreviewed: true, reviewProvider: 'codex', status: 'pending' });
+    broker.setProviderCaps({ claude: 0, codex: 0 });
+    await expect(broker.sendGateToReview(requested.gate!.id)).rejects.toThrow(/Cannot start review/);
+    expect(store.gate(requested.gate!.id)!.status).toBe('pending');
+    broker.setProviderCaps({});
+    const review = await broker.sendGateToReview(requested.gate!.id);
+    expect(review.gate.status).toBe('expired');
+    expect(review.text).toMatch(/Requested review round 1/);
+    expect(store.latestReview(writer.runId, writer.id)).toMatchObject({ status: 'running', provider: 'codex' });
+  });
+
+  it('recovers approved and interrupted delegation requests after restart', async () => {
+    await call('delegate', { task: 'base', provider: 'codex' });
+    const run = store.runs()[0], lead = store.agent(run.leadAgentId)!;
+    const args = { task: 'recover approved', role: 'helper', provider: 'claude', providerReason: 'explicit provider',
+      writable: false, notify: 'each', permissionMode: 'plan' };
+    store.createDelegationRequest('recover-approved', run.id, lead.id, args, 'budget_pending');
+    const gate = store.addGate(run.id, 'budget', lead.id, null, 'approve', null, [], null, null,
+      { delegationRequestId: 'recover-approved' });
+    store.updateDelegationRequest('recover-approved', 'budget_pending', { gateId: gate });
+    store.decideGate(gate, 'approved', null);
+    store.createDelegationRequest('recover-spawning', run.id, lead.id, { ...args, task: 'interrupted' }, 'spawning');
+    // An unrelated one-shot spawn approval must survive recovery of the bound delegation.
+    store.grantBudgetSpawnOverride(run.id);
+
+    broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock });
+    await broker.recover(); await broker.settle();
+    expect(store.delegationRequest('recover-approved')).toMatchObject({ status: 'spawned', agentId: expect.stringMatching(/^helper-/) });
+    expect(store.delegationRequest('recover-spawning')).toMatchObject({ status: 'failed', error: expect.stringMatching(/restarted/) });
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(true);
+  });
+
+  it('keeps notify:none results readable without preventing ad-hoc idle collection', async () => {
+    broker.setAdhocIdleMinutes(1);
+    const delegated = await call('delegate', { task: 'quiet', notify: 'none', provider: 'codex' });
+    const worker = store.agent(delegated.delegation!.agentId!)!;
+    await call('report_result', { summary: 'quiet result' }, workerCaller(worker.providerSessionId!, worker.provider));
+    const result = store.messages(worker.runId).find((message) => message.kind === 'result')!;
+    expect(result).toMatchObject({ state: 'queued', deliveryPolicy: 'none' });
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(worker.runId)!.status).toBe('ended');
+    expect(store.messages(worker.runId).find((message) => message.id === result.id)!.state).toBe('queued');
+    expect(store.events(worker.runId).filter((event) => event.type === 'run_ended')).toHaveLength(1);
+    expect(store.events(worker.runId).find((event) => event.type === 'run_ended')!.data.reason).toBe('adhoc_idle');
+  });
+
+  it('delivers urgent and each messages without streaming batch or none while workers are active', async () => {
+    const delegated = await call('delegate', { task: 'base', provider: 'codex' });
+    const worker = store.agent(delegated.delegation!.agentId!)!, run = store.run(worker.runId)!;
+    store.updateAgent(worker.id, { status: 'running' });
+    const batch = store.addMessage(run.id, worker.id, run.leadAgentId, 'result', 'batch', null, 'batch');
+    const each = store.addMessage(run.id, worker.id, run.leadAgentId, 'result', 'each', null, 'each');
+    const none = store.addMessage(run.id, worker.id, run.leadAgentId, 'result', 'none', null, 'none');
+    const urgent = store.addMessage(run.id, worker.id, run.leadAgentId, 'message', 'urgent');
+    await broker.tick(); await broker.settle();
+    const byId = new Map(store.messages(run.id).map((message) => [message.id, message]));
+    expect(byId.get(each)!.state).toBe('delivered');
+    expect(byId.get(urgent)!.state).toBe('delivered');
+    expect(byId.get(batch)!.state).toBe('queued');
+    expect(byId.get(none)!.state).toBe('queued');
+    expect(cc.calls.at(-1)!.message).toMatch(/each[\s\S]*urgent/);
+    expect(cc.calls.at(-1)!.message).not.toContain('batch');
+  });
+});
+
 describe('v0.4 result summaries and finished-agent hygiene', () => {
   it('filters finished agents by default, reports hidden counts, and can include them', async () => {
     const run = await startApprovedRun();
@@ -1426,6 +1642,30 @@ describe('crash recovery', () => {
     expect(sh(repo, 'worktree', 'list', '--porcelain')).toBe(before);
     expect(store.agents(store.runs()[0].id).filter((agent) => agent.role !== 'lead')).toEqual([]);
     expect(store.pendingOperations()).toEqual([]);
+  });
+
+  it('retains the spawn operation when persistence and worktree compensation both fail', async () => {
+    await startApprovedRun();
+    store.setOperationState = () => { throw new Error('injected operation state failure'); };
+    broker = new Broker({ store, cloudcli: cc, prompts: filePrompts(PROMPTS), now: () => clock,
+      git: { ...Git, discardWorktree: async () => { throw new Error('injected cleanup failure'); } } });
+    const result = await call('spawn_agent', { role: 'coder', task: 'preserve recovery intent' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/Could not persist the new coder worktree/);
+    expect(store.pendingOperations()).toHaveLength(1);
+    expect(store.pendingOperations()[0]).toMatchObject({ kind: 'spawn_worktree', state: 'pending' });
+  });
+
+  it('retains the spawn operation when the agent transaction and worktree compensation both fail', async () => {
+    await startApprovedRun();
+    store.createAgent = () => { throw new Error('injected createAgent failure'); };
+    broker = new Broker({ store, cloudcli: cc, prompts: filePrompts(PROMPTS), now: () => clock,
+      git: { ...Git, discardWorktree: async () => { throw new Error('injected cleanup failure'); } } });
+    const result = await call('spawn_agent', { role: 'coder', task: 'keep recovery intent' });
+    expect(result.ok).toBe(false);
+    expect(result.text).toMatch(/injected createAgent failure/);
+    expect(store.pendingOperations()).toHaveLength(1);
+    expect(store.pendingOperations()[0]).toMatchObject({ kind: 'spawn_worktree', state: 'created' });
   });
 
   it('compensates a persisted writable spawn that died after worktree creation but before its agent row', async () => {
@@ -3348,6 +3588,56 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     const blockedAgain = await call('spawn_agent', { role: 'planner', task: 'needs another approval', provider: 'claude' });
     expect(blockedAgain.gate?.kind).toBe('budget');
     expect(store.messages(run.id).filter((m) => /Token budget warning/.test(m.body))).toHaveLength(1);
+  });
+
+  it('spawns an over-budget delegation exactly once after approval', async () => {
+    cc.events.push([codexBudget(1, 0)]);
+    await call('delegate', { task: 'establish usage', provider: 'codex', request_id: 'budget-base' });
+    const run = store.runs()[0];
+    store.setRunQuotaPolicy(run.id, {}, null, 1);
+    const spawnGate = store.addGate(run.id, 'budget', run.leadAgentId, null, 'existing spawn approval');
+    const pending = await call('delegate', { task: 'approved helper', provider: 'claude', request_id: 'budget-delegate' });
+    expect(pending.delegation).toMatchObject({ requestId: 'budget-delegate', status: 'budget_pending' });
+    expect(store.gate(pending.gate!.id)!.delegationRequestId).toBe('budget-delegate');
+    expect(pending.gate!.id).not.toBe(spawnGate);
+    expect(store.gate(spawnGate)!.delegationRequestId).toBeNull();
+    const before = store.agents(run.id).length;
+    await broker.decideGate(pending.gate!.id, true, null); await broker.settle();
+    const request = store.delegationRequest('budget-delegate')!;
+    expect(request).toMatchObject({ status: 'spawned', agentId: expect.stringMatching(/^helper-/) });
+    expect(store.agents(run.id)).toHaveLength(before + 1);
+    expect(store.agent(request.agentId!)!.permissionMode).toBe('plan');
+    const retry = await call('delegate', { request_id: 'budget-delegate' });
+    expect(retry.delegation).toMatchObject({ status: 'spawned', agentId: request.agentId });
+    expect(store.agents(run.id)).toHaveLength(before + 1);
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+  });
+
+  it('opens exactly one bound budget gate for a first over-budget delegate and still lets the run idle out', async () => {
+    cc.events.push([codexBudget(1, 0)]);
+    const base = await call('delegate', { task: 'establish usage', provider: 'codex', request_id: 'gc-base' });
+    await broker.settle();
+    const run = store.runs()[0];
+    store.setRunQuotaPolicy(run.id, {}, null, 1);
+    const pendingBudget = () => store.gates(run.id).filter((gate) => gate.kind === 'budget' && gate.status === 'pending');
+    expect(pendingBudget()).toHaveLength(0);
+    const pending = await call('delegate', { task: 'over budget', provider: 'claude', request_id: 'gc-over' });
+    expect(pending.delegation).toMatchObject({ requestId: 'gc-over', status: 'budget_pending' });
+    expect(pendingBudget()).toHaveLength(1);
+    expect(pendingBudget()[0]).toMatchObject({ id: pending.gate!.id, delegationRequestId: 'gc-over' });
+    await broker.decideGate(pending.gate!.id, true, null); await broker.settle();
+    expect(pendingBudget()).toHaveLength(0);
+    expect(store.hasBudgetSpawnOverride(run.id)).toBe(false);
+    const helper = store.delegationRequest('gc-over')!.agentId!;
+    expect(helper).toMatch(/^helper-/);
+    for (const id of [base.delegation!.agentId!, helper]) expect((await call('end_agent', { worker: id })).ok).toBe(true);
+    await broker.settle();
+    broker.setAdhocIdleMinutes(1);
+    await broker.tick(); await broker.settle();
+    clock += 61_000;
+    await broker.tick(); await broker.settle();
+    expect(store.run(run.id)!.status).toBe('ended');
+    expect(store.events(run.id).find((event) => event.type === 'run_ended')!.data.reason).toBe('adhoc_idle');
   });
 
   it('keeps an approved override across failed spawn and handoff attempts', async () => {

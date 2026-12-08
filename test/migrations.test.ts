@@ -121,6 +121,7 @@ describe('versioned schema migrations', () => {
       'v13: provider quotas and run token budgets',
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
+      'v16: flexible delegation runs, agents, messages and requests',
     ]);
     old.close();
 
@@ -157,6 +158,7 @@ describe('versioned schema migrations', () => {
       'v13: provider quotas and run token budgets',
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
+      'v16: flexible delegation runs, agents, messages and requests',
     ]);
     old.close();
 
@@ -189,6 +191,7 @@ describe('versioned schema migrations', () => {
       'v13: provider quotas and run token budgets',
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
+      'v16: flexible delegation runs, agents, messages and requests',
     ]);
     old.close();
     const store = new Store(file);
@@ -214,7 +217,7 @@ describe('versioned schema migrations', () => {
     }
     old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 12');
     expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets', 'v14: run archive reports and phase chains',
-      'v15: per-worker provider configuration']);
+      'v15: per-worker provider configuration', 'v16: flexible delegation runs, agents, messages and requests']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
@@ -229,7 +232,8 @@ describe('versioned schema migrations', () => {
     old.exec('DROP INDEX runs_parent');
     for (const column of ['archived', 'archived_at', 'report', 'parent_run_id']) old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
     old.exec('PRAGMA user_version = 13');
-    expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains', 'v15: per-worker provider configuration']);
+    expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains', 'v15: per-worker provider configuration',
+      'v16: flexible delegation runs, agents, messages and requests']);
     old.close();
     const upgraded = new Store(file);
     upgraded.createRun('phase-1', 'lead-1', '/repo');
@@ -247,10 +251,38 @@ describe('versioned schema migrations', () => {
     const old = new DatabaseSync(file);
     for (const column of ['model', 'permission_mode', 'effort']) old.exec(`ALTER TABLE agents DROP COLUMN ${column}`);
     old.exec('PRAGMA user_version = 14');
-    expect(pendingMigrations(old)).toEqual(['v15: per-worker provider configuration']);
+    expect(pendingMigrations(old)).toEqual(['v15: per-worker provider configuration',
+      'v16: flexible delegation runs, agents, messages and requests']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.agent('lead')).toMatchObject({ model: null, permissionMode: null, effort: null });
+    upgraded.close();
+  });
+
+  it('upgrades v15 to v16 with flexible delegation defaults and writable backfill', () => {
+    const { file } = tempFile();
+    const current = new Store(file);
+    current.createRun('r', 'lead', '/repo');
+    current.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
+    current.createAgent({ id: 'planner', runId: 'r', role: 'planner', provider: 'claude', cwd: '/repo', status: 'idle' });
+    current.createAgent({ id: 'coder', runId: 'r', role: 'coder', provider: 'codex', cwd: '/tmp/coder', status: 'idle' });
+    current.close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE delegation_requests; DROP INDEX agents_reply_to');
+    for (const column of ['kind', 'upgrade_status', 'adhoc_idle_since']) old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
+    for (const column of ['writable', 'result_delivery_policy', 'reply_to_agent_id']) old.exec(`ALTER TABLE agents DROP COLUMN ${column}`);
+    old.exec('ALTER TABLE messages DROP COLUMN delivery_policy');
+    for (const column of ['unreviewed', 'lead_dirty', 'review_provider', 'delegation_request_id']) old.exec(`ALTER TABLE gates DROP COLUMN ${column}`);
+    old.exec('PRAGMA user_version = 15');
+    expect(pendingMigrations(old)).toEqual(['v16: flexible delegation runs, agents, messages and requests']);
+    old.close();
+    const upgraded = new Store(file);
+    expect(upgraded.run('r')).toMatchObject({ kind: 'planned', upgradeStatus: 'none', adhocIdleSince: null });
+    expect(upgraded.agent('lead')?.writable).toBe(false);
+    expect(upgraded.agent('planner')?.writable).toBe(false);
+    expect(upgraded.agent('coder')?.writable).toBe(true);
+    expect(upgraded.agent('coder')?.resultDeliveryPolicy).toBe('batch');
+    expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
     upgraded.close();
   });
 

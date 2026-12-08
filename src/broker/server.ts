@@ -96,6 +96,9 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     providerCaps: d.broker.providerCaps(),
     providersEnabled: d.broker.providersEnabled(),
     reviewExemptRoles: d.broker.reviewExemptRoles(),
+    adhocIdleMinutes: d.broker.adhocIdleMinutes(),
+    adhocBudgetTokens: d.broker.adhocBudgetTokens(),
+    delegateDefaultProvider: d.broker.delegateDefaultProvider(),
   });
 
   async function route(req: http.IncomingMessage, url: URL): Promise<unknown> {
@@ -176,6 +179,9 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
       if (body.providerCaps !== undefined) d.broker.setProviderCaps(body.providerCaps);
       if (body.providersEnabled !== undefined) d.broker.setProvidersEnabled(body.providersEnabled);
       if (body.reviewExemptRoles !== undefined) d.broker.setReviewExemptRoles(body.reviewExemptRoles);
+      if (body.adhocIdleMinutes !== undefined) d.broker.setAdhocIdleMinutes(body.adhocIdleMinutes);
+      if (body.adhocBudgetTokens !== undefined) d.broker.setAdhocBudgetTokens(body.adhocBudgetTokens);
+      if (body.delegateDefaultProvider !== undefined) d.broker.setDelegateDefaultProvider(body.delegateDefaultProvider);
       return config();
     }
     if (p === '/registration' && method === 'POST') {
@@ -187,6 +193,7 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     }
     let match: RegExpMatchArray | null;
     if ((match = p.match(/^\/gates\/(\d+)\/diff$/)) && method === 'GET') return d.broker.gateDiff(Number(match[1]));
+    if ((match = p.match(/^\/gates\/(\d+)\/review$/)) && method === 'POST') return d.broker.sendGateToReview(Number(match[1]));
     if ((match = p.match(/^\/gates\/(\d+)$/)) && method === 'POST') {
       const body = await readJson(req);
       return d.broker.decideGate(Number(match[1]), body.approve === true, typeof body.comment === 'string' && body.comment.trim() ? body.comment.trim() : null);

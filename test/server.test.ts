@@ -32,6 +32,7 @@ const fakeBroker = {
     if (id === 9) throw new ToolError('Gate #9 has no code snapshot.');
     return { gate: id, diff: 'diff --git a/a b/a', truncated: false };
   },
+  sendGateToReview: async (id: number) => ({ gate: { id, status: 'expired' }, text: `reviewing gate ${id}` }),
   userMessage: () => 'Waiting for a worker slot.',
   endAgent: async (id: string, removeWorktree: boolean) => `Ended ${id}; remove=${removeWorktree}.`,
   resumeWorker: (id: string, by: string) => {
@@ -176,6 +177,13 @@ describe('broker HTTP hardening and diagnostics', () => {
     expect(await request('GET', '/gates/9/diff', { headers })).toMatchObject({
       status: 400, body: { error: 'Gate #9 has no code snapshot.' },
     });
+  });
+
+  it('protects the ad-hoc merge-to-review action with tab authorization', async () => {
+    expect((await request('POST', '/gates/12/review', { body: '{}' })).status).toBe(401);
+    expect(await request('POST', '/gates/12/review', {
+      headers: { 'x-plugin-secret-apikey': 'tab-key' }, body: '{}',
+    })).toMatchObject({ status: 200, body: { gate: { id: 12, status: 'expired' }, text: 'reviewing gate 12' } });
   });
 
   it('returns 400 for malformed result agent-id escapes', async () => {

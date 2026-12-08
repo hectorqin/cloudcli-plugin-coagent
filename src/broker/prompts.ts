@@ -3,6 +3,7 @@ import path from 'node:path';
 
 export interface Prompts {
   lead(vars: Record<string, string>): string;
+  adhocLead?(vars: Record<string, string>): string;
   worker(role: string, vars: Record<string, string>): string;
 }
 
@@ -14,6 +15,7 @@ export function filePrompts(dir: string): Prompts {
   const read = (rel: string) => fs.readFileSync(path.join(dir, rel), 'utf8');
   return {
     lead: (vars) => render(read('lead.md'), vars),
+    adhocLead: (vars) => render(read('adhoc-lead.md'), vars),
     worker: (role, vars) => {
       let roleText: string;
       try { roleText = read(path.join('roles', `${role}.md`)); } catch { roleText = `You are a ${role}.`; }

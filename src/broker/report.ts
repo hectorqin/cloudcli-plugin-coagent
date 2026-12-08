@@ -45,12 +45,18 @@ export function generateRunReport(store: Store, runId: string): string {
   const followUps = reviews.flatMap((review) => review.status === 'blocked'
     ? review.findings.map((finding) => `${review.subjectWorker}: ${finding.fix}`) : []);
   const used = reliableTokenTotal(run.usage);
+  const unprocessed = workers.filter((worker) => worker.writable && worker.status !== 'merged' && worker.worktreePath)
+    .map((worker) => `${worker.id}: ${worker.worktreePath}${worker.status === 'ended' ? ' (abandoned; retained for cleanup)' : ''}`);
+  const endEvent = lifecycleEvents.findLast((event) => event.type === 'run_ended');
+  const endReason = typeof endEvent?.data.reason === 'string' ? endEvent.data.reason : run.endedAt ? 'ended' : 'Not ended';
   return `# CoAgent run ${run.id}
 
 ## Run
 
 - Created: ${run.createdAt}
 - Ended: ${run.endedAt ?? 'Not ended'}
+- Kind: ${run.kind ?? 'planned'}
+- End reason: ${endReason}
 - Parent run: ${run.parentRunId ?? 'None'}
 - Template: ${run.template ?? 'None'}
 - Merge strategy: ${run.mergeStrategy ?? 'local'}
@@ -62,7 +68,7 @@ export function generateRunReport(store: Store, runId: string): string {
 
 ## Plan
 
-${value(store.latestPlan(run.id))}
+${run.kind === 'adhoc' && !store.latestPlan(run.id) ? 'No plan (ad-hoc delegation)' : value(store.latestPlan(run.id))}
 
 ${workers.map((worker) => workerSection(worker, reviews, store)).join('\n') || '## Workers\n\nNone\n'}
 ## Lifecycle
@@ -72,6 +78,10 @@ ${lifecycleEvents.length ? lifecycleEvents.map(eventSummary).join('\n') : '- Non
 ## Merges
 
 ${mergeEvents.length ? mergeEvents.map(eventSummary).join('\n') : '- None'}
+
+## Unprocessed worktrees
+
+${unprocessed.length ? unprocessed.map((item) => `- ${item}`).join('\n') : '- None'}
 
 ## Budget, caps, pauses and handoffs
 

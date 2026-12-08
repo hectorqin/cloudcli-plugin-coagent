@@ -66,8 +66,8 @@ export class StateService {
       while (current?.parentRunId && guard++ < 100) { value++; current = byId.get(current.parentRunId); }
       return value;
     };
-    return runs.map(({ id, status, archived, createdAt, parentRunId, planStatus }) =>
-      ({ id, status, archived, createdAt, parentRunId, planStatus, phase: phase(id) }));
+    return runs.map(({ id, status, archived, createdAt, parentRunId, planStatus, kind, upgradeStatus }) =>
+      ({ id, status, archived, createdAt, parentRunId, planStatus, kind, upgradeStatus, phase: phase(id) }));
   }
 
   detail(runId: string, beforeEvent: number | null = null, beforeMessage: number | null = null,

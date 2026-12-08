@@ -64,6 +64,7 @@ export class Broker {
       runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
       slotWait: (a) => this.slotWait(a), autoHandoffDue: () => this.autoHandoffDue(),
       providerTurnCapError: (run, provider, except) => this.providerTurnCapError(run, provider, except),
+      tickAdhoc: () => this.lifecycleService.tickAdhoc(this.adhocIdleMinutes()),
     });
     this.reviewService = new ReviewService({
       ...base,
@@ -73,7 +74,8 @@ export class Broker {
     });
     this.mergeService = new MergeService({
       ...base, kick: () => this.kick(), runOpen: (id) => this.runOpen(id),
-      workerInFlight: (id) => this.workerInFlight(id)
+      workerInFlight: (id) => this.workerInFlight(id), spawnDelegation: (id) => this.toolRouter.spawnDelegation(id),
+      requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
     });
     this.lifecycleService = new LifecycleService({
       ...base,
@@ -105,7 +107,9 @@ export class Broker {
       handoffAgent: (run, lead, worker, provider, note, automatic, config) =>
         this.handoffAgent(run, lead, worker, provider, note, automatic, config),
       budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
+      budgetSpawnBlocked: (run) => this.budgetSpawnBlocked(run),
       providerCapError: (run, provider) => this.providerCapError(run, provider),
+      providerUnavailableUntil: (provider) => this.providerUnavailableUntil(provider),
       consumeBudgetSpawnAuthorization: (run) => this.consumeBudgetSpawnAuthorization(run),
       checkBudgetWarning: (run) => this.checkBudgetWarning(run),
       holdLease: (id) => this.holdLease(id), kick: () => this.kick(),
@@ -113,6 +117,7 @@ export class Broker {
       requestReview: (run, lead, worker, focus, provider, auto) => this.requestReview(run, lead, worker, focus, provider, auto),
       reviewExemptForAgent: (lead, worker) => this.reviewExemptForAgent(lead, worker),
       reviewExemptForFiles: (role, files) => this.reviewExemptForFiles(role, files), roleProviders: () => this.roleProviders(),
+      delegateDefaultProvider: () => this.delegateDefaultProvider(), adhocBudgetTokens: () => this.adhocBudgetTokens(),
       runOpen: (id) => this.runOpen(id), slotHolders: (id, except) => this.slotHolders(id, except),
       uniqueId: (prefix, taken) => this.uniqueId(prefix, taken),
       waitForAgents: (run, lead, args) => this.waitForAgents(run, lead, args),
@@ -147,6 +152,7 @@ export class Broker {
   private autoEndReportedReadOnly(...args: Parameters<ReviewService['autoEndReportedReadOnly']>): ReturnType<ReviewService['autoEndReportedReadOnly']> { return this.reviewService.autoEndReportedReadOnly(...args); }
   decideGate(...args: Parameters<MergeService['decideGate']>): ReturnType<MergeService['decideGate']> { return this.mergeService.decideGate(...args); }
   gateDiff(...args: Parameters<MergeService['gateDiff']>): ReturnType<MergeService['gateDiff']> { return this.mergeService.gateDiff(...args); }
+  sendGateToReview(...args: Parameters<MergeService['sendGateToReview']>): ReturnType<MergeService['sendGateToReview']> { return this.mergeService.sendGateToReview(...args); }
   prStatus(...args: Parameters<MergeService['prStatus']>): ReturnType<MergeService['prStatus']> { return this.mergeService.prStatus(...args); }
   private withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T> { return this.mergeService.withLeadRepo(lead, fn); }
   deleteMergedBranches(...args: Parameters<MergeService['deleteMergedBranches']>): ReturnType<MergeService['deleteMergedBranches']> { return this.mergeService.deleteMergedBranches(...args); }
@@ -177,7 +183,21 @@ export class Broker {
   private stillWorking(...args: Parameters<LifecycleService['stillWorking']>): ReturnType<LifecycleService['stillWorking']> { return this.lifecycleService.stillWorking(...args); }
   private endedRunAnswer(...args: Parameters<LifecycleService['endedRunAnswer']>): ReturnType<LifecycleService['endedRunAnswer']> { return this.lifecycleService.endedRunAnswer(...args); }
   recordWorkspaceEvent(...args: Parameters<LifecycleService['recordWorkspaceEvent']>): ReturnType<LifecycleService['recordWorkspaceEvent']> { return this.lifecycleService.recordWorkspaceEvent(...args); }
-  recover(...args: Parameters<TurnService['recover']>): ReturnType<TurnService['recover']> { return this.turnService.recover(...args); }
+  async recover(...args: Parameters<TurnService['recover']>): ReturnType<TurnService['recover']> {
+    const result = await this.turnService.recover(...args);
+    for (const request of this.d.store.delegationRequestsForRecovery()) {
+      if (request.status === 'budget_pending' && request.gateStatus === 'approved') {
+        await this.toolRouter.spawnDelegation(request.requestId);
+        continue;
+      }
+      if ((request.status === 'spawning' || request.status === 'created') && !request.agentId) {
+        this.d.store.updateDelegationRequest(request.requestId, 'failed', { error: 'broker restarted while delegation was spawning' });
+        this.d.store.addMessage(request.runId, null, request.leadAgentId, 'system',
+          `Delegation ${request.requestId} failed because the broker restarted while it was spawning; retry with a new request_id.`);
+      }
+    }
+    return result;
+  }
   private checkDetached(...args: Parameters<TurnService['checkDetached']>): ReturnType<TurnService['checkDetached']> { return this.turnService.checkDetached(...args); }
   private parentSessionFor(...args: Parameters<TurnService['parentSessionFor']>): ReturnType<TurnService['parentSessionFor']> { return this.turnService.parentSessionFor(...args); }
   private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
@@ -233,6 +253,30 @@ export class Broker {
       if (!SUPPORTED_PROVIDERS.includes(p as Provider)) fail(`unsupported provider "${p}" for role "${role}"`);
     }
     this.d.store.setJson('roleProviders', map);
+  }
+  adhocIdleMinutes(): number {
+    const value = this.d.store.getJson<unknown>('adhocIdleMinutes', 120);
+    return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : 120;
+  }
+  setAdhocIdleMinutes(value: unknown) {
+    if (typeof value !== 'number' || !Number.isInteger(value) || value <= 0) fail('adhocIdleMinutes must be a positive integer');
+    this.d.store.setJson('adhocIdleMinutes', value);
+  }
+  adhocBudgetTokens(): number | null {
+    const value = this.d.store.getJson<unknown>('adhocBudgetTokens', null);
+    return value === null || (typeof value === 'number' && Number.isInteger(value) && value > 0) ? value : null;
+  }
+  setAdhocBudgetTokens(value: unknown) {
+    if (value !== null && (typeof value !== 'number' || !Number.isInteger(value) || value <= 0)) fail('adhocBudgetTokens must be a positive integer or null');
+    this.d.store.setJson('adhocBudgetTokens', value);
+  }
+  delegateDefaultProvider(): Provider | null {
+    const value = this.d.store.getJson<unknown>('delegateDefaultProvider', null);
+    return value === null || SUPPORTED_PROVIDERS.includes(value as Provider) ? value as Provider | null : null;
+  }
+  setDelegateDefaultProvider(value: unknown) {
+    if (value !== null && !SUPPORTED_PROVIDERS.includes(value as Provider)) fail(`delegateDefaultProvider must be null or ${providerSlashList()}`);
+    this.d.store.setJson('delegateDefaultProvider', value);
   }
   /** Wait before auto-resuming a worker paused by a quota error whose text gives no reset time. */
   quotaBackoffMinutes(): number {
@@ -317,19 +361,24 @@ export class Broker {
       'turns working');
   }
   private budgetSpawnGate(runId: string, leadId: string): Omit<ToolResponse, 'ok'> | null {
-    const run = this.d.store.run(runId)!;
-    const used = reliableTokenTotal(run.usage);
-    if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded') return null;
-    if (this.d.store.hasBudgetSpawnOverride(runId)) return null;
-    let gate = this.d.store.pendingGate(runId, 'budget', null);
+    const blocked = this.budgetSpawnBlocked(runId);
+    if (!blocked) return null;
+    const { used, limit } = blocked;
+    let gate = this.d.store.pendingUnboundBudgetGate(runId);
     if (!gate) {
-      const payload = `Budget exceeded (${used}/${run.budgetTokens}). Allow this spawn?`;
+      const payload = `Budget exceeded (${used}/${limit}). Allow this spawn?`;
       const id = this.d.store.addGate(runId, 'budget', leadId, null, payload);
-      this.d.store.addEvent(runId, leadId, 'gate_opened', { gate: id, kind: 'budget', used, limit: run.budgetTokens });
+      this.d.store.addEvent(runId, leadId, 'gate_opened', { gate: id, kind: 'budget', used, limit });
       gate = this.d.store.gate(id)!;
     }
-    return { text: `Budget exceeded (${used}/${run.budgetTokens}). Spawn requires user approval (gate #${gate.id}).`,
+    return { text: `Budget exceeded (${used}/${limit}). Spawn requires user approval (gate #${gate.id}).`,
       gate: { id: gate.id, kind: 'budget', title: 'Allow one spawn over budget?', body: gate.payload } };
+  }
+  private budgetSpawnBlocked(runId: string): { used: number; limit: number } | null {
+    const run = this.d.store.run(runId)!;
+    const used = reliableTokenTotal(run.usage);
+    if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded' || this.d.store.hasBudgetSpawnOverride(runId)) return null;
+    return { used: used ?? 0, limit: run.budgetTokens! };
   }
   /** Called inside the create-agent transaction, so any later failure rolls the one-shot approval back. */
   private consumeBudgetSpawnAuthorization(runId: string) {
@@ -358,18 +407,23 @@ export class Broker {
   state(...args: Parameters<StateService['state']>): ReturnType<StateService['state']> {
     const state = this.stateService.state(...args);
     state.setup.providersEnabled = this.providersEnabled();
+    state.setup.adhocIdleMinutes = this.adhocIdleMinutes();
+    state.setup.adhocBudgetTokens = this.adhocBudgetTokens();
+    state.setup.delegateDefaultProvider = this.delegateDefaultProvider();
     const globalCaps = this.providerCaps();
     const effective = <T extends RunDTO>(run: T): T => ({ ...run,
       providerCaps: { ...globalCaps, ...(run.providerCaps ?? {}) } });
     state.runs = state.runs.map(effective);
     if (state.current) state.current.run = effective(state.current.run);
-    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}.${JSON.stringify(this.providersEnabled())}`;
+    if (state.revision) state.revision = `${state.revision}.${JSON.stringify(globalCaps)}.${JSON.stringify(this.providersEnabled())}`
+      + `.${this.adhocIdleMinutes()}.${String(this.adhocBudgetTokens())}.${String(this.delegateDefaultProvider())}`;
     return state;
   }
   stateVersion(...args: Parameters<StateService['stateVersion']>): ReturnType<StateService['stateVersion']> {
     const version = this.stateService.stateVersion(...args);
     return version.revision ? { ...version,
-      revision: `${version.revision}.${JSON.stringify(this.providerCaps())}.${JSON.stringify(this.providersEnabled())}` } : version;
+      revision: `${version.revision}.${JSON.stringify(this.providerCaps())}.${JSON.stringify(this.providersEnabled())}`
+        + `.${this.adhocIdleMinutes()}.${String(this.adhocBudgetTokens())}.${String(this.delegateDefaultProvider())}` } : version;
   }
   detail(...args: Parameters<StateService['detail']>): ReturnType<StateService['detail']> { return this.stateService.detail(...args); }
 }

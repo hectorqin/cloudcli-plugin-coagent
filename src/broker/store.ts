@@ -5,6 +5,7 @@ import type {
   AgentDTO, AgentStatus, DeliveryState, EventDTO, EventType, GateDTO, GateKind, GateStatus, MergeSnapshot,
   AgentUsageDTO, MergeSnapshotData, MessageDTO, PlanStatus, Provider, RunDTO, RunUsageDTO, TurnOutcome,
   ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO, PermissionMode,
+  RunKind, UpgradeStatus, ResultDeliveryPolicy, DelegationRequestDTO, DelegationRequestStatus,
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
@@ -265,6 +266,41 @@ const AGENT_CONFIG_FRAGMENT: SchemaFragment = {
   table: 'agents', columns: { model: 'TEXT', permission_mode: 'TEXT', effort: 'TEXT' },
 };
 
+const FLEXIBLE_DELEGATION_FRAGMENT: SchemaFragment = {
+  table: 'runs',
+  columns: {
+    kind: "TEXT NOT NULL DEFAULT 'planned'", upgrade_status: "TEXT NOT NULL DEFAULT 'none'", adhoc_idle_since: 'INTEGER',
+  },
+};
+const FLEXIBLE_AGENT_FRAGMENT: SchemaFragment = {
+  table: 'agents',
+  columns: {
+    writable: 'INTEGER NOT NULL DEFAULT 0', result_delivery_policy: "TEXT NOT NULL DEFAULT 'batch'", reply_to_agent_id: 'TEXT',
+  },
+  backfill: {
+    writable: "UPDATE agents SET writable=CASE WHEN role='lead' OR role IN ('helper','planner','reviewer') THEN 0 ELSE 1 END",
+  },
+  indexes: { agents_reply_to: 'CREATE INDEX IF NOT EXISTS agents_reply_to ON agents(reply_to_agent_id)' },
+};
+const FLEXIBLE_MESSAGE_FRAGMENT: SchemaFragment = { table: 'messages', columns: { delivery_policy: 'TEXT' } };
+const FLEXIBLE_GATE_FRAGMENT: SchemaFragment = { table: 'gates', columns: {
+  unreviewed: 'INTEGER', lead_dirty: 'INTEGER', review_provider: 'TEXT', delegation_request_id: 'TEXT',
+} };
+const DELEGATION_REQUESTS_FRAGMENT: SchemaFragment = {
+  table: 'delegation_requests',
+  create: `CREATE TABLE IF NOT EXISTS delegation_requests (
+    request_id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES runs(id), lead_agent_id TEXT NOT NULL,
+    args_json TEXT NOT NULL, status TEXT NOT NULL, gate_id INTEGER, agent_id TEXT, error TEXT,
+    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+  )`,
+  columns: { request_id: 'TEXT', run_id: 'TEXT', lead_agent_id: 'TEXT', args_json: 'TEXT', status: 'TEXT',
+    gate_id: 'INTEGER', agent_id: 'TEXT', error: 'TEXT', created_at: 'TEXT', updated_at: 'TEXT' },
+  indexes: {
+    delegation_requests_run: 'CREATE INDEX IF NOT EXISTS delegation_requests_run ON delegation_requests(run_id, created_at)',
+    delegation_requests_gate: 'CREATE INDEX IF NOT EXISTS delegation_requests_gate ON delegation_requests(gate_id)',
+  },
+};
+
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
   indexes: {
@@ -397,6 +433,8 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(13, 'provider quotas and run token budgets', [QUOTA_BUDGET_FRAGMENT, PAUSED_AT_FRAGMENT], 'runs'),
   fragmentStep(14, 'run archive reports and phase chains', [RUN_ARCHIVE_FRAGMENT], 'runs'),
   fragmentStep(15, 'per-worker provider configuration', [AGENT_CONFIG_FRAGMENT], 'agents'),
+  fragmentStep(16, 'flexible delegation runs, agents, messages and requests', [FLEXIBLE_DELEGATION_FRAGMENT,
+    FLEXIBLE_AGENT_FRAGMENT, FLEXIBLE_MESSAGE_FRAGMENT, FLEXIBLE_GATE_FRAGMENT, DELEGATION_REQUESTS_FRAGMENT], 'delegation_requests'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -499,6 +537,9 @@ export interface NewAgent {
   model?: string | null;
   permissionMode?: PermissionMode | null;
   effort?: string | null;
+  writable?: boolean;
+  resultDeliveryPolicy?: ResultDeliveryPolicy;
+  replyToAgentId?: string | null;
 }
 
 /** Single source of truth for coagent state. Synchronous (node:sqlite), safe because the broker is one process. */
@@ -606,13 +647,15 @@ export class Store {
     const expected: Record<string, string[]> = {
       runs: ['id', 'lead_agent_id', 'project_path', 'status', 'plan_status', 'created_at', 'ended_at', 'ending_at', 'merge_strategy',
         'template', 'provider_caps', 'auto_handoff_after_minutes', 'budget_tokens', 'budget_warned', 'budget_spawn_overrides',
-        'archived', 'archived_at', 'report', 'parent_run_id'],
+        'archived', 'archived_at', 'report', 'parent_run_id', 'kind', 'upgrade_status', 'adhoc_idle_since'],
       agents: ['id', 'run_id', 'role', 'provider', 'status', 'created_at', 'resume_at', 'pause_reason', 'pause_nudge',
-        'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at', 'model', 'permission_mode', 'effort'],
+        'result_details', 'result_files', 'result_verification', 'result_open_issues', 'paused_at', 'model', 'permission_mode', 'effort',
+        'writable', 'result_delivery_policy', 'reply_to_agent_id'],
       messages: ['id', 'run_id', 'to_agent', 'kind', 'body', 'created_at', 'delivered_at', 'gate_id',
-        'delivery_state', 'attempts', 'lease_until'],
+        'delivery_state', 'attempts', 'lease_until', 'delivery_policy'],
       gates: ['id', 'run_id', 'kind', 'status', 'created_at', 'worker_head', 'lead_head', 'merge_base',
-        'diff_stat', 'name_status', 'snapshot_files', 'unified_diff', 'diff_truncated', 'review_rounds', 'skip_review_reason', 'merge_strategy'],
+        'diff_stat', 'name_status', 'snapshot_files', 'unified_diff', 'diff_truncated', 'review_rounds', 'skip_review_reason', 'merge_strategy',
+        'unreviewed', 'lead_dirty', 'review_provider', 'delegation_request_id'],
       events: ['id', 'run_id', 'type', 'data', 'created_at'],
       turns: ['id', ...Object.keys(TURN_COLUMNS)],
       reviews: ['id', 'run_id', 'subject_worker', 'round', 'reviewer_agent', 'provider', 'status', 'verdict',
@@ -620,6 +663,7 @@ export class Store {
       broker_lease: ['singleton', 'owner', 'pid', 'heartbeat_at', 'expires_at'],
       operations: ['id', 'kind', 'state', 'payload', 'created_at', 'updated_at'],
       pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at'],
+      delegation_requests: ['request_id', 'run_id', 'lead_agent_id', 'args_json', 'status', 'gate_id', 'agent_id', 'error', 'created_at', 'updated_at'],
       kv: ['k', 'v'],
     };
     const missingColumns: Record<string, string[]> = {};
@@ -721,9 +765,10 @@ export class Store {
   completeOperation(id: string) { this.transaction(() => { this.db.prepare('DELETE FROM operations WHERE id=?').run(id); }); }
 
   // ── runs ──────────────────────────────────────────────────────────
-  createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local', parentRunId: string | null = null) {
-    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, merge_strategy, parent_run_id, created_at) VALUES (?,?,?,?,?,?)')
-      .run(id, leadAgentId, projectPath, mergeStrategy, parentRunId, this.ts());
+  createRun(id: string, leadAgentId: string, projectPath: string, mergeStrategy: MergeStrategyName = 'local', parentRunId: string | null = null,
+    kind: RunKind = 'planned') {
+    this.db.prepare('INSERT INTO runs (id, lead_agent_id, project_path, merge_strategy, parent_run_id, kind, created_at) VALUES (?,?,?,?,?,?,?)')
+      .run(id, leadAgentId, projectPath, mergeStrategy, parentRunId, kind, this.ts());
   }
   run(id: string): RunDTO | null {
     const r = this.db.prepare(`SELECT r.*, ${WARNED_PROVIDERS_SQL} FROM runs r WHERE r.id = ?`).get(id) as Row | undefined;
@@ -744,13 +789,14 @@ export class Store {
     return this.runs(limit, includeArchived).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
   }
   /** Every run led by one CloudCLI app session, including archived runs, newest first. */
-  runsLedByAppSession(appSessionId: string): Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus'>[] {
-    return (this.db.prepare(`SELECT r.id,r.status,r.archived,r.created_at,r.parent_run_id,r.plan_status
+  runsLedByAppSession(appSessionId: string): Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus' | 'kind' | 'upgradeStatus'>[] {
+    return (this.db.prepare(`SELECT r.id,r.status,r.archived,r.created_at,r.parent_run_id,r.plan_status,r.kind,r.upgrade_status
       FROM runs r JOIN agents a ON a.id=r.lead_agent_id
       WHERE a.app_session_id=? ORDER BY r.created_at DESC, r.rowid DESC`).all(appSessionId) as Row[])
       .map((row) => ({
         id: String(row.id), status: String(row.status) as RunDTO['status'], archived: Number(row.archived ?? 0) === 1,
         createdAt: String(row.created_at), parentRunId: s(row.parent_run_id), planStatus: String(row.plan_status) as PlanStatus,
+        kind: String(row.kind) as RunKind, upgradeStatus: String(row.upgrade_status) as UpgradeStatus,
       }));
   }
   runCount(includeArchived = true): number { return Number((this.db.prepare(`SELECT COUNT(*) AS n FROM runs${includeArchived ? '' : ' WHERE archived=0'}`).get() as Row).n); }
@@ -770,6 +816,15 @@ export class Store {
   setPlanStatus(runId: string, st: PlanStatus) {
     this.db.prepare('UPDATE runs SET plan_status = ? WHERE id = ?').run(st, runId);
   }
+  setRunKind(runId: string, kind: RunKind, upgradeStatus: UpgradeStatus = 'none') {
+    this.db.prepare('UPDATE runs SET kind=?, upgrade_status=? WHERE id=?').run(kind, upgradeStatus, runId);
+  }
+  setUpgradeStatus(runId: string, status: UpgradeStatus) {
+    this.db.prepare('UPDATE runs SET upgrade_status=? WHERE id=?').run(status, runId);
+  }
+  setAdhocIdleSince(runId: string, value: number | null) {
+    this.db.prepare('UPDATE runs SET adhoc_idle_since=? WHERE id=?').run(value, runId);
+  }
   setMergeStrategy(runId: string, strategy: MergeStrategyName) {
     this.db.prepare('UPDATE runs SET merge_strategy = ? WHERE id = ?').run(strategy, runId);
   }
@@ -784,14 +839,26 @@ export class Store {
         budget_spawn_overrides=CASE WHEN ? THEN 0 ELSE budget_spawn_overrides END WHERE id=?`)
         .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, Number(changed), Number(changed), runId);
       if (!changed) return [];
-      const ids = (this.db.prepare("SELECT id FROM gates WHERE run_id=? AND kind='budget' AND status='pending'")
-        .all(runId) as Row[]).map((row) => Number(row.id));
-      const expire = this.db.prepare("UPDATE gates SET status='expired', comment='budget changed', decided_at=? WHERE id=? AND status='pending'");
-      for (const id of ids) {
-        expire.run(this.ts(), id);
-        this.addEvent(runId, eventAgentId, 'gate_decided', { gate: id, kind: 'budget', status: 'expired', reason: 'budget changed' });
+      return this.clearBudgetSpawnAuthorizations(runId, eventAgentId, 'budget changed');
+    });
+  }
+  clearBudgetSpawnAuthorizations(runId: string, eventAgentId: string | null, reason: string): number[] {
+    return this.transaction(() => {
+      this.db.prepare('UPDATE runs SET budget_spawn_overrides=0 WHERE id=?').run(runId);
+      const rows = this.db.prepare(`SELECT g.id,g.delegation_request_id,r.lead_agent_id FROM gates g JOIN runs r ON r.id=g.run_id
+        WHERE g.run_id=? AND g.kind='budget' AND g.status='pending'`).all(runId) as Row[];
+      const expire = this.db.prepare("UPDATE gates SET status='expired', comment=?, decided_at=? WHERE id=? AND status='pending'");
+      for (const row of rows) {
+        const id = Number(row.id);
+        if (!Number(expire.run(reason, this.ts(), id).changes)) continue;
+        const requestId = s(row.delegation_request_id);
+        if (requestId) {
+          this.updateDelegationRequest(requestId, 'rejected', { error: reason });
+          this.addMessage(runId, null, String(row.lead_agent_id), 'system', `Delegation ${requestId} was cancelled because ${reason}.`);
+        }
+        this.addEvent(runId, eventAgentId, 'gate_decided', { gate: id, kind: 'budget', status: 'expired', reason });
       }
-      return ids;
+      return rows.map((row) => Number(row.id));
     });
   }
   markBudgetWarned(runId: string): boolean {
@@ -867,10 +934,12 @@ export class Store {
   // ── agents ────────────────────────────────────────────────────────
   createAgent(a: NewAgent) {
     this.db.prepare(`INSERT INTO agents (id, run_id, role, provider, provider_session_id, app_session_id, cwd, branch,
-      worktree_path, status, task, model, permission_mode, effort, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      worktree_path, status, task, model, permission_mode, effort, writable, result_delivery_policy, reply_to_agent_id, created_at)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       a.id, a.runId, a.role, a.provider, a.providerSessionId ?? null, a.appSessionId ?? null, a.cwd,
       a.branch ?? null, a.worktreePath ?? null, a.status, a.task ?? null, a.model ?? null, a.permissionMode ?? null,
-      a.effort ?? null, this.ts());
+      a.effort ?? null, Number(a.writable ?? !['lead', 'helper', 'planner', 'reviewer'].includes(a.role)),
+      a.resultDeliveryPolicy ?? 'batch', a.replyToAgentId ?? null, this.ts());
   }
   agent(id: string): AgentDTO | null {
     const r = this.db.prepare('SELECT * FROM agents WHERE id = ?').get(id) as Row | undefined;
@@ -885,7 +954,8 @@ export class Store {
   }
   agentByProviderSession(provider: Provider, providerSessionId: string): AgentDTO | null {
     const r = this.db.prepare(`SELECT a.* FROM agents a JOIN runs r ON r.id = a.run_id
-      WHERE a.provider = ? AND a.provider_session_id = ? AND r.status = 'active'`).get(provider, providerSessionId) as Row | undefined;
+      WHERE a.provider = ? AND a.provider_session_id = ? AND r.status = 'active' AND r.ending_at IS NULL
+      ORDER BY r.created_at DESC, r.rowid DESC LIMIT 1`).get(provider, providerSessionId) as Row | undefined;
     return r ? this.toAgent(r) : null;
   }
   agentByAppSession(appSessionId: string): AgentDTO | null {
@@ -961,9 +1031,10 @@ export class Store {
   }
 
   // ── messages ──────────────────────────────────────────────────────
-  addMessage(runId: string, from: string | null, to: string, kind: MessageDTO['kind'], body: string, gateId: number | null = null): number {
-    const r = this.db.prepare('INSERT INTO messages (run_id, from_agent, to_agent, kind, body, created_at, gate_id) VALUES (?,?,?,?,?,?,?)')
-      .run(runId, from, to, kind, body, this.ts(), gateId);
+  addMessage(runId: string, from: string | null, to: string, kind: MessageDTO['kind'], body: string, gateId: number | null = null,
+    deliveryPolicy: ResultDeliveryPolicy | null = null): number {
+    const r = this.db.prepare('INSERT INTO messages (run_id, from_agent, to_agent, kind, body, created_at, gate_id, delivery_policy) VALUES (?,?,?,?,?,?,?,?)')
+      .run(runId, from, to, kind, body, this.ts(), gateId, deliveryPolicy);
     return Number(r.lastInsertRowid);
   }
   lastGateMessage(gateId: number): MessageDTO | null {
@@ -1025,15 +1096,24 @@ export class Store {
       ORDER BY id`).all(now) as Row[]).map(toMessage);
   }
   /** queued → cancelled for every message still waiting for an agent that will never take a turn again. */
-  cancelQueued(agentId: string): number {
-    return Number(this.db.prepare("UPDATE messages SET delivery_state = 'cancelled' WHERE to_agent = ? AND delivery_state = 'queued'")
-      .run(agentId).changes);
+  cancelQueued(agentId: string, preserveSilentResults = false): number {
+    return Number(this.db.prepare(`UPDATE messages SET delivery_state = 'cancelled' WHERE to_agent = ? AND delivery_state = 'queued'
+      ${preserveSilentResults ? "AND NOT (kind='result' AND delivery_policy='none')" : ''}`).run(agentId).changes);
   }
   /** Messages waiting for or carried by a turn (they need a worker slot). */
   pendingCount(agentId: string): number {
     const r = this.db.prepare("SELECT COUNT(*) AS n FROM messages WHERE to_agent = ? AND delivery_state IN ('queued', 'dispatching')")
       .get(agentId) as Row;
     return Number(r.n);
+  }
+  /** Delegations that may still create a worker (an ad-hoc run must not idle out underneath them). */
+  runHasOpenDelegations(runId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM delegation_requests WHERE run_id=?
+      AND status IN ('created','budget_pending','spawning') LIMIT 1`).get(runId);
+  }
+  runHasPendingMessages(runId: string): boolean {
+    return !!this.db.prepare(`SELECT 1 FROM messages WHERE run_id=? AND delivery_state IN ('queued','dispatching')
+      AND NOT (kind='result' AND delivery_policy='none' AND delivery_state='queued') LIMIT 1`).get(runId);
   }
   /** Whether a turn was ever started to deliver something to this agent. */
   everDispatched(agentId: string): boolean {
@@ -1065,16 +1145,18 @@ export class Store {
   // ── gates ─────────────────────────────────────────────────────────
   addGate(runId: string, kind: GateKind, requestedBy: string, subjectAgent: string | null, payload: string,
     snapshot: MergeSnapshotData | null = null, reviews: ReviewDTO[] = [], skipReviewReason: string | null = null,
-    mergeStrategy: MergeStrategyName | null = null): number {
+    mergeStrategy: MergeStrategyName | null = null, metadata: { unreviewed?: boolean; leadDirty?: boolean;
+      reviewProvider?: Provider | null; delegationRequestId?: string | null } = {}): number {
     const r = this.db.prepare(`INSERT INTO gates (run_id, kind, requested_by, subject_agent, payload, created_at,
       worker_head, lead_head, merge_base, diff_stat, name_status, snapshot_files, unified_diff, diff_truncated,
-      review_rounds, skip_review_reason, merge_strategy)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      review_rounds, skip_review_reason, merge_strategy, unreviewed, lead_dirty, review_provider, delegation_request_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       runId, kind, requestedBy, subjectAgent, payload, this.ts(), snapshot?.workerHead ?? null, snapshot?.leadHead ?? null,
       snapshot?.mergeBase ?? null, snapshot?.stat ?? null, snapshot?.nameStatus ?? null,
       snapshot ? JSON.stringify({ files: snapshot.files, baseBranch: snapshot.baseBranch }) : null,
       snapshot?.diff ?? null, snapshot ? Number(snapshot.diffTruncated) : null,
-      JSON.stringify(reviews), skipReviewReason, mergeStrategy);
+      JSON.stringify(reviews), skipReviewReason, mergeStrategy, metadata.unreviewed == null ? null : Number(metadata.unreviewed),
+      metadata.leadDirty == null ? null : Number(metadata.leadDirty), metadata.reviewProvider ?? null, metadata.delegationRequestId ?? null);
     return Number(r.lastInsertRowid);
   }
   pullRequest(workerId: string): PullRequestDTO | null {
@@ -1150,6 +1232,12 @@ export class Store {
       .get(runId, runId, runId, runId, runId, runId, runId, runId, runId, runId) as Row;
     const parts = (this.db.prepare(`SELECT id || ':' || status || ':' || COALESCE(resume_at,'') AS value
       FROM agents WHERE run_id = ? ORDER BY id`).all(runId) as Row[]).map((r) => String(r.value));
+    const runState = this.db.prepare("SELECT kind || ':' || upgrade_status || ':' || COALESCE(adhoc_idle_since,'') AS value FROM runs WHERE id=?")
+      .get(runId) as Row | undefined;
+    const delegationState = this.db.prepare(`SELECT COUNT(*) || ':' || COALESCE(MAX(updated_at),'') || ':' ||
+      COALESCE(GROUP_CONCAT(request_id || ':' || status || ':' || COALESCE(agent_id,'')), '') AS value
+      FROM delegation_requests WHERE run_id=?`).get(runId) as Row;
+    parts.push(String(runState?.value ?? ''), String(delegationState.value));
     parts.push(String(ids.turn_state), String(ids.message_state), String(ids.gate_state), String(ids.review_state), String(ids.pr_state));
     // Open-turn duration is derived from the clock rather than a stored column, so let it tick once per second.
     if (Number(ids.open_turns) > 0) parts.push(`clock:${Math.floor(this.now().getTime() / 1000)}`);
@@ -1185,6 +1273,13 @@ export class Store {
   updateGateReviews(id: number, reviews: ReviewDTO[]) {
     this.db.prepare('UPDATE gates SET review_rounds = ? WHERE id = ?').run(JSON.stringify(reviews), id);
   }
+  bindGateDelegation(id: number, requestId: string) {
+    this.db.prepare('UPDATE gates SET delegation_request_id=? WHERE id=?').run(requestId, id);
+  }
+  reopenGate(id: number, expectedComment: string): boolean {
+    return Number(this.db.prepare(`UPDATE gates SET status='pending', comment=NULL, decided_at=NULL
+      WHERE id=? AND status='expired' AND comment=?`).run(id, expectedComment).changes) > 0;
+  }
   skipReview(runId: string, subjectWorker: string, round: number, provider: Provider, workerHead: string): number {
     const id = this.addReview(runId, subjectWorker, round, null, provider, workerHead, 'skipped');
     this.db.prepare('UPDATE reviews SET decided_at = ? WHERE id = ?').run(this.ts(), id);
@@ -1193,6 +1288,11 @@ export class Store {
   pendingGate(runId: string, kind: GateKind, subjectAgent: string | null): GateDTO | null {
     const r = this.db.prepare(`SELECT * FROM gates WHERE run_id = ? AND kind = ? AND status = 'pending'
       AND subject_agent IS ?`).get(runId, kind, subjectAgent) as Row | undefined;
+    return r ? toGate(r) : null;
+  }
+  pendingUnboundBudgetGate(runId: string): GateDTO | null {
+    const r = this.db.prepare(`SELECT * FROM gates WHERE run_id=? AND kind='budget' AND status='pending'
+      AND delegation_request_id IS NULL ORDER BY id DESC LIMIT 1`).get(runId) as Row | undefined;
     return r ? toGate(r) : null;
   }
   /** pending → a terminal status. False when the gate was already decided (a decision is never overwritten). */
@@ -1352,14 +1452,55 @@ export class Store {
     this.db.prepare('INSERT INTO kv (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v').run(k, JSON.stringify(v));
   }
 
+  delegationRequest(requestId: string): DelegationRequestDTO | null {
+    const r = this.db.prepare('SELECT * FROM delegation_requests WHERE request_id=?').get(requestId) as Row | undefined;
+    return r ? toDelegationRequest(r) : null;
+  }
+  delegationRequestForGate(gateId: number): DelegationRequestDTO | null {
+    const r = this.db.prepare('SELECT * FROM delegation_requests WHERE gate_id=?').get(gateId) as Row | undefined;
+    return r ? toDelegationRequest(r) : null;
+  }
+  delegationRequestsForRecovery(): (DelegationRequestDTO & { gateStatus: GateStatus | null })[] {
+    return (this.db.prepare(`SELECT d.*,g.status AS gate_status FROM delegation_requests d LEFT JOIN gates g ON g.id=d.gate_id
+      WHERE (d.status='budget_pending' AND g.status='approved') OR (d.status IN ('created','spawning') AND d.agent_id IS NULL)
+      ORDER BY d.created_at`).all() as Row[]).map((row) => ({ ...toDelegationRequest(row),
+      gateStatus: s(row.gate_status) as GateStatus | null }));
+  }
+  createDelegationRequest(requestId: string, runId: string, leadAgentId: string, args: Record<string, unknown>,
+    status: DelegationRequestStatus = 'created'): DelegationRequestDTO {
+    const ts = this.ts();
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO delegation_requests(request_id,run_id,lead_agent_id,args_json,status,created_at,updated_at)
+        VALUES(?,?,?,?,?,?,?)`).run(requestId, runId, leadAgentId, JSON.stringify(args), status, ts, ts);
+      // New delegation work resets the ad-hoc idle clock before any await can let a tick end the run.
+      this.db.prepare('UPDATE runs SET adhoc_idle_since=NULL WHERE id=?').run(runId);
+    });
+    return this.delegationRequest(requestId)!;
+  }
+  updateDelegationRequest(requestId: string, status: DelegationRequestStatus,
+    patch: { gateId?: number | null; agentId?: string | null; error?: string | null } = {}) {
+    this.db.prepare(`UPDATE delegation_requests SET status=?, gate_id=COALESCE(?,gate_id), agent_id=COALESCE(?,agent_id),
+      error=?, updated_at=? WHERE request_id=?`).run(status, patch.gateId ?? null, patch.agentId ?? null, patch.error ?? null, this.ts(), requestId);
+  }
+  claimDelegationRequest(requestId: string): boolean {
+    return Number(this.db.prepare(`UPDATE delegation_requests SET status='spawning', updated_at=?
+      WHERE request_id=? AND status='budget_pending'`).run(this.ts(), requestId).changes) > 0;
+  }
+
   private toAgent(r: Row, usage?: Map<string, AgentUsageDTO>): AgentDTO {
     return {
       id: String(r.id), runId: String(r.run_id), role: String(r.role), provider: String(r.provider) as Provider,
       providerSessionId: s(r.provider_session_id), appSessionId: s(r.app_session_id), cwd: String(r.cwd),
       branch: s(r.branch), worktreePath: s(r.worktree_path), status: String(r.status) as AgentStatus,
+      writable: Number(r.writable ?? 0) === 1,
+      resultDeliveryPolicy: String(r.result_delivery_policy ?? 'batch') as ResultDeliveryPolicy,
+      replyToAgentId: s(r.reply_to_agent_id),
       task: s(r.task), model: s(r.model), permissionMode: s(r.permission_mode) as PermissionMode | null,
       effort: s(r.effort), result: s(r.result), resultFiles: parseStringArray(r.result_files),
       resultVerification: s(r.result_verification), resultOpenIssues: s(r.result_open_issues), lastError: s(r.last_error),
+      deliveredResult: !!this.db.prepare("SELECT 1 FROM messages WHERE from_agent=? AND kind='result' AND delivery_state='delivered' LIMIT 1").get(String(r.id)),
+      unmergedWarning: Number(r.writable ?? 0) === 1 && String(r.status) === 'reported' && r.worktree_path != null
+        && !this.db.prepare("SELECT 1 FROM gates WHERE subject_agent=? AND kind='merge' AND status='pending' LIMIT 1").get(String(r.id)),
       resumeAt: s(r.resume_at), pauseReason: s(r.pause_reason), pausedAt: s(r.paused_at), busy: this.busy.has(String(r.id)),
       activity: (this.activity.get(String(r.id)) ?? []).map(({ ts, text }) => ({ ts, text })),
       usage: usage ? usage.get(String(r.id)) ?? emptyAgentUsage() : this.agentUsage(String(r.id)),
@@ -1369,7 +1510,9 @@ export class Store {
   private toRun(r: Row, usage?: Map<string, RunUsageDTO>): RunDTO {
     return {
       id: String(r.id), leadAgentId: String(r.lead_agent_id), projectPath: String(r.project_path),
-      status: String(r.status) as RunDTO['status'], planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
+      status: String(r.status) as RunDTO['status'], kind: String(r.kind ?? 'planned') as RunKind,
+      upgradeStatus: String(r.upgrade_status ?? 'none') as UpgradeStatus, adhocIdleSince: n(r.adhoc_idle_since),
+      planStatus: String(r.plan_status) as PlanStatus, createdAt: String(r.created_at),
       archived: Number(r.archived ?? 0) === 1, archivedAt: s(r.archived_at), parentRunId: s(r.parent_run_id),
       endedAt: s(r.ended_at),
       mergeStrategy: r.merge_strategy === 'pull_request' ? 'pull_request' : 'local',
@@ -1414,6 +1557,7 @@ function toMessage(r: Row): MessageDTO {
     kind: String(r.kind) as MessageDTO['kind'], body: String(r.body), createdAt: String(r.created_at), deliveredAt: s(r.delivered_at),
     state: (r.delivery_state === undefined ? (r.delivered_at ? 'delivered' : 'queued') : String(r.delivery_state)) as DeliveryState,
     attempts: Number(r.attempts ?? 0),
+    deliveryPolicy: s(r.delivery_policy) as ResultDeliveryPolicy | null,
   };
 }
 function toGate(r: Row): GateDTO {
@@ -1432,7 +1576,19 @@ function toGate(r: Row): GateDTO {
     subjectAgent: s(r.subject_agent), payload: String(r.payload), status: String(r.status) as GateStatus,
     comment: s(r.comment), createdAt: String(r.created_at), snapshot,
     mergeStrategy: s(r.merge_strategy) as MergeStrategyName | null,
+    unreviewed: r.unreviewed == null ? undefined : Boolean(r.unreviewed),
+    leadDirty: r.lead_dirty == null ? undefined : Boolean(r.lead_dirty),
+    reviewProvider: s(r.review_provider) as Provider | null,
+    delegationRequestId: s(r.delegation_request_id),
   };
+}
+
+function toDelegationRequest(r: Row): DelegationRequestDTO {
+  let args: Record<string, unknown> = {};
+  try { args = JSON.parse(String(r.args_json)) as Record<string, unknown>; } catch { /* diagnostics preserve malformed rows */ }
+  return { requestId: String(r.request_id), runId: String(r.run_id), leadAgentId: String(r.lead_agent_id), args,
+    status: String(r.status) as DelegationRequestStatus, gateId: n(r.gate_id), agentId: s(r.agent_id), error: s(r.error),
+    createdAt: String(r.created_at), updatedAt: String(r.updated_at) };
 }
 
 function toPullRequest(r: Row): PullRequestDTO {
