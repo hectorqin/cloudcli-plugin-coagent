@@ -1,6 +1,6 @@
 # 接入更多 harness — 方案
 
-> 状态：方案已定（2026-12-04）；第 0 步两侧重构已完成，fork 侧发布为 `1.37.11-coagent.14`（补丁 0030–0032），agy 回归进行中。
+> 状态：方案已定（2026-12-04）；第 0 步两侧重构已完成，fork 侧发布为 `1.37.11-coagent.14`（补丁 0030–0032），agy 回归已通过（2026-12-08）。
 > 模板：Antigravity（agy）的接入过程，见 [ANTIGRAVITY.md](ANTIGRAVITY.md)。
 > 范围：让 CoAgent 能把更多 coding agent CLI（下称 harness）当作 worker 使用。lead 仍是 Claude 或 Codex。
 
@@ -84,7 +84,7 @@ fork 重构完成后出安装分支、导出补丁，用 agy 回归：设置页�
 ### 2.4 第 0 步状态
 
 - **CoAgent**：provider 描述表已完成。`src/shared/providers.ts` 统一驱动身份识别优先级、权限模式、usage 形态、默认并发上限、ToS 警告、内联审批、MCP/skill 注册；shim、broker、store、tab 和测试已改为消费该描述表。
-- **CloudCLI fork**：ACP 工厂位于 `refactor/acp-provider-factory`。通用层为 `server/modules/providers/acp/{acp-binary,acp-model-cache,acp-account,acp-sessions.provider,acp-provider}.ts`，agy 已收敛为一份 `AcpProviderDefinition`；安装分支 `coagent/v1.37.11-coagent.14`，补丁 `patches/0030`–`0032`。待完成 agy 设置页、会话与 CoAgent worker 回归。
+- **CloudCLI fork**：ACP 工厂位于 `refactor/acp-provider-factory`。通用层为 `server/modules/providers/acp/{acp-binary,acp-model-cache,acp-account,acp-sessions.provider,acp-provider}.ts`，agy 已收敛为一份 `AcpProviderDefinition`；安装分支 `coagent/v1.37.11-coagent.14`，补丁 `patches/0030`–`0032`。agy 回归已通过（2026-12-08，run `r-273295`）：设置页登录状态、模型、MCP、skills 与额度接口正常；agy coder 经 Codex 审查后合并为 `29873c9`，调用者识别、ToS 提示与按轮用量正常，登录探测未留下空会话。
 
 ## 3. 三类 harness 的接法
 
