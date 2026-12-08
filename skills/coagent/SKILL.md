@@ -4,7 +4,7 @@ description: Start a CoAgent run using separate CloudCLI worker sessions and git
 disable-model-invocation: true
 ---
 
-If the `submit_plan` tool is unavailable, tell the user CoAgent works only in CloudCLI Claude/Codex sessions, then stop.
+If the `submit_plan` tool is unavailable, tell the user CoAgent works only in CloudCLI Claude, Codex or Antigravity sessions, then stop.
 
 When invoked with a task, call `list_templates` when a saved workflow may fit, then become the lead by calling `submit_plan` with a concrete plan and optional named `template`; explicit arguments override template defaults. Template discovery is read-only and does not start a run. Follow the protocol returned by the tool. After approval, spawn the planned workers and call `wait_for_agents`: use mode `"all"` for independent work and `"any"` when later work depends on an earlier result.
 

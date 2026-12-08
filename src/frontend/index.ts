@@ -1,6 +1,6 @@
 /** CoAgent tab. Bundled into one ES module (the host imports it from a Blob URL). */
 import type { AgentDTO, EventDTO, GateDTO, MessageDTO, Provider, RunDetailDTO, StateDTO } from '../shared/protocol.js';
-import { PROVIDER_IDS, providerSpec } from '../shared/providers.js';
+import { PROVIDER_IDS, providerLabelList, providerSpec } from '../shared/providers.js';
 import { mountDiff } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageText } from './usage.js';
@@ -398,7 +398,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   function runsView(errHtml: string): string {
     const runs = state!.runs;
     const templates = state!.templates ?? [];
-    const intro = `<div class="card sub">This session is not part of a coagent run. Ask any Claude or Codex session to
+    const intro = `<div class="card sub">This session is not part of a coagent run. Ask any ${providerLabelList()} session to
       “plan this and delegate it to sub-agents”: it calls <code>submit_plan</code> and becomes the lead.</div>`;
     const templateList = `<h3>Templates</h3>${state!.templatesError ? `<div class="card err">${esc(state!.templatesError)}</div>` : ''}${templates.map((template) => `<div class="card"><div class="row"><b>${esc(template.name)}</b><span class="badge">${esc(template.source)}</span></div>
       <div class="sub">${esc(template.description)}</div><div class="sub">${template.steps.map((step) => esc(step.role)).join(' → ')}</div></div>`).join('')}`;

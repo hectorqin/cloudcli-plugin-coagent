@@ -56,7 +56,8 @@ type JsonObject = Record<string, unknown>;
 const object = (value: unknown): value is JsonObject => !!value && typeof value === 'object' && !Array.isArray(value);
 
 /** An `mcpServers` JSON config (Antigravity/Gemini style). A same-name user entry is never claimed or overwritten. */
-export function upsertOwnedMcpJson(current: string, node: string, shim: string): { text: string | null; status: string } {
+export function upsertOwnedMcpJson(current: string, node: string, shim: string,
+  toolTimeoutKey?: string): { text: string | null; status: string } {
   const root = current.trim() ? JSON.parse(current) as unknown : {};
   if (!object(root)) throw new Error('MCP config root must be a JSON object');
   const servers = root.mcpServers === undefined ? {} : root.mcpServers;
@@ -64,7 +65,12 @@ export function upsertOwnedMcpJson(current: string, node: string, shim: string):
   const existing = servers[MCP_NAME];
   const owned = object(existing) && object(existing.env) && existing.env[MCP_OWNER_ENV] === MCP_OWNER;
   if (existing !== undefined && !owned) return { text: null, status: 'skipped: user-managed entry' };
-  const entry = { command: node, args: [shim], env: { ...(owned ? existing.env as JsonObject : {}), [MCP_OWNER_ENV]: MCP_OWNER } };
+  const entry = {
+    command: node,
+    args: [shim],
+    env: { ...(owned ? existing.env as JsonObject : {}), [MCP_OWNER_ENV]: MCP_OWNER },
+    ...(toolTimeoutKey ? { [toolTimeoutKey]: TOOL_TIMEOUT_MS / 1000 } : {}),
+  };
   if (owned && JSON.stringify(existing) === JSON.stringify(entry)) return { text: null, status: 'registered' };
   const next = { ...root, mcpServers: { ...servers, [MCP_NAME]: entry } };
   return { text: `${JSON.stringify(next, null, 2)}\n`, status: 'registered (updated)' };
@@ -159,7 +165,7 @@ async function registerMcp(mcp: McpRegistration, file: string, node: string, shi
       return 'registered (updated)';
     }
     case 'mcp-json': {
-      const next = upsertOwnedMcpJson(readOrEmpty(file), node, shim);
+      const next = upsertOwnedMcpJson(readOrEmpty(file), node, shim, mcp.toolTimeoutKey);
       if (next.text !== null) writeAtomic(file, next.text);
       return next.status;
     }

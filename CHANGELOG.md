@@ -7,6 +7,8 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Added
 
+- Antigravity sessions can act as leads, with a once-per-run ToS warning and a 7200-second global MCP tool timeout so
+  long-running calls such as `wait_for_agents` are not cut off by agy's three-minute default.
 - Antigravity CLI (`agy`) worker support (`provider: 'antigravity'`) for `spawn_agent` and `handoff_agent`, with
   per-worker `model`, `permissionMode` (`bypassPermissions`, `default`, `acceptEdits`, `plan`), and `effort` options.
 - Antigravity worker guardrails: default concurrency cap of 1, global per-provider enable/disable controls in the tab,
