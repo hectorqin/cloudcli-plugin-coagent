@@ -149,6 +149,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const openDiffs = new Set<number>();
   /** Unreviewed merge gates open their full diff once by default; afterwards the user's toggle wins. */
   const autoOpened = new Set<number>();
+  /** The last batch archive of ended adhoc runs had failures (its result line is shown as an error). */
+  let archiveFailed = false;
   const notificationDeduper = new NotificationDeduper();
   let notificationsEnabled = loadNotificationOptIn(safeStorage());
   let versionChecks = true;
@@ -468,7 +470,12 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const phase = (run: typeof runs[number]) => { let n = 1; let current = run; const seen = new Set<string>(); while (current.parentRunId && !seen.has(current.id)) { seen.add(current.id); n++; const parent = byId.get(current.parentRunId); if (!parent) break; current = parent; } return n; };
     const endedAdhoc = runs.filter((r) => r.kind === 'adhoc' && r.status === 'ended');
     const listed = runs.filter((r) => !endedAdhoc.includes(r));
-    const archivableAdhoc = endedAdhoc.filter((r) => !r.archived);
+    const unarchivedAdhoc = endedAdhoc.filter((r) => !r.archived);
+    const archivableAdhoc = adhocArchiveTargets();
+    const archiveHint = !unarchivedAdhoc.length ? '没有待归档的委派 run。'
+      : !archivableAdhoc.length ? '只有该委派 run 的 lead 会话才能归档：请在 lead 会话中打开 CoAgent 标签页。'
+        : archivableAdhoc.length < unarchivedAdhoc.length ? `另有 ${unarchivedAdhoc.length - archivableAdhoc.length} 个不属于当前会话，将跳过。` : '';
+    const archiveResult = cleanupResults.get('archive-adhoc');
     const runCard = (r: typeof runs[number]) => `<div class="card row" data-run-card="${esc(r.id)}">
       <div class="grow"><b>${esc(r.id)}</b> ${runPhaseBadge(r)} <span class="badge">Phase ${phase(r)}</span>${r.archived ? ' <span class="badge">archived</span>' : ''}
         ${runKindBadge(r)}${r.pendingGates ? ` <span class="badge b-pending">${r.pendingGates} waiting for you</span>` : ''}
@@ -477,16 +484,26 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       <button data-act="open-run" data-id="${esc(r.id)}">View</button></div>`;
     const adhocGroup = endedAdhoc.length ? `<details class="adhoc-ended" data-menu="adhoc-ended"><summary>委派 · 已结束 (${endedAdhoc.length})</summary>
       <div class="row" style="margin:6px 0"><button data-act="archive-adhoc"${!archivableAdhoc.length || cleanupPending.has('archive-adhoc') ? ' disabled' : ''}>批量归档 (${archivableAdhoc.length})</button>
-        <span class="sub">只归档 run 记录，不删除 worktree、分支或会话。</span>
-        ${cleanupResults.get('archive-adhoc') ? `<span class="sub" data-archive-adhoc-result>${esc(cleanupResults.get('archive-adhoc'))}</span>` : ''}</div>
+        <span class="sub">归档 run 记录并清理已合并的 worktree 与分支；未合并的 worktree、分支及 CloudCLI 会话会保留。</span>
+        ${archiveHint ? `<span class="sub" data-archive-adhoc-hint>${esc(archiveHint)}</span>` : ''}
+        ${archiveResult ? `<span class="sub${archiveFailed ? ' err' : ''}" data-archive-adhoc-result>${esc(archiveResult)}</span>` : ''}</div>
       ${endedAdhoc.map(runCard).join('')}</details>` : '';
     return `${header()}${errHtml}<div class="pad" style="padding-top:0">${intro}${templateList}<label class="sub"><input style="width:auto" type="checkbox" data-act="show-archived"${showArchived ? ' checked' : ''}> Show archived (${state!.archivedRunsCount ?? 0})</label>${runs.length ? `<h3>Runs by phase chain</h3>${listed.map(runCard).join('')}${adhocGroup}` : ''}</div>`;
   }
 
+  /** Ended, unarchived adhoc runs this session may manage; archived as the current session only (never as another lead). */
+  function adhocArchiveTargets() {
+    const me = state?.me;
+    if (!me) return [];
+    return state!.runs.filter((r) => r.kind === 'adhoc' && r.status === 'ended' && !r.archived && r.canManage === true);
+  }
+
   async function archiveAdhocRuns() {
     if (!state || cleanupPending.has('archive-adhoc')) return;
-    const targets = state.runs.filter((r) => r.kind === 'adhoc' && r.status === 'ended' && !r.archived);
-    if (!targets.length) return;
+    const me = state.me;
+    const targets = adhocArchiveTargets();
+    if (!me || !targets.length) return;
+    archiveFailed = false;
     cleanupPending.add('archive-adhoc');
     cleanupResults.set('archive-adhoc', `归档中… 0/${targets.length}`);
     render();
@@ -494,12 +511,13 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     const failed: string[] = [];
     for (const r of targets) {
       try {
-        await api.rpc('POST', `runs/${r.id}/archive`, { agentId: r.canManage && state.me ? state.me : r.leadAgentId });
+        await api.rpc('POST', `runs/${r.id}/archive`, { agentId: me });
         ok++;
       } catch (e) { failed.push(`${r.id} (${(e as Error).message})`); }
       cleanupResults.set('archive-adhoc', `归档中… ${ok + failed.length}/${targets.length}`);
       render();
     }
+    archiveFailed = failed.length > 0;
     cleanupResults.set('archive-adhoc', `已归档 ${ok} 个委派 run${failed.length ? `；失败：${failed.join(', ')}` : ''}。`);
     cleanupPending.delete('archive-adhoc');
     await refresh(true);
@@ -768,7 +786,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       : '<button data-act="gate-review" disabled title="没有可用的审查 provider">先让其他 provider 审查</button><span class="sub">无可用审查 provider</span>';
     const banner = unreviewed ? `<div class="unreviewed" data-unreviewed-gate="${g.id}"><b class="err">⚠ 未经 agent 审查</b>
       <div class="sub">这个可写 helper 的改动没有经过任何 agent 审查。请先查看下面的完整 diff。</div>
-      ${g.leadDirty ? '<div class="err" data-lead-dirty><b>lead 工作区存在未提交改动</b>：合并前请先提交或暂存，否则合并可能失败或混入无关改动。</div>' : ''}</div>` : '';
+      </div>` : '';
+    const dirty = g.kind === 'merge' && g.leadDirty === true && g.status === 'pending'
+      ? '<div class="err" data-lead-dirty><b>lead 工作区存在未提交改动</b>：合并前请先提交或暂存，否则合并可能失败或混入无关改动。</div>' : '';
     const actions = g.status === 'pending' && !ended && unreviewed
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
         <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">直接合并</button>
@@ -785,7 +805,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${rounds}<details data-diff="${g.id}"${unreviewed && g.status === 'pending' ? ' data-auto-open' : ''}><summary>View diff${g.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details>` : '';
     const worker = g.kind === 'merge' ? state?.current?.agents.find((a) => a.id === g.subjectAgent) : undefined;
     const cleanup = g.status === 'approved' && worker?.status === 'merged' ? workspaceActions(worker) : '';
-    return `<div class="row"><b class="grow">${title}</b>${close}</div>${banner}<pre>${esc(g.payload)}</pre>${review}${actions}${cleanup}`;
+    return `<div class="row"><b class="grow">${title}</b>${close}</div>${banner}${dirty}<pre>${esc(g.payload)}</pre>${review}${actions}${cleanup}`;
   }
 
   function agentDetail(a: AgentDTO, ended: boolean, close: string): string {

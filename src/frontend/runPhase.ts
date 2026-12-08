@@ -27,7 +27,8 @@ export function runKindBadge(run: Pick<RunDTO, 'kind' | 'upgradeStatus' | 'planS
     return `<span class="badge b-adhoc" data-kind="adhoc">委派</span>${run.upgradeStatus === 'pending'
       ? ' <span class="badge b-pending" data-upgrade="pending">升级计划审批中</span>' : ''}`;
   }
-  return `<span class="badge b-${run.planStatus}" data-kind="planned">plan ${run.planStatus}</span>`;
+  const plan = String(run.planStatus ?? '').replace(/[&<>"']/g, (c) => `&#${c.charCodeAt(0)};`);
+  return `<span class="badge b-${plan}" data-kind="planned">plan ${plan}</span>`;
 }
 
 export const isAdhoc = (run: Pick<RunDTO, 'kind'>) => run.kind === 'adhoc';

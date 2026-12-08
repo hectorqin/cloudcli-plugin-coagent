@@ -167,9 +167,11 @@ function nodeActions(a: AgentDTO, opts: SessionTreeViewOptions): string {
   const open = a.appSessionId ? `<button data-act="go" data-id="${esc(a.appSessionId)}">打开会话</button>` : '';
   if (a.role === 'lead' || opts.locked || !opts.canManage || ['merged', 'ended'].includes(a.status)) return open;
   const unmerged = a.unmergedWarning === true;
-  const stop = !unmerged
-    ? `<button data-act="tree-end" data-id="${esc(a.id)}" title="不再接收它的结果并释放槽位；不会中止正在进行的轮次">停止接收结果</button>` : '';
-  const abandon = unmerged
+  // The broker refuses to end an agent in the middle of a turn, so the button waits for the turn to finish.
+  const stop = unmerged ? '' : a.busy
+    ? '<button data-act="tree-end" disabled title="当前轮次运行中，等待本轮结束后可停止接收结果">停止接收结果</button>'
+    : `<button data-act="tree-end" data-id="${esc(a.id)}" title="结束它并释放槽位，不再接收它的结果（只在两轮之间可用）">停止接收结果</button>`;
+  const abandon = unmerged && !a.busy
     ? `<button class="danger" data-act="tree-abandon" data-id="${esc(a.id)}" title="放弃合并并释放 worker 槽位；worktree 与分支保留">放弃（释放槽位）</button>` : '';
   return `${open}${stop}${abandon}`;
 }

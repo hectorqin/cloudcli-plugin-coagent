@@ -95,7 +95,8 @@ export async function getInputCompletions(context: PluginCompletionContext, host
     if (!context || context.trigger !== '#') return [];
     const parsed = completionQuery(String(context.textBeforeCursor ?? ''));
     if (parsed === null) return [];
-    const query = typeof context.query === 'string' && completionQuery(`#${context.query}`) !== null ? context.query : parsed;
+    // The token is parsed from textBeforeCursor itself: a host's `query` may be empty or cut at the colon.
+    const query = parsed;
     const colon = query.indexOf(':');
     if (colon >= 0) return await modelItems(query.slice(0, colon), query.slice(colon + 1), host ?? {});
     return await aliasItems(query, context, host ?? {});

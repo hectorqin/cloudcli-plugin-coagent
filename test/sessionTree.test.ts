@@ -126,8 +126,14 @@ describe('session tree html', () => {
     expect(html).toContain('data-act="go" data-id="app-coder-1">打开会话');
     expect(html).toContain('data-act="tree-abandon" data-id="coder-1"');
     expect(html).not.toContain('data-act="tree-end" data-id="coder-1"');
-    expect(html).toContain('data-act="tree-end" data-id="helper-1"');
-    expect(html).toContain('不会中止正在进行的轮次');
+    // helper-1 is mid-turn: the broker refuses to end it, so the button is disabled until the turn finishes.
+    expect(html).not.toContain('data-act="tree-end" data-id="helper-1"');
+    expect(html).toContain('data-act="tree-end" disabled title="当前轮次运行中，等待本轮结束后可停止接收结果"');
+    const idle = sessionTreeHtml(detail([agent('helper-1', 'helper', { status: 'idle' })]), { canManage: true });
+    expect(idle).toContain('data-act="tree-end" data-id="helper-1"');
+    expect(idle).not.toContain('disabled');
+    const busyWriter = sessionTreeHtml(detail([agent('c', 'coder', { busy: true, unmergedWarning: true })]), { canManage: true });
+    expect(busyWriter).not.toContain('tree-abandon');
     expect(html).not.toContain('data-act="go" data-id="null"');
     expect(html).toContain('data-act="select" data-type="agent" data-id="coder-1"');
   });

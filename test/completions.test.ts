@@ -83,6 +83,15 @@ describe('# input completions', () => {
     expect((await getInputCompletions(ctx('#claude:op'), host)).map((i) => i.description)).toEqual(['Opus 5.5']);
   });
 
+  it('uses the token in textBeforeCursor even when the host query is empty or cut at the colon', async () => {
+    const host = { listProviders: async () => providers };
+    for (const query of ['', 'codex', 'zzz']) {
+      expect((await getInputCompletions(ctx('#codex:gpt', { query }), host)).map((i) => i.label))
+        .toEqual(['#codex:gpt-5.5', '#codex:gpt-5.5-mini']);
+    }
+    expect((await getInputCompletions(ctx('#co', { query: '' }))).map((i) => i.label)).toEqual(['#codex']);
+  });
+
   it('degrades to [] at level two without models or for unknown providers', async () => {
     expect(await getInputCompletions(ctx('#codex:'))).toEqual([]);
     expect(await getInputCompletions(ctx('#codex:'), { listProviders: async () => [] })).toEqual([]);

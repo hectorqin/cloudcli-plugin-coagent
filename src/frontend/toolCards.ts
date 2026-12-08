@@ -77,6 +77,7 @@ const CSS = `
 .cat button{font:inherit;font-size:12px;padding:1px 8px;border-radius:6px;border:1px solid var(--line);background:transparent;color:var(--fg);cursor:pointer;margin-left:auto}
 .cat-h button{margin-left:0}
 .cat button:hover{border-color:var(--accent);color:var(--accent)}
+.cat-unreviewed .row{flex-wrap:wrap}.cat-unreviewed button{margin-left:0}
 `;
 function ensureStyle() {
   if (document.getElementById('coagent-tool-style')) return;
@@ -223,13 +224,18 @@ export function delegatedAgentId(text: string): string | null {
  * Unreviewed ad-hoc merge gate controls for a chat card: the 「未经 agent 审查」 banner, a dirty-lead warning, and
  * Merge now / Review by <provider> first / Reject. Empty for any other gate.
  */
+/** Warning for any pending merge gate (reviewed or not) opened while the lead worktree had uncommitted changes. */
+export function leadDirtyHtml(gate: GateDTO | undefined): string {
+  if (!gate || gate.kind !== 'merge' || gate.leadDirty !== true || gate.status !== 'pending') return '';
+  return '<div class="cat-a m cat-dirty" style="color:var(--bad)"><b>⚠ lead 工作区存在未提交改动</b>：合并前请先提交或暂存。</div>';
+}
+
 export function unreviewedGateHtml(gate: GateDTO | undefined, pending = false, note = ''): string {
   if (!gate || gate.kind !== 'merge' || gate.unreviewed !== true) return '';
   const dis = pending ? ' disabled' : '';
   const open = gate.status === 'pending';
   return `<div class="cat-a cat-unreviewed" data-unreviewed-gate="${gate.id}"><div class="row"><span class="cat-b bad">未经 agent 审查</span>
     <span class="m">This writer's work was not reviewed by an agent.</span></div>
-    ${gate.leadDirty ? '<div class="m cat-dirty" style="color:var(--bad)"><b>⚠ lead 工作区存在未提交改动</b>：合并前请先提交或暂存。</div>' : ''}
     ${open ? `<div class="row" style="margin-top:4px"><button data-gate-approve="${gate.id}"${dis}>直接合并</button>
       ${gate.reviewProvider ? `<button data-gate-review="${gate.id}"${dis}>先让 ${esc(gate.reviewProvider)} 审查</button>`
         : `<button data-gate-review="${gate.id}" disabled title="没有可用的审查 provider">先让其他 provider 审查</button><span class="m">无可用审查 provider</span>`}
@@ -328,7 +334,7 @@ export function cardHtml(ctx: ToolContext, state: StateDTO | null, cleanup: Clea
         gate ? gateActions.get(gate.id)?.result : '') : '';
       return head(title, gate?.comment ? `comment: ${gate.comment}` : '', badge)
         + `<div class="cat-a"><details ${st === 'pending' ? 'open' : ''}><summary>${kind === 'plan' ? 'Plan' : 'Note'}</summary><pre>${esc(body)}</pre></details></div>`
-        + unreviewed + review + hint + (kind === 'merge' && st === 'approved'
+        + unreviewed + (kind === 'merge' ? leadDirtyHtml(gate) : '') + review + hint + (kind === 'merge' && st === 'approved'
           ? cleanupHtml(run?.agents.find((a) => a.id === gate?.subjectAgent), run, cleanup) : '') + resultBlock;
     }
     case 'delegate': {
@@ -408,9 +414,8 @@ export function renderTool(container: HTMLElement, initial: ToolContext, host: T
       if (!Number.isInteger(id) || gateActions.get(id)?.pending) return;
       gateActions.set(id, { pending: true, result: '' });
       draw();
-      const call = ds.gateReview !== undefined ? host.rpc('POST', `gates/${id}/review`, {})
-        : host.rpc('POST', `gates/${id}`, { approve: ds.gateApprove !== undefined });
-      void Promise.resolve().then(() => call)
+      void Promise.resolve().then(() => (ds.gateReview !== undefined ? host.rpc('POST', `gates/${id}/review`, {})
+        : host.rpc('POST', `gates/${id}`, { approve: ds.gateApprove !== undefined })))
         .then((r) => { gateActions.set(id, { pending: false, result: String((r as { text?: unknown })?.text ?? (ds.gateReview !== undefined ? 'Sent for review' : 'Done')) }); },
           (e) => { gateActions.set(id, { pending: false, result: `Error: ${(e as Error).message}` }); })
         .finally(() => { void refresh(true); });

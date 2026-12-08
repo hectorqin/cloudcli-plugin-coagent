@@ -142,8 +142,15 @@ describe('adhoc delegation tab', () => {
   it('tree node actions: stop receiving results and abandon an unmerged writer keep the worktree', async () => {
     vi.stubGlobal('confirm', () => true);
     const st = adhocState();
+    st.current!.agents[2] = { ...st.current!.agents[2], busy: false, status: 'idle' };
+    st.current!.agents.push({ ...agent('helper-2', 'helper', 'running'), busy: true, replyToAgentId: 'lead' });
     const { container, rpc } = mountTab(async () => st);
     await vi.waitFor(() => expect(container.querySelector('[data-act="tree-end"][data-id="helper-1"]')).not.toBeNull());
+    // Mid-turn helpers cannot be ended (the broker refuses): their button is disabled and carries no id.
+    const busy = container.querySelector('[data-tree-node="helper-2"] [data-act="tree-end"]') as HTMLButtonElement;
+    expect(busy.disabled).toBe(true);
+    busy.click();
+    expect(rpc.mock.calls.some(([m, p]) => m === 'POST' && String(p).includes('/end'))).toBe(false);
     container.querySelector<HTMLButtonElement>('[data-act="tree-end"][data-id="helper-1"]')!.click();
     await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('POST', 'agents/helper-1/end', { removeWorktree: false }));
     expect(container.querySelector('[data-unmerged="coder-1"]')?.textContent).toContain('待合并或放弃');
@@ -235,20 +242,26 @@ describe('adhoc delegation tab', () => {
     const usageRun = { turns: 0, totalMs: null, inputTokens: null, outputTokens: null };
     const run = (id: string, extra: Record<string, unknown>) => ({ id, leadAgentId: `lead-${id}`, projectPath: '/x', status: 'ended' as const,
       planStatus: 'none' as const, createdAt: '', usage: usageRun, agentCount: 1, pendingGates: 0, ...extra });
-    const st: StateDTO = { setup: { apiKeyConfigured: true, registration: {}, autoRegister: true }, me: null, current: null, runs: [
-      run('a1', { kind: 'adhoc' }), run('a2', { kind: 'adhoc' }), run('a3', { kind: 'adhoc', archived: true }),
+    const st: StateDTO = { setup: { apiKeyConfigured: true, registration: {}, autoRegister: true }, me: 'me-lead', current: null, runs: [
+      run('a1', { kind: 'adhoc', canManage: true }), run('a2', { kind: 'adhoc', canManage: true }),
+      run('a3', { kind: 'adhoc', archived: true, canManage: true }), run('a5', { kind: 'adhoc', canManage: false }),
       run('p1', { kind: 'planned', planStatus: 'approved' }), run('a4', { kind: 'adhoc', status: 'active', upgradeStatus: 'pending' }),
     ] };
     const archived: string[] = [];
     const { container, rpc } = mountTab(async (method, path) => {
       const m = path.match(/^runs\/(\w+)\/archive$/);
-      if (method === 'POST' && m) { archived.push(m[1]); return { ok: true }; }
+      if (method === 'POST' && m) {
+        if (m[1] === 'a2') throw new Error('git busy');
+        archived.push(m[1]); return { ok: true };
+      }
       return st;
     });
     await vi.waitFor(() => expect(container.querySelector('details.adhoc-ended')).not.toBeNull());
     const group = container.querySelector<HTMLDetailsElement>('details.adhoc-ended')!;
-    expect(group.querySelector('summary')!.textContent).toContain('委派 · 已结束 (3)');
-    expect(group.querySelectorAll('[data-run-card]').length).toBe(3);
+    expect(group.querySelector('summary')!.textContent).toContain('委派 · 已结束 (4)');
+    expect(group.querySelectorAll('[data-run-card]').length).toBe(4);
+    expect(group.textContent).toContain('清理已合并的 worktree 与分支');
+    expect(group.querySelector('[data-archive-adhoc-hint]')!.textContent).toContain('另有 1 个');
     expect(container.querySelector('[data-run-card="p1"]')!.closest('details')).toBeNull();
     expect(container.querySelector('[data-run-card="a4"]')!.textContent).toContain('升级计划审批中');
     expect(container.querySelector('[data-run-card="a4"]')!.textContent).not.toContain('plan none');
@@ -256,10 +269,40 @@ describe('adhoc delegation tab', () => {
     const button = group.querySelector<HTMLButtonElement>('[data-act="archive-adhoc"]')!;
     expect(button.textContent).toContain('批量归档 (2)');
     button.click();
-    await vi.waitFor(() => expect(container.querySelector('[data-archive-adhoc-result]')?.textContent).toContain('已归档 2'));
-    expect(archived).toEqual(['a1', 'a2']);
-    expect(rpc).toHaveBeenCalledWith('POST', 'runs/a1/archive', { agentId: 'lead-a1' });
+    await vi.waitFor(() => expect(container.querySelector('[data-archive-adhoc-result]')?.textContent).toContain('已归档 1'));
+    const result = container.querySelector('[data-archive-adhoc-result]')!;
+    expect(result.textContent).toContain('失败：a2 (git busy)');
+    expect(result.classList.contains('err')).toBe(true);
+    expect(archived).toEqual(['a1']);
+    // Only the current session acts, never another run's lead; runs it cannot manage are skipped.
+    const archiveCalls = rpc.mock.calls.filter(([m, p]) => m === 'POST' && String(p).endsWith('/archive'));
+    expect(archiveCalls).toEqual([['POST', 'runs/a1/archive', { agentId: 'me-lead' }], ['POST', 'runs/a2/archive', { agentId: 'me-lead' }]]);
     expect(rpc.mock.calls.some(([, p]) => String(p).includes('delete'))).toBe(false);
+  });
+
+  it('disables batch archive when the viewer cannot manage any ended adhoc run', async () => {
+    const usageRun = { turns: 0, totalMs: null, inputTokens: null, outputTokens: null };
+    const st: StateDTO = { setup: { apiKeyConfigured: true, registration: {}, autoRegister: true }, me: null, current: null, runs: [
+      { id: 'a1', leadAgentId: 'lead-a1', projectPath: '/x', status: 'ended', planStatus: 'none', createdAt: '', usage: usageRun,
+        agentCount: 1, pendingGates: 0, kind: 'adhoc', canManage: false },
+    ] };
+    const { container, rpc } = mountTab(async () => st);
+    await vi.waitFor(() => expect(container.querySelector('[data-act="archive-adhoc"]')).not.toBeNull());
+    const button = container.querySelector<HTMLButtonElement>('[data-act="archive-adhoc"]')!;
+    expect(button.disabled).toBe(true);
+    expect(container.querySelector('[data-archive-adhoc-hint]')!.textContent).toContain('lead 会话');
+    button.click();
+    expect(rpc.mock.calls.some(([m]) => m === 'POST')).toBe(false);
+  });
+
+  it('warns about a dirty lead on a reviewed merge gate', async () => {
+    const st = adhocState();
+    st.current!.gates[0] = { ...st.current!.gates[0], unreviewed: false, leadDirty: true };
+    const { container } = mountTab(async () => st);
+    await vi.waitFor(() => expect(container.querySelector('button[data-type="gate"][data-id="8"]')).not.toBeNull());
+    container.querySelector<HTMLElement>('button[data-type="gate"][data-id="8"]')!.click();
+    expect(container.querySelector('[data-lead-dirty]')?.textContent).toContain('未提交改动');
+    expect(container.querySelector('[data-unreviewed-gate]')).toBeNull();
   });
 
   it('chat card: unreviewed merge gate buttons call the gate and review endpoints', async () => {

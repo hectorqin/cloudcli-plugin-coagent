@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { agentsFor, cardHtml, delegatedAgentId, resultText, unreviewedGateHtml, type ToolContext } from '../src/frontend/toolCards.js';
+import { agentsFor, cardHtml, delegatedAgentId, leadDirtyHtml, resultText, unreviewedGateHtml, type ToolContext } from '../src/frontend/toolCards.js';
 import type { AgentDTO, GateDTO, RunDetailDTO, StateDTO } from '../src/shared/protocol.js';
 
 const agent = (id: string, role: string, extra: Partial<AgentDTO> = {}): AgentDTO => ({
@@ -283,7 +283,7 @@ describe('tool cards', () => {
     it('labels it, warns about a dirty lead and offers merge / review / reject', () => {
       const html = unreviewedGateHtml(g({ leadDirty: true }));
       expect(html).toContain('未经 agent 审查');
-      expect(html).toContain('lead 工作区存在未提交改动');
+      expect(leadDirtyHtml(g({ leadDirty: true }))).toContain('lead 工作区存在未提交改动');
       expect(html).toContain('data-gate-approve="12">直接合并');
       expect(html).toContain('data-gate-review="12">先让 codex 审查');
       expect(html).toContain('data-gate-reject="12"');
@@ -299,6 +299,16 @@ describe('tool cards', () => {
       expect(decided).not.toContain('data-gate-approve');
       expect(unreviewedGateHtml(g({ unreviewed: false }))).toBe('');
       expect(unreviewedGateHtml(undefined)).toBe('');
+    });
+
+    it('warns about a dirty lead on reviewed merge gates too, and only while pending', () => {
+      expect(leadDirtyHtml(g({ unreviewed: false, leadDirty: true }))).toContain('未提交改动');
+      expect(leadDirtyHtml(g({ leadDirty: true, status: 'approved' }))).toBe('');
+      expect(leadDirtyHtml(g({ leadDirty: false }))).toBe('');
+      const html = cardHtml(ctx('request_merge', { worker: 'coder-1' }, 'gate #12'),
+        { ...state, current: { ...run, gates: [g({ unreviewed: false, leadDirty: true })] } });
+      expect(html).toContain('未提交改动');
+      expect(html).not.toContain('未经 agent 审查');
     });
 
     it('is part of the request_merge card next to the full diff', () => {
