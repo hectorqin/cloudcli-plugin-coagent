@@ -121,3 +121,42 @@ lead (claude|codex) ──MCP──▶ coagent shim ──HTTP──▶ broker
 - **额度**：`agy -p /usage --output-format json` 和 `/credits` 是 agy 自带的只读斜杠命令，在 print 模式下由 agy 直接作答。返回里 `num_turns: 0`、token 全为 0，也不保存会话，所以不消耗额度。`/usage` 按模型组列出 5 小时和每周两个桶，给的是剩余比例（`remaining_fraction`）和 `reset_time`；`/credits` 给 `remaining_credits`。设置页的用量面板把剩余比例换算成已用百分比，结果缓存 60 秒，单次读取约 2.7 秒。
 - **本机统计**：agy 自己的会话记录是 protobuf，不解析。CloudCLI 在 `~/.cloudcli/acp-sessions/*.jsonl` 里为每轮写了一条带 token 数的 `token_budget` 状态，统计只汇总这些，所以只包括通过 CloudCLI 运行的会话。
 - **空白会话**：agy 会把每个 ACP session 都存成会话，即使一轮都没跑，`session/close` 之后也不会删除。所以 §11 的登录探测每次都会留下一个约 416 KB 的 “(untitled)” 会话。现在探测结束、等 agy 进程退出后，用 `agy conversations clean --yes <sessionId>` 删掉它；删除失败不影响探测结果。已手动清理之前留下的 5 个空白会话。
+
+## 13. agy 作为 lead（设计，2026-12-08）
+
+用户要求 agy 会话也能当 lead。现有链路大部分已经通用：
+
+- **识别**：`submit_plan` 时 shim 从 `_meta["antigravity.google/conversation_id"]` 取出会话 id，broker 用它在 CloudCLI 的 `sessions.provider_session_id` 里找到 app 会话（agy worker 已经验证过同一条路径）。
+- **唤醒**：lead 结束一轮后，broker 用 `/api/agent` 带 app 会话 id 发起新一轮，ACP 侧走 `session/resume`，和给 agy worker 送返工意见相同。
+- **skill**：agy 读 `~/.agents/skills`，与 Codex 的 coagent skill 同一目录，agy 已能看到 coagent skill。
+- **审批**：ACP 没有 MCP elicitation，agy lead 和 Codex lead 一样，计划和合并审批走 CoAgent tab（`inlineApproval` 不设）。
+
+### 13.1 Spike：长时间工具调用（`scripts/spike/acp-long-call.mjs`，agy 1.5.25）
+
+lead 在 `wait_for_agents` 里最长挂 30 分钟（shim 的 `WAIT_LIMIT_MS`），每 60 秒发一次进度通知。
+
+| 场景 | 结果 |
+|---|---|
+| 60 秒调用，ACP 注入的 MCP 服务器 | 成功。agy 在 `_meta` 里带 `progressToken`。 |
+| 40 分钟调用，ACP 注入 | **3 分钟时被 agy 掐断**：`MCP tool call to server "longprobe" timed out after 3m0s: context deadline exceeded`，并发 `notifications/cancelled`。期间 8 次进度通知没有延长超时。 |
+| 4 分钟调用，ACP 注入条目带 `timeoutSeconds` | 仍 3 分钟超时：ACP 的 `McpServer` 不认这个字段。 |
+| 4 分钟调用，全局 `~/.gemini/config/mcp_config.json` 条目带 `timeoutSeconds: 1200` | 成功。 |
+| 32 分钟调用，全局条目 `timeoutSeconds: 7200` | 成功，期间 95 次进度通知，没有其它上限。 |
+| 全局条目加 `trusted: true` | 不影响权限：每次 MCP 调用仍发 `session/request_permission`。 |
+
+结论：agy 的 MCP 工具调用默认 3 分钟超时，进度通知不续期；全局配置里每个服务器的 `timeoutSeconds` 可以调大。CoAgent 注册进 agy 全局配置的 coagent 条目要加 `timeoutSeconds: 7200`（与 Codex 的 `tool_timeout_sec`、Claude 的 `timeout` 一致）。
+
+权限：agy 对每个 MCP 工具调用都请求权限，配置里没有可免批的字段。broker 唤醒 lead 的轮次按 `/api/agent` 默认的 `bypassPermissions` 运行（以 `default` 运行并自动允许），不受影响；用户在聊天里直接驱动的 agy lead 若不是“跳过权限”模式，每个 coagent 工具调用（含 `wait_for_agents`）都要手动批准一次。文档建议 agy lead 会话开启跳过权限。
+
+### 13.2 决定（2026-12-08，用户）
+
+- agy lead **不计入** agy 的并发上限：上限只统计 worker，agy lead 加一个 agy worker 就是同时两个 agy 会话。
+- agy 会话成为 lead 时提示一次 ToS 风险，和 agy worker 共用“每个 run 一次”的记录（`provider_warning` 事件）。
+
+### 13.3 改动
+
+1. `registration.ts`：`mcp-json` 类注册写入 `timeoutSeconds`（由描述表给出字段名），已有的自有条目在下次注册时自动升级。
+2. `submit_plan`：lead 的 provider 有 `tosWarning` 时调用 `markProviderWarning`，提示附在返回里。
+3. 文案：tool-router 识别失败提示、tab 引导语、skill、README、本文 §1 中“lead 仍是 Claude 或 Codex”的说法。
+4. 测试：注册条目含 `timeoutSeconds`、agy 会话可 `submit_plan` 成为 lead 并收到一次风险提示。
+5. e2e：用户在 CloudCLI 里开一个 agy 会话，让它用 coagent 派一个 Claude/Codex worker 完成小任务并合并；覆盖 `wait_for_agents` 超过 3 分钟的等待和 tab 审批。
