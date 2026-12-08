@@ -39,6 +39,8 @@ export class SpawnService {
     const operationId = `spawn:${id}`;
     if (input.writable) {
       let created = false;
+      let persistenceFailure: unknown = null;
+      let cleaned = false;
       try {
         store.assertOwner();
         const planned = await git.worktreePlan(input.lead.cwd, input.runId, id);
@@ -46,16 +48,16 @@ export class SpawnService {
         store.assertOwner();
         ({ worktreePath, branch } = await git.createWorktree(input.lead.cwd, input.runId, id));
         created = true;
-        try { store.setOperationState(operationId, 'created'); } catch (error) {
-          await git.discardWorktree(input.lead.cwd, worktreePath!, branch!);
-          store.completeOperation(operationId);
-          fail(`Could not persist the new ${input.role} worktree: ${firstLine(error)}`);
-        }
+        try { store.setOperationState(operationId, 'created'); } catch (error) { persistenceFailure = error; throw error; }
         cwd = worktreePath;
       } catch (error) {
-        if (created && worktreePath && branch) await git.discardWorktree(input.lead.cwd, worktreePath, branch).catch(() => undefined);
-        store.completeOperation(operationId);
-        if (error instanceof Error && error.message.startsWith('Could not persist the new')) throw error;
+        if (created && worktreePath && branch) {
+          cleaned = await git.discardWorktree(input.lead.cwd, worktreePath, branch).then(() => true).catch(() => false);
+        }
+        // No worktree was created, or the exact worktree was removed: there is no orphan to recover.
+        // If cleanup failed, retain the operation so startup recovery can find it.
+        if (!created || cleaned) store.completeOperation(operationId);
+        if (persistenceFailure) fail(`Could not persist the new ${input.role} worktree: ${firstLine(persistenceFailure)}`);
         fail(`Could not create a worktree for the ${input.role}: ${firstLine(error)}`);
       }
     }

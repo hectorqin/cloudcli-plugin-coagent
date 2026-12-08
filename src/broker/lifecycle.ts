@@ -46,11 +46,8 @@ export class LifecycleService {
       }
       if (run.adhocIdleSince == null) { store.setAdhocIdleSince(run.id, now); continue; }
       if (now - run.adhocIdleSince < idleMinutes * 60_000 || run.ending) continue;
-      store.transaction(() => {
-        store.markEnding(run.id);
-        store.addEvent(run.id, null, 'run_ended', { removeWorktrees: false, reason: 'adhoc_idle' });
-      });
-      this.context.track(this.endRun(run.id, false));
+      store.markEnding(run.id);
+      this.context.track(this.endRun(run.id, false, 'adhoc_idle'));
     }
   }
 
@@ -488,7 +485,7 @@ export class LifecycleService {
  *     asked outside the lock) and, re-checked under the lock, the path is still that agent's worktree of the lead
  *     repository. Anything else is kept and returned. Calling endRun again on an ended run retries this step.
  */
-  async endRun(runId: string, removeWorktrees: boolean): Promise<{ failedWorktrees: FailedWorktree[]; }> {
+  async endRun(runId: string, removeWorktrees: boolean, reason?: string): Promise<{ failedWorktrees: FailedWorktree[]; }> {
     const { store } = this.context.deps;
     const run = store.run(runId) ?? fail(`No run ${runId}`);
     const lead = store.agent(run.leadAgentId)!;
@@ -498,7 +495,9 @@ export class LifecycleService {
       const stopped = await this.context.withLeadRepo(lead, async () => this.stopRun(run.id));
       const failedWorktrees = removeWorktrees ? await this.removeRunWorktrees(run.id, lead) : [];
       if (stopped || !store.hasEvent(run.id, 'run_ended')) {
-        store.addEvent(run.id, null, 'run_ended', failedWorktrees.length ? { removeWorktrees, failedWorktrees } : { removeWorktrees });
+        store.addEvent(run.id, null, 'run_ended', failedWorktrees.length
+          ? { removeWorktrees, failedWorktrees, ...(reason ? { reason } : {}) }
+          : { removeWorktrees, ...(reason ? { reason } : {}) });
       }
       if (failedWorktrees.length) this.context.log('run worktrees kept', { runId: run.id, failedWorktrees });
       return { failedWorktrees };
@@ -613,7 +612,7 @@ export class LifecycleService {
             `Review round ${review.round} for ${review.subjectWorker} failed because the run ended.`);
         }
       }
-      for (const a of store.agents(run.id)) store.cancelQueued(a.id);
+      for (const a of store.agents(run.id)) store.cancelQueued(a.id, a.id === run.leadAgentId);
       store.endRun(run.id);
     });
     // A lead blocked in wait_for_agents stops waiting now; its next poll is told the run ended.

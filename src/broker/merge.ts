@@ -213,17 +213,23 @@ export class MergeService {
     }
     const worker = gate.subjectAgent ?? fail('Merge gate has no worker.');
     const lead = store.agent(run.leadAgentId)!;
-    store.transaction(() => {
+    const text = await this.withLeadRepo(lead, async () => {
+      const currentGate = store.gate(gate.id);
+      const currentWorker = store.agent(worker);
+      if (currentGate?.status !== 'pending' || !currentWorker || GONE.has(currentWorker.status)) {
+        fail(`Gate #${gate.id} or worker ${worker} is no longer reviewable.`, 409);
+      }
       if (!store.decideGate(gate.id, 'expired', 'sent for review')) fail(`Gate #${gate.id} was already decided.`, 409);
+      try {
+        const started = await this.context.requestReview(run.id, lead, worker, 'Review this ad-hoc writer before merge.', gate.reviewProvider ?? null, false);
+        store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: worker, status: 'expired', reason: 'sent for review' });
+        return started;
+      } catch (error) {
+        const latestWorker = store.agent(worker);
+        if (latestWorker && !GONE.has(latestWorker.status) && latestWorker.status !== 'merged') store.reopenGate(gate.id, 'sent for review');
+        throw error;
+      }
     });
-    let text: string;
-    try {
-      text = await this.context.requestReview(run.id, lead, worker, 'Review this ad-hoc writer before merge.', gate.reviewProvider ?? null, false);
-    } catch (error) {
-      store.reopenGate(gate.id, 'sent for review');
-      throw error;
-    }
-    store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'merge', subject: worker, status: 'expired', reason: 'sent for review' });
     this.context.kick();
     return { gate: store.gate(gate.id)!, text };
   }

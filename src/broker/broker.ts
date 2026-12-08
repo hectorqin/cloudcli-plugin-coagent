@@ -182,7 +182,23 @@ export class Broker {
   private stillWorking(...args: Parameters<LifecycleService['stillWorking']>): ReturnType<LifecycleService['stillWorking']> { return this.lifecycleService.stillWorking(...args); }
   private endedRunAnswer(...args: Parameters<LifecycleService['endedRunAnswer']>): ReturnType<LifecycleService['endedRunAnswer']> { return this.lifecycleService.endedRunAnswer(...args); }
   recordWorkspaceEvent(...args: Parameters<LifecycleService['recordWorkspaceEvent']>): ReturnType<LifecycleService['recordWorkspaceEvent']> { return this.lifecycleService.recordWorkspaceEvent(...args); }
-  recover(...args: Parameters<TurnService['recover']>): ReturnType<TurnService['recover']> { return this.turnService.recover(...args); }
+  async recover(...args: Parameters<TurnService['recover']>): ReturnType<TurnService['recover']> {
+    const result = await this.turnService.recover(...args);
+    for (const request of this.d.store.delegationRequestsForRecovery()) {
+      if (request.status === 'budget_pending' && request.gateStatus === 'approved') {
+        if (!this.d.store.hasBudgetSpawnOverride(request.runId)) this.d.store.grantBudgetSpawnOverride(request.runId);
+        await this.toolRouter.spawnDelegation(request.requestId);
+        continue;
+      }
+      if (request.status === 'spawning' && !request.agentId) {
+        if (request.gateId) this.d.store.consumeBudgetSpawnOverride(request.runId);
+        this.d.store.updateDelegationRequest(request.requestId, 'failed', { error: 'broker restarted while delegation was spawning' });
+        this.d.store.addMessage(request.runId, null, request.leadAgentId, 'system',
+          `Delegation ${request.requestId} failed because the broker restarted while it was spawning; retry with a new request_id.`);
+      }
+    }
+    return result;
+  }
   private checkDetached(...args: Parameters<TurnService['checkDetached']>): ReturnType<TurnService['checkDetached']> { return this.turnService.checkDetached(...args); }
   private parentSessionFor(...args: Parameters<TurnService['parentSessionFor']>): ReturnType<TurnService['parentSessionFor']> { return this.turnService.parentSessionFor(...args); }
   private runTurn(...args: Parameters<TurnService['runTurn']>): ReturnType<TurnService['runTurn']> { return this.turnService.runTurn(...args); }
@@ -350,7 +366,7 @@ export class Broker {
     const used = reliableTokenTotal(run.usage);
     if (budgetState(used, run.budgetTokens ?? null) !== 'exceeded') return null;
     if (this.d.store.hasBudgetSpawnOverride(runId)) return null;
-    let gate = this.d.store.pendingGate(runId, 'budget', null);
+    let gate = this.d.store.pendingUnboundBudgetGate(runId);
     if (!gate) {
       const payload = `Budget exceeded (${used}/${run.budgetTokens}). Allow this spawn?`;
       const id = this.d.store.addGate(runId, 'budget', leadId, null, payload);

@@ -70,6 +70,7 @@ export class ToolRouter {
     const lead = store.agent(request.leadAgentId);
     const run = store.run(request.runId);
     if (!lead || !run || !this.context.runOpen(run.id)) {
+      if (run) store.consumeBudgetSpawnOverride(run.id);
       store.updateDelegationRequest(requestId, 'failed', { error: 'run ended before approved delegation could spawn' });
       return;
     }
@@ -82,6 +83,7 @@ export class ToolRouter {
       this.context.kick();
     } catch (error) {
       const message = firstLine(error);
+      store.consumeBudgetSpawnOverride(run.id);
       store.updateDelegationRequest(requestId, 'failed', { error: message });
       store.addMessage(run.id, null, lead.id, 'system', `Approved delegation ${requestId} failed to spawn: ${message}`);
       this.context.kick();
@@ -204,7 +206,9 @@ export class ToolRouter {
         store.transaction(() => {
           if (prepared.strategy !== undefined) store.setMergeStrategy(run.id, prepared.strategy);
           store.setTemplate(run.id, changingTemplate ? prepared.template?.name ?? null : run.template ?? null);
-          expiredBudgetGates = store.setRunQuotaPolicy(run.id, quota.caps, quota.handoff, quota.budget, agent.id);
+          if (upgrading) expiredBudgetGates.push(...store.clearBudgetSpawnAuthorizations(run.id, agent.id, 'ad-hoc run upgrade submitted'));
+          expiredBudgetGates.push(...store.setRunQuotaPolicy(run.id, quota.caps, quota.handoff, quota.budget, agent.id));
+          expiredBudgetGates = [...new Set(expiredBudgetGates)];
           if (prepared.autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
             enabled: prepared.autoReview, maxRounds: prepared.maxRounds,
           });
@@ -323,13 +327,14 @@ export class ToolRouter {
         }
         const config = workerConfig(configArgs, provider);
         const resolved = { ...a, task, role, provider, providerReason, writable, notify,
-          model: config.model, effort: config.effort, permissionMode: config.permissionMode };
+          ...(config.model ? { model: config.model } : {}), ...(config.effort ? { effort: config.effort } : {}),
+          ...(config.permissionMode ? { permissionMode: config.permissionMode } : {}) };
         store.createDelegationRequest(requestId, run.id, lead.id, resolved);
         const budgetGate = this.context.budgetSpawnGate(run.id, lead.id);
         if (budgetGate?.gate) {
           let gate = budgetGate.gate;
           const existing = store.gate(gate.id);
-          if (existing?.delegationRequestId && existing.delegationRequestId !== requestId) {
+          if (existing?.delegationRequestId !== requestId) {
             const id = store.addGate(run.id, 'budget', lead.id, null, gate.body, null, [], null, null,
               { delegationRequestId: requestId });
             store.addEvent(run.id, lead.id, 'gate_opened', { gate: id, kind: 'budget', requestId });
@@ -797,7 +802,7 @@ function positiveNumber(value: unknown, name: string): number {
 function workerConfig(args: Record<string, unknown>, provider: Provider): WorkerConfig {
   const optional = (name: string) => {
     const value = args[name];
-    if (value === undefined) return null;
+    if (value === undefined || value === null) return null;
     if (typeof value !== 'string' || !value.trim()) fail(`${name} must be a non-empty string.`);
     return (value as string).trim();
   };

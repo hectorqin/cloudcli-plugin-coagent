@@ -839,14 +839,26 @@ export class Store {
         budget_spawn_overrides=CASE WHEN ? THEN 0 ELSE budget_spawn_overrides END WHERE id=?`)
         .run(JSON.stringify(providerCaps), autoHandoffAfterMinutes, budgetTokens, Number(changed), Number(changed), runId);
       if (!changed) return [];
-      const ids = (this.db.prepare("SELECT id FROM gates WHERE run_id=? AND kind='budget' AND status='pending'")
-        .all(runId) as Row[]).map((row) => Number(row.id));
-      const expire = this.db.prepare("UPDATE gates SET status='expired', comment='budget changed', decided_at=? WHERE id=? AND status='pending'");
-      for (const id of ids) {
-        expire.run(this.ts(), id);
-        this.addEvent(runId, eventAgentId, 'gate_decided', { gate: id, kind: 'budget', status: 'expired', reason: 'budget changed' });
+      return this.clearBudgetSpawnAuthorizations(runId, eventAgentId, 'budget changed');
+    });
+  }
+  clearBudgetSpawnAuthorizations(runId: string, eventAgentId: string | null, reason: string): number[] {
+    return this.transaction(() => {
+      this.db.prepare('UPDATE runs SET budget_spawn_overrides=0 WHERE id=?').run(runId);
+      const rows = this.db.prepare(`SELECT g.id,g.delegation_request_id,r.lead_agent_id FROM gates g JOIN runs r ON r.id=g.run_id
+        WHERE g.run_id=? AND g.kind='budget' AND g.status='pending'`).all(runId) as Row[];
+      const expire = this.db.prepare("UPDATE gates SET status='expired', comment=?, decided_at=? WHERE id=? AND status='pending'");
+      for (const row of rows) {
+        const id = Number(row.id);
+        if (!Number(expire.run(reason, this.ts(), id).changes)) continue;
+        const requestId = s(row.delegation_request_id);
+        if (requestId) {
+          this.updateDelegationRequest(requestId, 'rejected', { error: reason });
+          this.addMessage(runId, null, String(row.lead_agent_id), 'system', `Delegation ${requestId} was cancelled because ${reason}.`);
+        }
+        this.addEvent(runId, eventAgentId, 'gate_decided', { gate: id, kind: 'budget', status: 'expired', reason });
       }
-      return ids;
+      return rows.map((row) => Number(row.id));
     });
   }
   markBudgetWarned(runId: string): boolean {
@@ -1084,9 +1096,9 @@ export class Store {
       ORDER BY id`).all(now) as Row[]).map(toMessage);
   }
   /** queued → cancelled for every message still waiting for an agent that will never take a turn again. */
-  cancelQueued(agentId: string): number {
-    return Number(this.db.prepare("UPDATE messages SET delivery_state = 'cancelled' WHERE to_agent = ? AND delivery_state = 'queued'")
-      .run(agentId).changes);
+  cancelQueued(agentId: string, preserveSilentResults = false): number {
+    return Number(this.db.prepare(`UPDATE messages SET delivery_state = 'cancelled' WHERE to_agent = ? AND delivery_state = 'queued'
+      ${preserveSilentResults ? "AND NOT (kind='result' AND delivery_policy='none')" : ''}`).run(agentId).changes);
   }
   /** Messages waiting for or carried by a turn (they need a worker slot). */
   pendingCount(agentId: string): number {
@@ -1095,7 +1107,8 @@ export class Store {
     return Number(r.n);
   }
   runHasPendingMessages(runId: string): boolean {
-    return !!this.db.prepare("SELECT 1 FROM messages WHERE run_id=? AND delivery_state IN ('queued','dispatching') LIMIT 1").get(runId);
+    return !!this.db.prepare(`SELECT 1 FROM messages WHERE run_id=? AND delivery_state IN ('queued','dispatching')
+      AND NOT (kind='result' AND delivery_policy='none' AND delivery_state='queued') LIMIT 1`).get(runId);
   }
   /** Whether a turn was ever started to deliver something to this agent. */
   everDispatched(agentId: string): boolean {
@@ -1272,6 +1285,11 @@ export class Store {
       AND subject_agent IS ?`).get(runId, kind, subjectAgent) as Row | undefined;
     return r ? toGate(r) : null;
   }
+  pendingUnboundBudgetGate(runId: string): GateDTO | null {
+    const r = this.db.prepare(`SELECT * FROM gates WHERE run_id=? AND kind='budget' AND status='pending'
+      AND delegation_request_id IS NULL ORDER BY id DESC LIMIT 1`).get(runId) as Row | undefined;
+    return r ? toGate(r) : null;
+  }
   /** pending → a terminal status. False when the gate was already decided (a decision is never overwritten). */
   decideGate(id: number, status: GateStatus, comment: string | null): boolean {
     return Number(this.db.prepare("UPDATE gates SET status = ?, comment = ?, decided_at = ? WHERE id = ? AND status = 'pending'")
@@ -1436,6 +1454,12 @@ export class Store {
   delegationRequestForGate(gateId: number): DelegationRequestDTO | null {
     const r = this.db.prepare('SELECT * FROM delegation_requests WHERE gate_id=?').get(gateId) as Row | undefined;
     return r ? toDelegationRequest(r) : null;
+  }
+  delegationRequestsForRecovery(): (DelegationRequestDTO & { gateStatus: GateStatus | null })[] {
+    return (this.db.prepare(`SELECT d.*,g.status AS gate_status FROM delegation_requests d LEFT JOIN gates g ON g.id=d.gate_id
+      WHERE (d.status='budget_pending' AND g.status='approved') OR (d.status='spawning' AND d.agent_id IS NULL)
+      ORDER BY d.created_at`).all() as Row[]).map((row) => ({ ...toDelegationRequest(row),
+      gateStatus: s(row.gate_status) as GateStatus | null }));
   }
   createDelegationRequest(requestId: string, runId: string, leadAgentId: string, args: Record<string, unknown>,
     status: DelegationRequestStatus = 'created'): DelegationRequestDTO {
