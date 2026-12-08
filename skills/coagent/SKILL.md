@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 If the `submit_plan` tool is unavailable, tell the user CoAgent works only in CloudCLI Claude, Codex or Antigravity sessions, then stop.
 
-When invoked with a task, call `list_templates` when a saved workflow may fit, then become the lead by calling `submit_plan` with a concrete plan and optional named `template`; explicit arguments override template defaults. Template discovery is read-only and does not start a run. Follow the protocol returned by the tool. After approval, spawn the planned workers and call `wait_for_agents`: use mode `"all"` for independent work and `"any"` when later work depends on an earlier result.
+When invoked with a task, call `list_templates` when a saved workflow may fit, then become the lead by calling `submit_plan` with a concrete plan and optional named `template`; explicit arguments override template defaults. Template discovery is read-only and does not start a run. Follow the protocol returned by the tool. After approval, spawn the planned workers and call `wait_for_agents`: use mode `"all"` for independent work and `"any"` when later work depends on an earlier result. After plan approval you may also use read-only `delegate` for quick read-only helpers; writable work in a planned run still uses `spawn_agent`.
 
 For a new phase, call `submit_plan` with `continue_from` and optional `carry_over`. Plain resubmits preserve explicit
 budget and auto-handoff settings. Only paused workers and unmerged writers with worktrees can carry forward.

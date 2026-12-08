@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { isProvider, PROVIDER_IDS, PROVIDER_SPECS, providerList, providerSpec } from '../src/shared/providers.js';
 import { PROVIDER_PERMISSION_MODES, markProviderWarning } from '../src/broker/provider-policy.js';
-import { registrationKeys } from '../src/broker/registration.js';
+import { installProviderSkills, registrationKeys, removeProviderSkills, SKILL_MARKER, SKILL_NAMES, skillSourcePath } from '../src/broker/registration.js';
 import { extractUsage } from '../src/broker/usage.js';
 import { Store } from '../src/broker/store.js';
 
@@ -26,9 +26,61 @@ describe('provider registry', () => {
     expect(envBased.slice(firstEnv).every(Boolean)).toBe(true);
   });
 
-  it('derives the permission-mode table and registration keys from the specs', () => {
+  it('derives the permission-mode table, Antigravity skillDir, and registration keys from the specs', () => {
     expect(PROVIDER_PERMISSION_MODES.codex).toEqual(['bypassPermissions', 'acceptEdits']);
-    expect(registrationKeys()).toEqual(['claude', 'claude-skill', 'codex', 'codex-skill', 'antigravity']);
+    expect(providerSpec('antigravity').skillDir).toEqual(['.agents', 'skills', 'coagent']);
+    expect(registrationKeys()).toEqual(['claude', 'claude-skill', 'codex', 'codex-skill', 'antigravity', 'antigravity-skill']);
+  });
+
+  it('installs and removes both coagent and coagent-delegate skills across providers without conflicting on shared ~/.agents/skills', () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), 'coagent-dual-skills-'));
+    try {
+      const shim = path.resolve('dist/mcp-shim.js');
+      expect(SKILL_NAMES).toEqual(['coagent', 'coagent-delegate']);
+      for (const name of SKILL_NAMES) {
+        const source = skillSourcePath(shim, name);
+        expect(fs.existsSync(source)).toBe(true);
+      }
+      expect(fs.readFileSync(skillSourcePath(shim, 'coagent'), 'utf8')).toContain('disable-model-invocation: true');
+      expect(fs.readFileSync(skillSourcePath(shim, 'coagent-delegate'), 'utf8')).not.toContain('disable-model-invocation');
+
+      const first = installProviderSkills(shim, { home });
+      expect(first).toEqual({
+        'claude-skill': 'registered (updated)',
+        'codex-skill': 'registered (updated)',
+        'antigravity-skill': 'registered (updated)',
+      });
+      for (const root of [path.join(home, '.claude', 'skills'), path.join(home, '.agents', 'skills')]) {
+        for (const name of SKILL_NAMES) {
+          expect(fs.existsSync(path.join(root, name, 'SKILL.md'))).toBe(true);
+          expect(fs.existsSync(path.join(root, name, SKILL_MARKER))).toBe(true);
+        }
+      }
+
+      // Idempotent second pass
+      expect(installProviderSkills(shim, { home })).toEqual({
+        'claude-skill': 'registered',
+        'codex-skill': 'registered',
+        'antigravity-skill': 'registered',
+      });
+
+      // Preserve a user-managed coagent skill while still managing coagent-delegate
+      const claudeCoagent = path.join(home, '.claude', 'skills', 'coagent');
+      fs.rmSync(path.join(claudeCoagent, SKILL_MARKER));
+      fs.writeFileSync(path.join(claudeCoagent, 'SKILL.md'), 'custom user skill');
+      const partialRemove = removeProviderSkills({ home });
+      expect(partialRemove).toEqual({
+        'claude-skill': 'skipped: user-managed skill',
+        'codex-skill': 'removed',
+        'antigravity-skill': 'removed',
+      });
+      expect(fs.readFileSync(path.join(claudeCoagent, 'SKILL.md'), 'utf8')).toBe('custom user skill');
+      expect(fs.existsSync(path.join(home, '.claude', 'skills', 'coagent-delegate'))).toBe(false);
+      expect(fs.existsSync(path.join(home, '.agents', 'skills', 'coagent'))).toBe(false);
+      expect(fs.existsSync(path.join(home, '.agents', 'skills', 'coagent-delegate'))).toBe(false);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
   });
 
   it('reads usage by the provider usage shape and ignores unknown providers', () => {

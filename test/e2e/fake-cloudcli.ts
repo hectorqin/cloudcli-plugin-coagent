@@ -5,11 +5,14 @@ import http from 'node:http';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { ElicitRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+
+export type FakeProvider = 'claude' | 'codex' | 'antigravity';
 
 export interface FakeSession {
   appId: string;
   providerId: string;
-  provider: 'claude' | 'codex';
+  provider: FakeProvider;
   projectPath: string;
   processing: boolean;
   turns: number;
@@ -20,6 +23,12 @@ export interface FakeTurn {
   session: FakeSession;
   message: string;
   request: Record<string, unknown>;
+  emit: (value: Record<string, unknown>) => void;
+}
+
+export interface CallShimOptions {
+  onElicit?: (params: Record<string, unknown>) => Promise<{ action: 'accept' | 'decline' | 'cancel'; content?: Record<string, unknown> }>;
+  onProgress?: (progress: { progress: number; total?: number; message?: string }) => void;
 }
 
 export class FakeTurnError extends Error { }
@@ -91,7 +100,7 @@ export class FakeCloudCli {
 
   busyNext(count = 1) { this.busy += count; }
 
-  createManagedSession(projectPath: string, provider: 'claude' | 'codex' = 'claude') {
+  createManagedSession(projectPath: string, provider: FakeProvider = 'claude') {
     return this.createSession(provider, projectPath);
   }
 
@@ -99,7 +108,7 @@ export class FakeCloudCli {
     return this.sessions.get(id) ?? [...this.sessions.values()].find((session) => session.providerId === id) ?? null;
   }
 
-  async callShim(session: FakeSession, name: string, args: Record<string, unknown>) {
+  async callShim(session: FakeSession, name: string, args: Record<string, unknown>, options: CallShimOptions = {}) {
     const env: Record<string, string> = {
       HOME: this.home,
       PATH: process.env.PATH ?? '/usr/bin:/bin',
@@ -113,14 +122,23 @@ export class FakeCloudCli {
     const transport = new StdioClientTransport({
       command: process.execPath, args: [this.shimPath], cwd: session.projectPath, env, stderr: 'pipe',
     });
-    const client = new Client({ name: 'fake-cloudcli', version: '1.0.0' }, { capabilities: {} });
+    const client = new Client({ name: 'fake-cloudcli', version: '1.0.0' }, { capabilities: options.onElicit ? { elicitation: {} } : {} });
+    if (options.onElicit) {
+      client.setRequestHandler(ElicitRequestSchema, async (req) => options.onElicit!(req.params as Record<string, unknown>));
+    }
     this.shimClients.set(client, transport);
     try {
       await client.connect(transport);
       const meta = session.provider === 'codex'
         ? { 'x-codex-turn-metadata': { thread_id: session.providerId, cwd: session.projectPath } }
-        : undefined;
-      const result = await client.callTool({ name, arguments: args, ...(meta ? { _meta: meta } : {}) });
+        : session.provider === 'antigravity'
+          ? { 'antigravity.google/conversation_id': session.providerId }
+          : undefined;
+      const result = await client.callTool(
+        { name, arguments: args, ...(meta ? { _meta: meta } : {}) },
+        undefined,
+        options.onProgress ? { onprogress: (progress) => options.onProgress!(progress as { progress: number; total?: number; message?: string }) } : undefined,
+      );
       const text = textOf(result as { content: unknown });
       if ('isError' in result && result.isError) throw new Error(`${name} failed: ${text}`);
       return text;
@@ -138,7 +156,7 @@ export class FakeCloudCli {
     }
   }
 
-  private createSession(provider: 'claude' | 'codex', projectPath: string) {
+  private createSession(provider: FakeProvider, projectPath: string) {
     const n = this.nextSession++;
     const session: FakeSession = {
       appId: `app-e2e-${n}`, providerId: `${provider}-e2e-${n}`, provider, projectPath,
@@ -181,7 +199,11 @@ export class FakeCloudCli {
     if (req.method !== 'POST' || url.pathname !== '/api/agent') { res.writeHead(404).end('not found'); return; }
     const input = await this.body(req);
     if (!input.projectPath || !input.provider || !input.message) { res.writeHead(400).end('invalid request'); return; }
-    const provider = input.provider === 'codex' ? 'codex' : 'claude';
+    const provider: FakeProvider = input.provider === 'codex'
+      ? 'codex'
+      : input.provider === 'antigravity'
+        ? 'antigravity'
+        : 'claude';
     const continuation = typeof input.sessionId === 'string';
     const session = continuation ? this.findSession(String(input.sessionId)) : this.createSession(provider, String(input.projectPath));
     if (!session) { res.writeHead(404).end('unknown session'); return; }
@@ -197,7 +219,7 @@ export class FakeCloudCli {
     const foundAgent = message.match(/^# coagent [\w-]+·([\w-]+)/)?.[1]
       ?? message.match(/agent id:\s*([\w-]+)/i)?.[1];
     if (foundAgent) session.agentId = foundAgent;
-    const turn = { session, message, request: input };
+    const turn: FakeTurn = { session, message, request: input, emit: (value) => this.event(res, value) };
     this.turns.push(turn);
     res.writeHead(200, { 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     this.event(res, { type: 'session-id', sessionId: session.appId });

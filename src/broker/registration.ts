@@ -7,6 +7,7 @@ import { PROVIDER_IDS, providerSpec, type McpRegistration } from '../shared/prov
 
 const exec = promisify(execFile);
 export const MCP_NAME = 'coagent';
+export const SKILL_NAMES = ['coagent', 'coagent-delegate'] as const;
 /** wait_for_agents and inline approvals keep a tool call open; both clients default to far shorter limits. */
 export const TOOL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 
@@ -14,6 +15,7 @@ export const TOOL_TIMEOUT_MS = 2 * 60 * 60 * 1000;
 export interface RegistrationPaths {
   home: string;
   sourceSkill?: string;
+  sourceSkillsDir?: string;
 }
 const defaultPaths = (): RegistrationPaths => ({ home: os.homedir() });
 
@@ -113,7 +115,18 @@ function writeAtomic(file: string, text: string, backup = true) {
   }
 }
 
-export const skillSourcePath = (shim: string) => path.resolve(path.dirname(shim), '..', 'skills', MCP_NAME, 'SKILL.md');
+export const skillSourcePath = (shim: string, name: string = MCP_NAME) =>
+  path.resolve(path.dirname(shim), '..', 'skills', name, 'SKILL.md');
+
+function resolveSkillSource(shim: string, p: RegistrationPaths, name: string): string {
+  if (p.sourceSkillsDir) return path.join(p.sourceSkillsDir, name, 'SKILL.md');
+  if (p.sourceSkill) {
+    return name === MCP_NAME
+      ? p.sourceSkill
+      : path.resolve(path.dirname(p.sourceSkill), '..', name, 'SKILL.md');
+  }
+  return skillSourcePath(shim, name);
+}
 
 /** Install only into a new directory or one carrying our ownership marker. */
 export function installSkill(source: string, directory: string): string {
@@ -194,8 +207,77 @@ async function unregisterMcp(mcp: McpRegistration, file: string): Promise<string
 export const registrationKeys = (): string[] => PROVIDER_IDS.flatMap((id) =>
   providerSpec(id).skillDir ? [id, `${id}-skill`] : [id]);
 
+function combineInstallStatuses(statuses: string[]): string {
+  const skipped = statuses.find((s) => s.startsWith('skipped:'));
+  if (skipped) return skipped;
+  return statuses.some((s) => s === 'registered (updated)') ? 'registered (updated)' : 'registered';
+}
+
+function combineRemoveStatuses(statuses: string[]): string {
+  const skipped = statuses.find((s) => s.startsWith('skipped:'));
+  return skipped ?? 'removed';
+}
+
 /**
- * Registers the shim as a user-level MCP server for every provider, plus the skill where the provider has one,
+ * Installs all shipped CoAgent skills (`coagent`, `coagent-delegate`) into each provider's skills root.
+ * Providers sharing the same root (e.g. Codex and Antigravity both use `~/.agents/skills`) are processed once per pass.
+ */
+export function installProviderSkills(shim: string, p = defaultPaths()): Record<string, string> {
+  const status: Record<string, string> = {};
+  const byRoot = new Map<string, string>();
+  for (const id of PROVIDER_IDS) {
+    const dir = providerSpec(id).skillDir;
+    if (!dir) continue;
+    const skillsRoot = path.dirname(path.join(p.home, ...dir));
+    const cached = byRoot.get(skillsRoot);
+    if (cached !== undefined) {
+      status[`${id}-skill`] = cached;
+      continue;
+    }
+    try {
+      const results = SKILL_NAMES.map((name) =>
+        installSkill(resolveSkillSource(shim, p, name), path.join(skillsRoot, name)));
+      const combined = combineInstallStatuses(results);
+      byRoot.set(skillsRoot, combined);
+      status[`${id}-skill`] = combined;
+    } catch (e) {
+      const failed = `failed: ${firstLine(e)}`;
+      byRoot.set(skillsRoot, failed);
+      status[`${id}-skill`] = failed;
+    }
+  }
+  return status;
+}
+
+/** Removes owned CoAgent skills from each provider's skills root, preserving user-managed skills. */
+export function removeProviderSkills(p = defaultPaths()): Record<string, string> {
+  const status: Record<string, string> = {};
+  const byRoot = new Map<string, string>();
+  for (const id of PROVIDER_IDS) {
+    const dir = providerSpec(id).skillDir;
+    if (!dir) continue;
+    const skillsRoot = path.dirname(path.join(p.home, ...dir));
+    const cached = byRoot.get(skillsRoot);
+    if (cached !== undefined) {
+      status[`${id}-skill`] = cached;
+      continue;
+    }
+    try {
+      const results = SKILL_NAMES.map((name) => removeSkill(path.join(skillsRoot, name)));
+      const combined = combineRemoveStatuses(results);
+      byRoot.set(skillsRoot, combined);
+      status[`${id}-skill`] = combined;
+    } catch (e) {
+      const failed = `not removed: ${firstLine(e)}`;
+      byRoot.set(skillsRoot, failed);
+      status[`${id}-skill`] = failed;
+    }
+  }
+  return status;
+}
+
+/**
+ * Registers the shim as a user-level MCP server for every provider, plus the skills where the provider has a skillDir,
  * idempotently. Claude's ~/.claude.json is rewritten by running Claude processes, so it goes through `claude mcp`.
  */
 export async function ensureRegistered(shim: string, node = process.execPath, p = defaultPaths()): Promise<Record<string, string>> {
@@ -205,13 +287,7 @@ export async function ensureRegistered(shim: string, node = process.execPath, p 
     try { status[id] = await registerMcp(spec.mcp, path.join(p.home, ...spec.mcp.file), node, shim); }
     catch (e) { status[id] = `failed: ${firstLine(e)}`; }
   }
-  const sourceSkill = p.sourceSkill ?? skillSourcePath(shim);
-  for (const id of PROVIDER_IDS) {
-    const dir = providerSpec(id).skillDir;
-    if (!dir) continue;
-    try { status[`${id}-skill`] = installSkill(sourceSkill, path.join(p.home, ...dir)); }
-    catch (e) { status[`${id}-skill`] = `failed: ${firstLine(e)}`; }
-  }
+  Object.assign(status, installProviderSkills(shim, p));
   return status;
 }
 
@@ -222,11 +298,6 @@ export async function unregister(p = defaultPaths()): Promise<Record<string, str
     try { status[id] = await unregisterMcp(spec.mcp, path.join(p.home, ...spec.mcp.file)); }
     catch (e) { status[id] = `not removed: ${firstLine(e)}`; }
   }
-  for (const id of PROVIDER_IDS) {
-    const dir = providerSpec(id).skillDir;
-    if (!dir) continue;
-    try { status[`${id}-skill`] = removeSkill(path.join(p.home, ...dir)); }
-    catch (e) { status[`${id}-skill`] = `not removed: ${firstLine(e)}`; }
-  }
+  Object.assign(status, removeProviderSkills(p));
   return status;
 }

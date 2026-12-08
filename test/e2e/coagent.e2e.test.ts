@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { promisify } from 'node:util';
 import { afterEach, describe, expect, test } from 'vitest';
-import { FakeCloudCli, FakeTurnError, spawnGrouped, type FakeSession, type FakeTurn } from './fake-cloudcli.js';
+import { FakeCloudCli, FakeTurnError, spawnGrouped, type CallShimOptions, type FakeSession, type FakeTurn } from './fake-cloudcli.js';
 
 const execFile = promisify(execFileCb);
 const projectRoot = path.resolve(import.meta.dirname, '../..');
@@ -157,9 +157,9 @@ async function makeFixture(onTurn: (turn: FakeTurn, host: FakeCloudCli) => Promi
     const response = await fetch(`http://127.0.0.1:${broker.port}/state`, { headers: { 'x-plugin-secret-apikey': fake.apiKey } });
     const body = await response.json() as any;
     const registration = body.setup?.registration;
-    return registration && Object.keys(registration).length === 5 ? registration : false;
+    return registration && Object.keys(registration).length === 6 ? registration : false;
   }, 'broker did not expose disabled registration state');
-  for (const key of ['claude', 'codex', 'antigravity', 'claude-skill', 'codex-skill']) {
+  for (const key of ['claude', 'codex', 'antigravity', 'claude-skill', 'codex-skill', 'antigravity-skill']) {
     assert.equal(setup[key], 'auto-register disabled', `${key} registration was not disabled`);
   }
   return fixture;
@@ -183,13 +183,17 @@ async function state(f: Fixture, runId?: string) {
   return request(f, `/state${runId ? `?run=${encodeURIComponent(runId)}` : ''}`);
 }
 
-async function leadCall(f: Fixture, name: string, args: Record<string, unknown>) {
-  return f.fake.callShim(f.lead, name, args);
+async function leadCall(f: Fixture, name: string, args: Record<string, unknown>, options?: CallShimOptions) {
+  return f.fake.callShim(f.lead, name, args, options);
 }
 
-async function approvePending(f: Fixture, runId: string, kind: 'plan' | 'merge') {
+async function decidePending(f: Fixture, runId: string, kind: 'plan' | 'merge' | 'budget', approve: boolean, comment = 'hermetic e2e') {
   const gate = await until(async () => (await state(f, runId)).current.gates.find((item: any) => item.kind === kind && item.status === 'pending'), `no pending ${kind} gate`);
-  return request(f, `/gates/${gate.id}`, { method: 'POST', body: JSON.stringify({ approve: true, comment: 'hermetic e2e' }) });
+  return request(f, `/gates/${gate.id}`, { method: 'POST', body: JSON.stringify({ approve, comment }) });
+}
+
+async function approvePending(f: Fixture, runId: string, kind: 'plan' | 'merge' | 'budget') {
+  return decidePending(f, runId, kind, true);
 }
 
 async function createRun(f: Fixture, autoReview = false) {
@@ -540,5 +544,227 @@ describe('hermetic CloudCLI chain', () => {
     const rework = detail.messages.find((message: any) => message.to === worker && message.body === 'retry-this-continuation');
     expect(rework.attempts).toBe(2);
     expect(fixture.fake.turns.filter((turn) => turn.session.agentId === worker)).toHaveLength(2);
+  });
+
+  test('delegate read-only helper creates an ad-hoc run without a plan gate, delivers result, and supports follow-up', async () => {
+    const fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (!id?.startsWith('reviewer-')) return;
+      await host.callShim(turn.session, 'report_result', {
+        agent_id: id,
+        summary: turn.session.turns === 1 ? 'Initial read-only review findings.' : 'Follow-up review confirmation.',
+      });
+    });
+
+    const firstReply = await leadCall(fixture, 'delegate', {
+      task: 'Inspect README.md without editing.',
+      provider: 'codex',
+      role: 'reviewer',
+    });
+    expect(firstReply).toContain('# Quick delegation session');
+    expect(firstReply).toContain('coagent://run/');
+    const helperId = firstReply.match(/codex·(reviewer-[\w-]+)/)?.[1];
+    assert.ok(helperId, `could not parse helper id from ${firstReply}`);
+
+    const summary = await until(async () => (await state(fixture)).runs.find((r: any) => r.projectPath === fixture.repo), 'ad-hoc run not created');
+    expect(summary.kind).toBe('adhoc');
+    expect(summary.planStatus).toBe('none');
+
+    const afterFirst = await until(async () => {
+      const detail = (await state(fixture, summary.id)).current;
+      const helper = detail.agents.find((a: any) => a.id === helperId);
+      const delivered = detail.messages.find((m: any) => m.from === helperId && m.kind === 'result' && m.state === 'delivered');
+      return helper?.status === 'ended' && !helper.busy && delivered ? detail : false;
+    }, 'read-only helper did not auto-end and deliver result');
+    expect(afterFirst.gates).toHaveLength(0);
+    expect(afterFirst.agents.find((a: any) => a.id === helperId).worktreePath).toBeNull();
+    expect(fixture.fake.turns.some((t) => !t.session.agentId && t.message.includes('Initial read-only review findings.'))).toBe(true);
+
+    // Follow-up via send_message reopens the read-only helper in its existing session
+    await leadCall(fixture, 'send_message', { to: helperId, body: 'Double check edge cases.' });
+    await until(async () => {
+      const detail = (await state(fixture, summary.id)).current;
+      const helperSession = [...fixture.fake.sessions.values()].find((s) => s.agentId === helperId);
+      const delivered = detail.messages.filter((m: any) => m.from === helperId && m.kind === 'result' && m.state === 'delivered');
+      return helperSession?.turns === 2 && delivered.length === 2;
+    }, 'follow-up on read-only helper did not complete');
+    expect(fixture.fake.turns.some((t) => !t.session.agentId && t.message.includes('Follow-up review confirmation.'))).toBe(true);
+  });
+
+  test('delegate writable helper supports both direct merge and send-to-review before merge on unreviewed gates', async () => {
+    const fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (!id) return;
+      if (id.startsWith('coder-')) {
+        const filename = turn.message.includes('DIRECT_FILE') ? 'direct.txt' : 'reviewed.txt';
+        await writeAndCommit(turn, filename, `from ${id}\n`, `feat: add ${filename}`);
+        await host.callShim(turn.session, 'report_result', {
+          agent_id: id, summary: `Added ${filename}.`, files: [filename],
+        });
+      } else if (id.startsWith('reviewer-')) {
+        await host.callShim(turn.session, 'report_review', { agent_id: id, verdict: 'pass', findings: [] });
+      }
+    });
+
+    // Path 1: Direct merge of an unreviewed ad-hoc writer
+    const directReply = await leadCall(fixture, 'delegate', {
+      task: 'Write DIRECT_FILE and report.',
+      provider: 'antigravity',
+      write: true,
+    });
+    const writer1 = directReply.match(/antigravity·(coder-[\w-]+)/)?.[1];
+    assert.ok(writer1, `could not parse writer1 from ${directReply}`);
+    const runId = (await until(async () => (await state(fixture)).runs.find((r: any) => r.projectPath === fixture.repo), 'adhoc run missing')).id as string;
+    await reported(fixture, runId, writer1);
+    await leadCall(fixture, 'request_merge', { worker: writer1 });
+    const unreviewedGate1 = await until(
+      async () => (await state(fixture, runId)).current.gates.find((g: any) => g.kind === 'merge' && g.subjectAgent === writer1 && g.status === 'pending'),
+      'direct merge gate not opened',
+    );
+    expect(unreviewedGate1.unreviewed).toBe(true);
+    await request(fixture, `/gates/${unreviewedGate1.id}`, { method: 'POST', body: JSON.stringify({ approve: true, comment: 'direct merge' }) });
+    await until(async () => (await state(fixture, runId)).current.agents.find((a: any) => a.id === writer1)?.status === 'merged', 'writer1 did not merge');
+    expect(fs.readFileSync(path.join(fixture.repo, 'direct.txt'), 'utf8')).toBe(`from ${writer1}\n`);
+
+    // Path 2: Send unreviewed merge gate for cross-provider review, then merge after pass
+    const reviewReply = await leadCall(fixture, 'delegate', {
+      task: 'Write REVIEWED_FILE and report.',
+      provider: 'antigravity',
+      write: true,
+    });
+    const writer2 = reviewReply.match(/antigravity·(coder-[\w-]+)/)?.[1];
+    assert.ok(writer2, `could not parse writer2 from ${reviewReply}`);
+    await reported(fixture, runId, writer2);
+    await leadCall(fixture, 'request_merge', { worker: writer2 });
+    const unreviewedGate2 = await until(
+      async () => (await state(fixture, runId)).current.gates.find((g: any) => g.kind === 'merge' && g.subjectAgent === writer2 && g.status === 'pending'),
+      'second unreviewed merge gate not opened',
+    );
+    expect(unreviewedGate2.unreviewed).toBe(true);
+    expect(unreviewedGate2.reviewProvider).toBeTruthy();
+
+    // Trigger "先让另一 provider 审查"
+    await request(fixture, `/gates/${unreviewedGate2.id}/review`, { method: 'POST', body: '{}' });
+    await until(
+      async () => (await state(fixture, runId)).current.reviews.some((r: any) => r.subjectWorker === writer2 && r.status === 'passed'),
+      'review triggered from merge gate did not pass',
+    );
+    expect((await state(fixture, runId)).current.gates.find((g: any) => g.id === unreviewedGate2.id)?.status).toBe('expired');
+
+    await leadCall(fixture, 'request_merge', { worker: writer2 });
+    const reviewedGate = await until(
+      async () => (await state(fixture, runId)).current.gates.find((g: any) => g.kind === 'merge' && g.subjectAgent === writer2 && g.status === 'pending'),
+      'post-review merge gate not opened',
+    );
+    expect(reviewedGate.unreviewed).toBe(false);
+    await request(fixture, `/gates/${reviewedGate.id}`, { method: 'POST', body: JSON.stringify({ approve: true, comment: 'merged after review' }) });
+    await until(async () => (await state(fixture, runId)).current.agents.find((a: any) => a.id === writer2)?.status === 'merged', 'writer2 did not merge');
+    expect(fs.readFileSync(path.join(fixture.repo, 'reviewed.txt'), 'utf8')).toBe(`from ${writer2}\n`);
+  });
+
+  test('delegate over budget with wait:true supports inline elicitation chaining and non-inline tab approval', async () => {
+    const fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (!id?.startsWith('helper-')) return;
+      if (turn.message.includes('BURN_BUDGET')) {
+        turn.emit({
+          kind: 'status', text: 'token_budget', provider: turn.session.provider,
+          tokenBudget: { used: 150, total: 200000, inputTokens: 100, outputTokens: 50 },
+        });
+      }
+      await host.callShim(turn.session, 'report_result', {
+        agent_id: id,
+        summary: turn.message.includes('INLINE_OVER') ? 'Inline budget helper completed.' : 'Tab budget helper completed.',
+      });
+    });
+
+    await request(fixture, '/config', { method: 'PUT', body: JSON.stringify({ adhocBudgetTokens: 100 }) });
+
+    // Establish usage above the 100-token ad-hoc budget
+    const first = await leadCall(fixture, 'delegate', { task: 'BURN_BUDGET', provider: 'codex', wait: true });
+    expect(first).toContain('Tab budget helper completed.');
+    const runId = (await until(async () => (await state(fixture)).runs.find((r: any) => r.projectPath === fixture.repo), 'adhoc run missing')).id as string;
+    await until(async () => {
+      const usage = (await state(fixture, runId)).current.run.usage;
+      return (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0) >= 150;
+    }, 'usage did not exceed budget');
+
+    // 1. Inline approval (Claude with elicitation) + wait:true -> approves, fetches agentId by same request_id, emits progress, waits to completion
+    const progressMessages: string[] = [];
+    let elicited = 0;
+    const inlineReply = await leadCall(fixture, 'delegate', {
+      task: 'INLINE_OVER', provider: 'codex', wait: true,
+    }, {
+      onElicit: async () => {
+        elicited++;
+        return { action: 'accept', content: { decision: 'approve', comment: 'allow once' } };
+      },
+      onProgress: (p) => { if (p.message) progressMessages.push(p.message); },
+    });
+    expect(elicited).toBe(1);
+    expect(inlineReply).toContain('Inline budget helper completed.');
+    expect(progressMessages.some((m) => /helper-[\w-]+/.test(m) && m.includes(`coagent://run/${runId}`))).toBe(true);
+    // Exactly 2 helpers so far (burn + inline over-budget), proving no duplicate spawn
+    expect((await state(fixture, runId)).current.agents.filter((a: any) => a.role === 'helper')).toHaveLength(2);
+
+    // 2. Non-inline client (no elicitation capability) -> returns budget gate without blocking; tab approval spawns worker once
+    const nonInlineReply = await leadCall(fixture, 'delegate', { task: 'TAB_OVER', provider: 'codex', wait: true });
+    expect(nonInlineReply).toMatch(/budget_pending.*gate #\d+/i);
+    expect(nonInlineReply).toContain(`coagent://run/${runId}`);
+    await approvePending(fixture, runId, 'budget');
+    await until(async () => {
+      const helpers = (await state(fixture, runId)).current.agents.filter((a: any) => a.role === 'helper');
+      return helpers.length === 3 && helpers.every((h: any) => h.status === 'ended' && !h.busy);
+    }, 'tab-approved over-budget helper did not spawn and finish');
+  });
+
+  test('ad-hoc run in-place upgrade reverts to adhoc on rejection and upgrades to planned on approval', async () => {
+    const fixture = await makeFixture(async (turn, host) => {
+      const id = turn.session.agentId;
+      if (!id) return;
+      if (id.startsWith('helper-') || id.startsWith('coder-')) {
+        await host.callShim(turn.session, 'report_result', { agent_id: id, summary: `${id} done.` });
+      }
+    });
+
+    await leadCall(fixture, 'delegate', { task: 'Initial ad-hoc check', provider: 'codex' });
+    const runId = (await until(async () => (await state(fixture)).runs.find((r: any) => r.projectPath === fixture.repo), 'adhoc run missing')).id as string;
+    await expect(leadCall(fixture, 'spawn_agent', { role: 'coder', provider: 'claude', task: 'blocked in adhoc' }))
+      .rejects.toThrow(/Ad-hoc runs use delegate/i);
+
+    // Submit upgrade plan -> upgrade_pending blocks delegate
+    await leadCall(fixture, 'submit_plan', { plan: 'Upgrade attempt 1' });
+    let runState = (await state(fixture, runId)).current.run;
+    expect(runState.kind).toBe('adhoc');
+    expect(runState.upgradeStatus).toBe('pending');
+    expect(runState.planStatus).toBe('pending');
+    await expect(leadCall(fixture, 'delegate', { task: 'blocked during upgrade', provider: 'codex' }))
+      .rejects.toThrow(/waiting for plan approval/i);
+
+    // Reject upgrade -> reverts cleanly to adhoc and delegate works again
+    await decidePending(fixture, runId, 'plan', false, 'stay lightweight');
+    runState = (await state(fixture, runId)).current.run;
+    expect(runState.kind).toBe('adhoc');
+    expect(runState.upgradeStatus).toBe('none');
+    expect(runState.planStatus).toBe('none');
+    await expect(leadCall(fixture, 'delegate', { task: 'Still ad-hoc after rejection', provider: 'codex' }))
+      .resolves.toContain('delegated');
+
+    // Submit upgrade plan again & approve -> atomically transitions to planned
+    await leadCall(fixture, 'submit_plan', { plan: 'Upgrade attempt 2' });
+    await decidePending(fixture, runId, 'plan', true, 'proceed formally');
+    runState = (await state(fixture, runId)).current.run;
+    expect(runState.kind).toBe('planned');
+    expect(runState.upgradeStatus).toBe('none');
+    expect(runState.planStatus).toBe('approved');
+    await until(async () => !(await state(fixture, runId)).current.agents.find((a: any) => a.role === 'lead')?.busy, 'lead delivery stayed busy');
+
+    // Planned run accepts spawn_agent and read-only delegate, but rejects writable delegate
+    await expect(leadCall(fixture, 'delegate', { task: 'writable rejected in planned', write: true, provider: 'codex' }))
+      .rejects.toThrow(/use spawn_agent/i);
+    await expect(leadCall(fixture, 'delegate', { task: 'read-only allowed in planned', provider: 'codex' }))
+      .resolves.toContain('delegated');
+    const spawned = await leadCall(fixture, 'spawn_agent', { role: 'coder', provider: 'claude', task: 'Formal planned task' });
+    expect(spawned).toMatch(/Spawned coder-/);
   });
 });

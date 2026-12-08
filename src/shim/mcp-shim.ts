@@ -7,6 +7,7 @@
  * Two calls stay open the way a native subagent call does: wait_for_agents (polls the broker until the workers
  * are done) and, for Claude leads, submit_plan/request_merge (asks the user inline via MCP elicitation).
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
@@ -29,11 +30,18 @@ export const BROKER_RETRY_LIMIT_MS = Number.isFinite(configuredRetryLimit) && co
   ? configuredRetryLimit
   : DEFAULT_BROKER_RETRY_LIMIT_MS;
 
-type Extra = {
+export type Extra = {
   _meta?: Record<string, unknown>;
   signal: AbortSignal;
   sendNotification: (n: { method: 'notifications/progress'; params: Record<string, unknown> }) => Promise<void>;
 };
+
+export interface InlineServer {
+  server: {
+    getClientCapabilities(): { elicitation?: unknown } | undefined;
+    elicitInput: McpServer['server']['elicitInput'];
+  };
+}
 
 interface CallOptions {
   runtimeFile?: string;
@@ -42,6 +50,7 @@ interface CallOptions {
   retryMaxMs?: number;
   signal?: AbortSignal;
   fetchFn?: typeof fetch;
+  idempotent?: boolean;
   onRetry?: (message: string, elapsedMs: number) => void | Promise<void>;
 }
 
@@ -134,7 +143,7 @@ export async function call(
         });
       } catch (error) {
         if (aborted(options.signal) || (error instanceof Error && error.name === 'AbortError')) return abortText();
-        if (!retryableConnectError(error)) {
+        if (!options.idempotent && !retryableConnectError(error)) {
           return { ok: false, text: `CoAgent broker connection failed and was not retried because delivery may have begun: ${(error as Error).message}` };
         }
         lastReason = `connection failed: ${(error as Error).message}`;
@@ -148,8 +157,12 @@ export async function call(
             const body = (await res.json()) as ToolResponse | { error: string };
             return 'text' in body ? body : { ok: false, text: `broker error: ${body.error}` };
           } catch (error) {
-            // A response proves the request reached the broker, so repeating it could duplicate a mutation.
-            return { ok: false, text: `CoAgent broker returned an invalid response: ${(error as Error).message}` };
+            if (options.idempotent) {
+              lastReason = `invalid response: ${(error as Error).message}`;
+            } else {
+              // A response proves the request reached the broker, so repeating it could duplicate a mutation.
+              return { ok: false, text: `CoAgent broker returned an invalid response: ${(error as Error).message}` };
+            }
           }
         }
       }
@@ -228,11 +241,20 @@ const DECISION_SCHEMA = {
   required: ['decision'],
 };
 
+interface InlineTesting {
+  pollMs?: number;
+  callOptions?: CallOptions;
+  gateLimitMs?: number;
+}
+
 /**
  * Asks the user inside the lead's own chat (MCP elicitation), while also watching the broker so a decision made in
  * the CoAgent tab wins too. Falls back to the asynchronous gate when the client cannot show the form.
  */
-async function decideInline(server: McpServer, opened: ToolResponse, caller: Caller, extra: Extra, progress: ProgressState) {
+async function decideInlineResult(
+  server: InlineServer, opened: ToolResponse, caller: Caller, extra: Extra, progress: ProgressState,
+  testing: InlineTesting = {},
+): Promise<ToolResponse> {
   const gate = opened.gate!;
   const files = gate.snapshot?.files ?? [];
   const fileSummary = files.length ? `\n\nFiles (${files.length}):\n${files.slice(0, 30).map((f) => {
@@ -245,31 +267,182 @@ async function decideInline(server: McpServer, opened: ToolResponse, caller: Cal
   const formAbort = new AbortController();
   const watchAbort = new AbortController();
   extra.signal.addEventListener('abort', () => { formAbort.abort(); watchAbort.abort(); }, { once: true });
+  const limitMs = testing.gateLimitMs ?? GATE_LIMIT_MS;
 
   const form = server.server.elicitInput(
     { message: `${gate.title}\n\n${gate.body}${fileSummary}`, requestedSchema: DECISION_SCHEMA },
-    { signal: formAbort.signal, timeout: GATE_LIMIT_MS },
+    { signal: formAbort.signal, timeout: limitMs },
   ).then((r) => ({ from: 'form' as const, r }), () => ({ from: 'form' as const, r: null }));
-  const watch = pollUntilDone('gate_wait', { gate: gate.id }, caller, extra, GATE_LIMIT_MS, watchAbort.signal, progress)
-    .then((r) => ({ from: 'tab' as const, r }));
+  const watch = pollUntilDone('gate_wait', { gate: gate.id }, caller, extra, limitMs, watchAbort.signal, progress, {
+    pollMs: testing.pollMs, callOptions: testing.callOptions,
+  }).then((r) => ({ from: 'tab' as const, r }));
 
   const first = await Promise.race([form, watch]);
   watchAbort.abort(); // stop polling (and holding the lead's inbox) whichever way it went
   if (first.from === 'tab') {
     formAbort.abort(); // retract the form: decided in the tab (or we stopped waiting)
     // Still pending only when the wait hit its limit: leave the gate open in the tab.
-    return reply(first.r.pending ? { ok: true, text: opened.text } : { ok: first.r.ok, text: prefix + first.r.text });
+    return first.r.pending ? { ok: true, text: opened.text } : { ok: first.r.ok, text: prefix + first.r.text };
   }
   const answer = first.r;
   if (!answer || answer.action !== 'accept') {
     // Declined, dismissed, or the client cannot show forms (e.g. an unattended run): keep the gate open in the tab.
-    return reply({ ok: true, text: opened.text });
+    return { ok: true, text: opened.text };
   }
   const content = (answer.content ?? {}) as Record<string, unknown>;
   const decided = await call('gate_decide', {
     gate: gate.id, approve: content.decision === 'approve', comment: typeof content.comment === 'string' ? content.comment : '',
-  }, caller, callOptions(extra, progress));
-  return reply({ ok: decided.ok, text: prefix + decided.text });
+  }, caller, callOptions(extra, progress, extra.signal, testing.callOptions));
+  return { ok: decided.ok, text: prefix + decided.text };
+}
+
+async function decideInline(server: InlineServer, opened: ToolResponse, caller: Caller, extra: Extra, progress: ProgressState) {
+  return reply(await decideInlineResult(server, opened, caller, extra, progress));
+}
+
+export interface DelegateTesting {
+  requestId?: string;
+  waitLimitMs?: number;
+  gateLimitMs?: number;
+  pollMs?: number;
+  callOptions?: CallOptions;
+}
+
+function supportsInlineApproval(server: InlineServer, caller: Caller): boolean {
+  // Inline approval only for Claude: CloudCLI bridges Claude's elicitation to the chat, not Codex's.
+  return !!server.server.getClientCapabilities()?.elicitation
+    && !!caller.provider
+    && providerSpec(caller.provider).inlineApproval === true;
+}
+
+function extractPreface(text: string): string {
+  const sep = '\n\n---\n\n';
+  return text.includes(sep) ? `${text.split(sep)[0]}${sep}` : '';
+}
+
+/**
+ * Sends a `delegate` call with a shim-generated idempotent `request_id`, handles optional inline budget approval,
+ * emits a tracking progress notification as soon as the worker spawns, and chains into `wait_for_agents` when `wait: true`.
+ */
+export async function executeDelegate(
+  server: InlineServer,
+  args: Record<string, unknown>,
+  caller: Caller,
+  extra: Extra,
+  progress: ProgressState = createProgressState(extra),
+  testing: DelegateTesting = {},
+): Promise<ToolResponse> {
+  const { wait, ...rest } = args;
+  const shouldWait = wait === true;
+  const requestId = testing.requestId ?? `delegate-${crypto.randomUUID()}`;
+  const brokerArgs: Record<string, unknown> = { ...rest, request_id: requestId };
+  const idempotentOpts = (signal: AbortSignal = extra.signal) =>
+    callOptions(extra, progress, signal, { ...testing.callOptions, idempotent: true });
+
+  let res = await call('delegate', brokerArgs, caller, idempotentOpts());
+  if (!res.ok) return res;
+  const prefix = extractPreface(res.text);
+
+  if (res.gate) {
+    if (!supportsInlineApproval(server, caller)) {
+      const tabHint = res.delegation?.tabUrl
+        ? ` Approve or reject in the CoAgent tab (${res.delegation.tabUrl}); once approved, the broker will spawn the worker automatically.`
+        : '';
+      const gateDetail = res.gate.body && !res.text.includes(res.gate.body) ? ` ${res.gate.body}` : '';
+      return { ...res, text: `${res.text}${gateDetail}${tabHint}` };
+    }
+
+    const inline = await decideInlineResult(server, res, caller, extra, progress, {
+      pollMs: testing.pollMs, callOptions: testing.callOptions, gateLimitMs: testing.gateLimitMs,
+    });
+    if (extra.signal.aborted) {
+      const tab = res.delegation?.tabUrl ? ` (${res.delegation.tabUrl})` : '';
+      return {
+        ok: false,
+        gate: res.gate,
+        delegation: res.delegation,
+        text: `${prefix}Wait for budget approval cancelled for delegation ${requestId} (gate #${res.gate.id}). `
+          + `Approve or reject in the CoAgent tab${tab}; once approved, the broker will spawn the worker automatically.`,
+      };
+    }
+    // Query the idempotent delegation state by the same request_id; broker returns existing status without respawning.
+    const statusRes = await call('delegate', brokerArgs, caller, idempotentOpts());
+    if (!statusRes.ok) return statusRes;
+    const delegation = statusRes.delegation;
+    if (!delegation) return inline;
+    if (delegation.status === 'rejected') {
+      return {
+        ...statusRes,
+        ok: true,
+        text: `${prefix}Delegation ${delegation.requestId} was rejected`
+          + `${delegation.gateId ? ` at gate #${delegation.gateId}` : ''}`
+          + `${delegation.error ? `: ${delegation.error}` : ''}. No worker was spawned.`,
+      };
+    }
+    if (delegation.status === 'failed') {
+      return {
+        ...statusRes,
+        ok: false,
+        text: `${prefix}Delegation ${delegation.requestId} failed to spawn`
+          + `${delegation.error ? `: ${delegation.error}` : ''}. Track it at ${delegation.tabUrl}.`,
+      };
+    }
+    if (delegation.status !== 'spawned' || !delegation.agentId) {
+      const tabHint = delegation.tabUrl
+        ? ` Approve or reject in the CoAgent tab (${delegation.tabUrl}); once approved, the broker will spawn the worker automatically.`
+        : '';
+      return { ...statusRes, gate: res.gate, ok: true, text: `${prefix}${statusRes.text}${tabHint}` };
+    }
+    res = { ...statusRes, text: `${prefix}${statusRes.text}` };
+  }
+
+  const delegation = res.delegation;
+  if (!delegation?.agentId) return res;
+  const { agentId, provider, tabUrl } = delegation;
+  await sendProgress(extra, progress, `${provider}·${agentId} spawned. Track it at ${tabUrl}`);
+
+  if (!shouldWait) return res;
+
+  if (extra.signal.aborted) {
+    return {
+      ok: false,
+      delegation,
+      text: `${prefix}Wait cancelled for ${provider}·${agentId}. Cancelling wait does not cancel the background worker — `
+        + `it is still running in the background. Track it at ${tabUrl} (or use wait_for_agents / end_agent).`,
+    };
+  }
+
+  const waited = await pollUntilDone(
+    'wait_for_agents',
+    { agents: [agentId] },
+    caller,
+    extra,
+    testing.waitLimitMs ?? WAIT_LIMIT_MS,
+    extra.signal,
+    progress,
+    { pollMs: testing.pollMs, callOptions: testing.callOptions },
+  );
+
+  if (extra.signal.aborted) {
+    return {
+      ...waited,
+      ok: false,
+      delegation,
+      text: `${prefix}Wait cancelled for ${provider}·${agentId}. Cancelling wait does not cancel the background worker — `
+        + `it is still running in the background. Track it at ${tabUrl} (or use wait_for_agents / end_agent).`,
+    };
+  }
+
+  const stillRunningOrPaused = waited.pending === true
+    || !waited.ok
+    || /Stopped waiting after the time limit|Still working:|Paused by a provider limit/i.test(waited.text);
+  if (stillRunningOrPaused) {
+    const suffix = `\n\nWorker ${provider}·${agentId} is still running in the background `
+      + `(cancelling or ending wait does not cancel the background worker). Track it at ${tabUrl}.`;
+    return { ...waited, delegation, text: `${prefix}${waited.text}${suffix}` };
+  }
+
+  return { ...waited, delegation, text: `${prefix}${waited.text}` };
 }
 
 const agentId = z.string().optional()
@@ -324,6 +497,31 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       effort: z.string().optional().describe('Provider reasoning effort for this worker.'),
       auto_review: z.boolean().optional().describe('Automatically request review after each report_result.'),
       max_rounds: z.number().int().positive().optional().describe('Automatic review cap (default 3).'),
+    },
+  },
+  {
+    name: 'delegate',
+    description: 'Quickly delegate a self-contained task to another AI provider (Claude, Codex, or Antigravity) without '
+      + 'writing a plan. Use when the user asks to hand a task to another provider to inspect, review, or edit, or starts '
+      + 'a message with #claude, #codex, #agy, #antigravity, or #provider:model. Read-only by default (role "helper"); '
+      + 'pass a writable role ("coder"/"tester") or write:true (only when omitting role) for an isolated git worktree. '
+      + 'Pass wait:true to block until the helper finishes, or notify:"none" to keep the result silent in the tab/inbox.',
+    shape: {
+      task: z.string().describe('Self-contained task: goal, relevant files, constraints, and expected output.'),
+      provider: z.enum(PROVIDER_IDS).optional()
+        .describe('Target provider (claude, codex, or antigravity). Defaults to an available provider different from the caller.'),
+      role: z.enum(['helper', 'reviewer', 'planner', 'coder', 'tester']).optional()
+        .describe('Built-in role: helper, reviewer, planner (read-only) or coder, tester (writable). Defaults to helper, or coder when write:true.'),
+      write: z.boolean().optional()
+        .describe('Shorthand when role is omitted: true picks coder (writable worktree), false/omitted picks helper (read-only).'),
+      model: z.string().optional().describe('Provider model identifier (e.g. from #provider:model).'),
+      effort: z.string().optional().describe('Provider reasoning effort.'),
+      permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
+        .describe('Provider permission mode; read-only helpers default to "plan" on Claude and Antigravity.'),
+      wait: z.boolean().optional()
+        .describe('Wait until the delegated helper finishes (default false). Cancelling the wait does not cancel the background worker.'),
+      notify: z.enum(['each', 'none']).optional()
+        .describe('Result delivery policy for ad-hoc runs: "each" (default) delivers when idle; "none" keeps the result silent in tab/inbox.'),
     },
   },
   {
@@ -450,10 +648,12 @@ async function main() {
         return reply(await pollUntilDone(t.name, args, caller, extra, WAIT_LIMIT_MS, extra.signal, progress));
       }
 
+      if (t.name === 'delegate') {
+        return reply(await executeDelegate(server, args, caller, extra, progress));
+      }
+
       const res = await call(t.name, args, caller, callOptions(extra, progress));
-      // Inline approval only for Claude: CloudCLI bridges Claude's elicitation to the chat, not Codex's.
-      const canAsk = !!server.server.getClientCapabilities()?.elicitation && !!caller.provider && providerSpec(caller.provider).inlineApproval === true;
-      if (res.ok && res.gate && canAsk) return decideInline(server, res, caller, extra, progress);
+      if (res.ok && res.gate && supportsInlineApproval(server, caller)) return decideInline(server, res, caller, extra, progress);
       return reply(res);
     });
   }

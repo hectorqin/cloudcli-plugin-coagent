@@ -63,6 +63,7 @@ export const PROVIDER_SPECS: readonly ProviderSpec[] = [
     defaultCap: 1,
     tosWarning: 'Google 条款可能将此用法视为第三方 agent 循环，存在封号风险；建议改用 API key 实例。',
     mcp: { kind: 'mcp-json', file: ['.gemini', 'config', 'mcp_config.json'], toolTimeoutKey: 'timeoutSeconds' },
+    skillDir: ['.agents', 'skills', 'coagent'],
   },
   {
     id: 'codex',
