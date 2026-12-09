@@ -1,0 +1,526 @@
+From e7258a8d3541e1b4690334a3d5aedbb444f2e2e2 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 04:11:28 +0000
+Subject: [PATCH] feat(sidebar): show child session counts and quick archive
+ for idle children
+
+Rows that started child sessions now show a compact count badge that
+toggles the branch like the chevron. The count covers nested children,
+and while the branch is collapsed a pulse marks hidden children that
+still have a turn in flight or background work running.
+
+Finished child rows can be archived in place via a sibling button (not
+nested in the link), shown on hover/focus and always in the compact
+layout. Running and background children never offer it. The finished
+age gets a tooltip.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/modules/i18n/locales/en/sidebar.json      |   9 +-
+ src/modules/i18n/locales/zh-CN/sidebar.json   |   7 +-
+ .../sidebar/SidebarChildSessionItem.tsx       | 152 +++++++++++-------
+ .../sidebar/SidebarProjectSessions.tsx        | 118 +++++++++++++-
+ .../sidebar/tests/childSessionsView.test.tsx  |  89 ++++++++++
+ 5 files changed, 311 insertions(+), 64 deletions(-)
+
+diff --git a/src/modules/i18n/locales/en/sidebar.json b/src/modules/i18n/locales/en/sidebar.json
+index 92dd195b..653fdc6c 100644
+--- a/src/modules/i18n/locales/en/sidebar.json
++++ b/src/modules/i18n/locales/en/sidebar.json
+@@ -46,7 +46,14 @@
+     "deleteSelected_one": "Delete {{count}} session",
+     "deleteSelected_other": "Delete {{count}} sessions",
+     "expandForks": "Expand forks of {{session}}",
+-    "collapseForks": "Collapse forks of {{session}}"
++    "collapseForks": "Collapse forks of {{session}}",
++    "showChildSessions_one": "Show {{count}} child session of {{session}}",
++    "showChildSessions_other": "Show {{count}} child sessions of {{session}}",
++    "hideChildSessions_one": "Hide {{count}} child session of {{session}}",
++    "hideChildSessions_other": "Hide {{count}} child sessions of {{session}}",
++    "collapsedChildrenRunning": "A hidden child session is still running",
++    "archiveChildSession": "Archive child session {{session}}",
++    "childSessionFinished": "Finished · last active {{age}}"
+   },
+   "tooltips": {
+     "viewEnvironments": "View Environments",
+diff --git a/src/modules/i18n/locales/zh-CN/sidebar.json b/src/modules/i18n/locales/zh-CN/sidebar.json
+index 4c5e0991..14b479e0 100644
+--- a/src/modules/i18n/locales/zh-CN/sidebar.json
++++ b/src/modules/i18n/locales/zh-CN/sidebar.json
+@@ -46,7 +46,12 @@
+     "deleteSelected_one": "删除 {{count}} 个会话",
+     "deleteSelected_other": "删除 {{count}} 个会话",
+     "expandForks": "展开 {{session}} 的分支",
+-    "collapseForks": "折叠 {{session}} 的分支"
++    "collapseForks": "折叠 {{session}} 的分支",
++    "showChildSessions_other": "显示 {{session}} 的 {{count}} 个子会话",
++    "hideChildSessions_other": "隐藏 {{session}} 的 {{count}} 个子会话",
++    "collapsedChildrenRunning": "折叠的子会话中仍有任务在运行",
++    "archiveChildSession": "归档子会话 {{session}}",
++    "childSessionFinished": "已完成 · 最后活动 {{age}}"
+   },
+   "tooltips": {
+     "viewEnvironments": "查看环境",
+diff --git a/src/modules/sidebar/SidebarChildSessionItem.tsx b/src/modules/sidebar/SidebarChildSessionItem.tsx
+index e024d6d2..62d868ad 100644
+--- a/src/modules/sidebar/SidebarChildSessionItem.tsx
++++ b/src/modules/sidebar/SidebarChildSessionItem.tsx
+@@ -1,5 +1,5 @@
+ import { memo } from 'react';
+-import { Loader2 } from 'lucide-react';
++import { Archive, Loader2 } from 'lucide-react';
+ import type { TFunction } from 'i18next';
+ 
+ import { LLMProviderLogo, Tooltip, buttonVariants } from '@/shared/ui';
+@@ -23,16 +23,22 @@ type SidebarChildSessionItemProps = {
+    * for the drawer to close, as a normal row does by selecting its project.
+    */
+   onSessionSelect: (session: SessionWithProvider, projectId: string, options?: SessionSelectOptions) => void;
++  /**
++   * Archives a finished child without opening it. Offered only while the
++   * child has no work in progress, so a running worker cannot be archived
++   * from the tree.
++   */
++  onArchiveSession?: (sessionId: string) => void;
+   t: TFunction;
+ };
+ 
+ /**
+  * One child session under the session that started it, rendered by
+  * SidebarProjectSessions. Children often run in another project and on
+- * another provider, so the row shows its own provider and is read-only here:
+- * it only opens the session (renaming, archiving and the rest happen once it
+- * is open). A child with no work in progress is muted, so finished workers
+- * read as done.
++ * another provider, so the row shows its own provider and mostly opens the
++ * session (renaming and the rest happen once it is open). A child with no
++ * work in progress is muted, so finished workers read as done, and can be
++ * archived straight from the row when an archive handler is given.
+  */
+ function SidebarChildSessionItem({
+   session,
+@@ -41,6 +47,7 @@ function SidebarChildSessionItem({
+   hasBackgroundWork,
+   currentTime,
+   onSessionSelect,
++  onArchiveSession,
+   t,
+ }: SidebarChildSessionItemProps) {
+   const isCompact = useCompactSidebar();
+@@ -54,62 +61,97 @@ function SidebarChildSessionItem({
+   // and marked the way normal session rows mark it.
+   const showBackgroundIndicator = hasBackgroundWork && !isProcessing;
+   const backgroundLabel = t('tooltips.backgroundWorkIndicator', { defaultValue: 'Background work running' });
++  const finishedLabel = age
++    ? t('sessions.childSessionFinished', { age, defaultValue: 'Finished · last active {{age}}' })
++    : null;
++  const canArchive = !isRunning && Boolean(onArchiveSession);
++  const archiveLabel = t('sessions.archiveChildSession', {
++    session: sessionView.sessionName,
++    defaultValue: 'Archive child session {{session}}',
++  });
+ 
++  // The archive button sits beside the link, not inside it: a button nested in
++  // an anchor is invalid HTML and would also start the link's navigation.
+   return (
+-    <a
+-      href={`/session/${session.id}`}
+-      data-child-session-id={session.id}
+-      data-child-session-state={isRunning ? 'running' : 'idle'}
+-      aria-current={isSelected ? 'page' : undefined}
+-      title={projectPath ? `${sessionView.sessionName}\n${providerLabel} · ${projectPath}` : `${sessionView.sessionName}\n${providerLabel}`}
+-      className={cn(
+-        buttonVariants({ variant: 'ghost' }),
+-        'h-auto w-full justify-start rounded-md border border-transparent bg-transparent px-1.5 text-left font-normal transition-colors duration-150',
+-        isCompact ? 'min-h-10 py-2' : 'py-1',
+-        isSelected ? 'border-primary/20 bg-primary/5' : 'hover:bg-accent/50',
+-        !isRunning && !isSelected && 'opacity-60 hover:opacity-100',
+-      )}
+-      // Left-click keeps in-app navigation; modified clicks use the href.
+-      onClick={(event) => {
+-        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+-        event.preventDefault();
+-        onSessionSelect(session, session.__projectId ?? '', isCompact ? { closeSidebar: true } : undefined);
+-      }}
+-    >
+-      <div className="flex w-full min-w-0 items-center gap-1.5">
+-        <div
+-          className={cn(
+-            'flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md',
+-            isSelected ? 'bg-primary/10' : 'bg-muted/50',
+-          )}
+-        >
+-          <LLMProviderLogo provider={session.__provider} className="h-3 w-3" />
++    <div className="group relative flex min-w-0 items-center">
++      <a
++        href={`/session/${session.id}`}
++        data-child-session-id={session.id}
++        data-child-session-state={isRunning ? 'running' : 'idle'}
++        aria-current={isSelected ? 'page' : undefined}
++        title={projectPath ? `${sessionView.sessionName}\n${providerLabel} · ${projectPath}` : `${sessionView.sessionName}\n${providerLabel}`}
++        className={cn(
++          buttonVariants({ variant: 'ghost' }),
++          'h-auto w-full min-w-0 justify-start rounded-md border border-transparent bg-transparent px-1.5 text-left font-normal transition-colors duration-150',
++          isCompact ? 'min-h-10 py-2' : 'py-1',
++          isSelected ? 'border-primary/20 bg-primary/5' : 'hover:bg-accent/50',
++          !isRunning && !isSelected && 'opacity-60 hover:opacity-100',
++          // Leave room for the archive button so it never covers the age.
++          canArchive && (isCompact ? 'pr-9' : 'group-focus-within:pr-7 group-hover:pr-7'),
++        )}
++        // Left-click keeps in-app navigation; modified clicks use the href.
++        onClick={(event) => {
++          if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
++          event.preventDefault();
++          onSessionSelect(session, session.__projectId ?? '', isCompact ? { closeSidebar: true } : undefined);
++        }}
++      >
++        <div className="flex w-full min-w-0 items-center gap-1.5">
++          <div
++            className={cn(
++              'flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md',
++              isSelected ? 'bg-primary/10' : 'bg-muted/50',
++            )}
++          >
++            <LLMProviderLogo provider={session.__provider} className="h-3 w-3" />
++          </div>
++          <span
++            className={cn(
++              'min-w-0 flex-1 truncate text-sm',
++              isRunning ? 'text-foreground' : 'text-muted-foreground',
++            )}
++          >
++            {sessionView.sessionName}
++          </span>
++          {isProcessing ? (
++            <Tooltip content={t('tooltips.processingSessionIndicator', 'Processing session')} position="top">
++              <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md text-muted-foreground" data-child-session-running="">
++                <Loader2 className="h-3 w-3 animate-spin" />
++              </span>
++            </Tooltip>
++          ) : showBackgroundIndicator ? (
++            <Tooltip content={backgroundLabel} position="top">
++              <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center" data-child-session-background="">
++                <span role="status" aria-label={backgroundLabel} className="h-2 w-2 animate-pulse rounded-full bg-purple-500 dark:bg-purple-400" />
++              </span>
++            </Tooltip>
++          ) : age ? (
++            <Tooltip content={finishedLabel} position="top">
++              <span className="ml-auto flex-shrink-0 text-[11px] text-muted-foreground" data-child-session-finished="">{age}</span>
++            </Tooltip>
++          ) : null}
+         </div>
+-        <span
++      </a>
++      {canArchive && (
++        <button
++          type="button"
++          data-child-session-archive=""
++          aria-label={archiveLabel}
++          title={archiveLabel}
+           className={cn(
+-            'min-w-0 flex-1 truncate text-sm',
+-            isRunning ? 'text-foreground' : 'text-muted-foreground',
++            'absolute right-1 top-1/2 flex -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-opacity hover:bg-accent hover:text-foreground focus-visible:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
++            isCompact ? 'h-8 w-8' : 'h-5 w-5 opacity-0 group-focus-within:opacity-100 group-hover:opacity-100',
+           )}
++          onClick={(event) => {
++            event.preventDefault();
++            event.stopPropagation();
++            onArchiveSession?.(session.id);
++          }}
+         >
+-          {sessionView.sessionName}
+-        </span>
+-        {isProcessing ? (
+-          <Tooltip content={t('tooltips.processingSessionIndicator', 'Processing session')} position="top">
+-            <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center rounded-md text-muted-foreground" data-child-session-running="">
+-              <Loader2 className="h-3 w-3 animate-spin" />
+-            </span>
+-          </Tooltip>
+-        ) : showBackgroundIndicator ? (
+-          <Tooltip content={backgroundLabel} position="top">
+-            <span className="flex h-5 w-5 flex-shrink-0 items-center justify-center" data-child-session-background="">
+-              <span role="status" aria-label={backgroundLabel} className="h-2 w-2 animate-pulse rounded-full bg-purple-500 dark:bg-purple-400" />
+-            </span>
+-          </Tooltip>
+-        ) : age ? (
+-          <span className="ml-auto flex-shrink-0 text-[11px] text-muted-foreground">{age}</span>
+-        ) : null}
+-      </div>
+-    </a>
++          <Archive className="h-3 w-3" aria-hidden="true" />
++        </button>
++      )}
++    </div>
+   );
+ }
+ 
+diff --git a/src/modules/sidebar/SidebarProjectSessions.tsx b/src/modules/sidebar/SidebarProjectSessions.tsx
+index 029474d5..754c44e2 100644
+--- a/src/modules/sidebar/SidebarProjectSessions.tsx
++++ b/src/modules/sidebar/SidebarProjectSessions.tsx
+@@ -68,6 +68,74 @@ function SessionListSkeleton() {
+   );
+ }
+ 
++type ChildSessionCountBadgeProps = {
++  sessionLabel: string;
++  /** Child sessions anywhere below the row, not only its direct children. */
++  childSessionCount: number;
++  /** One of those children has a turn in flight or background work running. */
++  hasRunningChild: boolean;
++  isCollapsed: boolean;
++  isCompact: boolean;
++  onToggle: () => void;
++  t: TFunction;
++};
++
++/**
++ * How many child sessions a row started, doubling as its expand/collapse
++ * toggle. While the branch is collapsed and one of them is still working, it
++ * pulses so hidden work is not forgotten.
++ */
++function ChildSessionCountBadge({
++  sessionLabel,
++  childSessionCount,
++  hasRunningChild,
++  isCollapsed,
++  isCompact,
++  onToggle,
++  t,
++}: ChildSessionCountBadgeProps) {
++  const showRunning = isCollapsed && hasRunningChild;
++  const toggleLabel = isCollapsed
++    ? t('sessions.showChildSessions', {
++      count: childSessionCount,
++      session: sessionLabel,
++      defaultValue: 'Show {{count}} child sessions of {{session}}',
++    })
++    : t('sessions.hideChildSessions', {
++      count: childSessionCount,
++      session: sessionLabel,
++      defaultValue: 'Hide {{count}} child sessions of {{session}}',
++    });
++  const runningLabel = t('sessions.collapsedChildrenRunning', { defaultValue: 'A hidden child session is still running' });
++
++  return (
++    <button
++      type="button"
++      data-child-count={childSessionCount}
++      data-collapsed-running-children={showRunning ? '' : undefined}
++      aria-expanded={!isCollapsed}
++      aria-label={showRunning ? `${toggleLabel} (${runningLabel})` : toggleLabel}
++      title={showRunning ? `${toggleLabel}\n${runningLabel}` : toggleLabel}
++      className={cn(
++        'ml-1 flex h-5 min-w-5 flex-shrink-0 items-center justify-center gap-1 self-center rounded-full px-1.5 text-[10px] font-medium tabular-nums transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring',
++        isCompact && 'mr-3',
++        isCollapsed
++          ? 'bg-primary/10 text-primary hover:bg-primary/20'
++          : 'bg-muted text-muted-foreground hover:bg-accent hover:text-foreground',
++      )}
++      onClick={onToggle}
++    >
++      {showRunning && (
++        <span aria-hidden="true" className="relative flex h-1.5 w-1.5">
++          <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-primary opacity-75" />
++          <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-primary" />
++        </span>
++      )}
++      {childSessionCount}
++    </button>
++  );
++}
++
+ /** Rendered by SidebarProjectItem to show an expanded project's sessions, delegating each row to SidebarSessionItem. */
+ export default function SidebarProjectSessions({
+   project,
+@@ -151,6 +219,29 @@ export default function SidebarProjectSessions({
+     });
+   }
+ 
++  // Per row: how many child sessions hang anywhere below it, and whether any of
++  // them still has work in progress, so a collapsed branch can say so.
++  const childStats = useMemo(() => {
++    const stats = new Map<string, { childSessionCount: number; hasRunningChild: boolean }>();
++    // Rows are emitted parents first, so walking backwards finishes every
++    // subtree before its total is added to the parent.
++    for (let index = treeRows.length - 1; index >= 0; index -= 1) {
++      const { session, parentId, isChildSession } = treeRows[index];
++      if (!parentId) continue;
++      const own = stats.get(session.id);
++      const isRunning = activeSessions.has(session.id) || backgroundSessionIds.has(session.id);
++      const parent = stats.get(parentId) ?? { childSessionCount: 0, hasRunningChild: false };
++      parent.childSessionCount += (own?.childSessionCount ?? 0) + (isChildSession ? 1 : 0);
++      parent.hasRunningChild ||= Boolean(own?.hasRunningChild) || (isChildSession && isRunning);
++      stats.set(parentId, parent);
++    }
++    // Fork-only branches keep just their chevron.
++    for (const [sessionId, { childSessionCount }] of stats) {
++      if (childSessionCount === 0) stats.delete(sessionId);
++    }
++    return stats;
++  }, [treeRows, activeSessions, backgroundSessionIds]);
++
+   const visibleRows = useMemo(() => {
+     let hiddenBelowDepth = Infinity;
+     const visible: (typeof treeRows[number] & { continuationDepths: number[] })[] = [];
+@@ -174,6 +265,13 @@ export default function SidebarProjectSessions({
+     return null;
+   }
+ 
++  const toggleFork = (sessionId: string) => setForkTreeState((previous) => {
++    const next = new Set(previous.collapsedForks);
++    if (next.has(sessionId)) next.delete(sessionId);
++    else next.add(sessionId);
++    return { ...previous, collapsedForks: next };
++  });
++
+   const hasSessions = treeRows.length > 0;
+   const isSelecting = selectedSessionIds !== null;
+   // A session with a response in flight cannot be deleted — the same rule the
+@@ -350,18 +448,13 @@ export default function SidebarProjectSessions({
+                       aria-label={collapsedForks.has(session.id)
+                         ? t('sessions.expandForks', { session: session.summary || session.name || t('projects.newSession') })
+                         : t('sessions.collapseForks', { session: session.summary || session.name || t('projects.newSession') })}
+-                      onClick={() => setForkTreeState((previous) => {
+-                        const next = new Set(previous.collapsedForks);
+-                        if (next.has(session.id)) next.delete(session.id);
+-                        else next.add(session.id);
+-                        return { ...previous, collapsedForks: next };
+-                      })}
++                      onClick={() => toggleFork(session.id)}
+                     >
+                       <ChevronRight className={cn('h-3 w-3 transition-transform', !collapsedForks.has(session.id) && 'rotate-90')} strokeWidth={2.5} aria-hidden="true" />
+                     </button>
+                   )}
+                 </div>
+-                <div className={cn('min-w-0 flex-1', isCompact && 'mr-3')}>
++                <div className={cn('min-w-0 flex-1', isCompact && !childStats.has(session.id) && 'mr-3')}>
+                   {isChildSession ? (
+                     <SidebarChildSessionItem
+                       session={session}
+@@ -370,6 +463,7 @@ export default function SidebarProjectSessions({
+                       hasBackgroundWork={backgroundSessionIds.has(session.id)}
+                       currentTime={currentTime}
+                       onSessionSelect={onSessionSelect}
++                      onArchiveSession={onArchiveSession}
+                       t={t}
+                     />
+                   ) : (
+@@ -399,6 +493,16 @@ export default function SidebarProjectSessions({
+                     />
+                   )}
+                 </div>
++                {childStats.has(session.id) && (
++                  <ChildSessionCountBadge
++                    {...childStats.get(session.id)!}
++                    sessionLabel={session.summary || session.name || t('projects.newSession')}
++                    isCollapsed={collapsedForks.has(session.id)}
++                    isCompact={isCompact}
++                    onToggle={() => toggleFork(session.id)}
++                    t={t}
++                  />
++                )}
+               </div>
+             ))}
+           </div>
+diff --git a/src/modules/sidebar/tests/childSessionsView.test.tsx b/src/modules/sidebar/tests/childSessionsView.test.tsx
+index 732e1c76..faf2f2cf 100644
+--- a/src/modules/sidebar/tests/childSessionsView.test.tsx
++++ b/src/modules/sidebar/tests/childSessionsView.test.tsx
+@@ -134,3 +134,92 @@ test('a child whose turn ended but whose background work still runs shows the ba
+   assert.equal(within(link as HTMLElement).getByRole('status').getAttribute('aria-label'), 'tooltips.backgroundWorkIndicator');
+   assert.ok(!link.textContent?.includes('20m'), 'the age is replaced by the indicator');
+ });
++
++test('a parent shows how many child sessions it started, and the count toggles the branch', () => {
++  compact.value = false;
++  const { container } = render(<SidebarProjectSessions {...props({ activeSessions: new Set() })} />);
++  const badges = container.querySelectorAll('[data-child-count]');
++  assert.equal(badges.length, 1, 'only the row with child sessions gets a count');
++  const badge = container.querySelector('[data-session-id="lead"] [data-child-count]') as HTMLElement;
++  assert.equal(badge.getAttribute('data-child-count'), '2');
++  assert.equal(badge.textContent, '2');
++  assert.equal(badge.getAttribute('aria-expanded'), 'true');
++  assert.equal(badge.getAttribute('aria-label'), 'sessions.hideChildSessions Use coagent to delegate');
++
++  fireEvent.click(badge);
++  assert.deepEqual(rowIds(container), ['lead', 'other']);
++  const collapsed = container.querySelector('[data-session-id="lead"] [data-child-count]')!;
++  assert.equal(collapsed.getAttribute('aria-expanded'), 'false');
++  assert.equal(collapsed.getAttribute('aria-label'), 'sessions.showChildSessions Use coagent to delegate');
++  // The chevron stays in step with the count.
++  assert.ok(screen.getByRole('button', { name: 'sessions.expandForks Use coagent to delegate' }));
++
++  fireEvent.click(collapsed);
++  assert.deepEqual(rowIds(container), ['lead', 'coder', 'reviewer', 'other']);
++});
++
++test('the count includes child sessions nested under other children', () => {
++  compact.value = false;
++  const nested: SessionWithProvider = {
++    ...lead,
++    childSessions: [{ ...lead.childSessions![0], childSessions: [{
++      id: 'grandchild', provider: 'claude', summary: 'grandchild', lastActivity: '2026-11-27T23:45:00Z',
++      projectId: 'acme', projectPath: '/workspace/acme-app', parentSessionId: 'coder',
++    }] }, lead.childSessions![1]],
++  };
++  const { container } = render(<SidebarProjectSessions {...props({ sessions: [nested, other], activeSessions: new Set() })} />);
++  assert.equal(container.querySelector('[data-session-id="lead"] [data-child-count]')!.getAttribute('data-child-count'), '3');
++  assert.equal(container.querySelector('[data-session-id="coder"] [data-child-count]')!.getAttribute('data-child-count'), '1');
++});
++
++test.each([
++  ['a running child', { activeSessions: new Set(['coder']) }],
++  ['a child with background work', { activeSessions: new Set(['reviewer']), backgroundSessionIds: new Set(['reviewer']) }],
++])('a collapsed branch with %s keeps signalling that work is running', (_label, overrides) => {
++  compact.value = false;
++  const { container } = render(<SidebarProjectSessions {...props(overrides)} />);
++  const badge = () => container.querySelector('[data-session-id="lead"] [data-child-count]')!;
++  assert.equal(badge().getAttribute('data-collapsed-running-children'), null, 'visible children show their own state');
++  fireEvent.click(badge());
++  assert.equal(badge().getAttribute('data-collapsed-running-children'), '');
++  assert.match(badge().getAttribute('aria-label') ?? '', /sessions\.collapsedChildrenRunning/);
++});
++
++test('a collapsed branch whose children are all idle shows no running signal', () => {
++  compact.value = false;
++  const { container } = render(<SidebarProjectSessions {...props({ activeSessions: new Set(['lead']) })} />);
++  const badge = () => container.querySelector('[data-session-id="lead"] [data-child-count]')!;
++  fireEvent.click(badge());
++  assert.equal(badge().getAttribute('aria-expanded'), 'false');
++  assert.equal(badge().getAttribute('data-collapsed-running-children'), null, 'the parent itself running does not count');
++});
++
++test.each([false, true])('an idle child can be archived from its row without opening it in compact=%s', (isCompact) => {
++  compact.value = isCompact;
++  const select = vi.fn();
++  const archive = vi.fn();
++  const { container } = render(<SidebarProjectSessions {...props({ onSessionSelect: select, onArchiveSession: archive })} />);
++  const row = (id: string) => container.querySelector(`[data-session-id="${id}"]`)!;
++  const archiveButton = row('reviewer').querySelector('[data-child-session-archive]') as HTMLElement;
++  assert.ok(archiveButton, 'a finished child offers archive');
++  assert.equal(archiveButton.tagName, 'BUTTON');
++  assert.equal(archiveButton.closest('a'), null, 'the button is not nested in the link');
++  assert.equal(archiveButton.getAttribute('aria-label'), 'sessions.archiveChildSession reviewer-c38d53');
++  assert.equal(archiveButton.getAttribute('title'), 'sessions.archiveChildSession reviewer-c38d53');
++
++  fireEvent.click(archiveButton);
++  assert.deepEqual(archive.mock.calls, [['reviewer']]);
++  assert.equal(select.mock.calls.length, 0, 'archiving does not open the child');
++});
++
++test('running and background children cannot be archived from the tree', () => {
++  compact.value = false;
++  const { container } = render(<SidebarProjectSessions {...props({
++    activeSessions: new Set(['coder', 'reviewer']), backgroundSessionIds: new Set(['reviewer']), onArchiveSession: vi.fn(),
++  })} />);
++  for (const id of ['coder', 'reviewer']) {
++    const row = container.querySelector(`[data-session-id="${id}"]`)!;
++    assert.equal(row.querySelector('[data-child-session-id]')!.getAttribute('data-child-session-state'), 'running');
++    assert.equal(row.querySelector('[data-child-session-archive]'), null, `${id} is still working`);
++  }
++});
+-- 
+2.53.0
+

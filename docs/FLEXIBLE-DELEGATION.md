@@ -2,7 +2,7 @@
 
 > 状态：定稿（2026-12-08），已吸收 Claude（产品/交互）与 Codex（状态机/架构）联合评审意见并经用户确认。
 > 来源：[CODEXHOST-LEARNINGS.md](CODEXHOST-LEARNINGS.md) 方向 A。
-> 基线：CoAgent `fd26780`（v0.6.0）；CloudCLI 1.37.9 / fork `coagent/v1.37.11-coagent.15`。
+> 基线：CoAgent `fd26780`（v0.6.0）；CloudCLI 1.37.12 / fork `coagent/v1.37.12-coagent.16`（配套补丁 `0034`、`0035` 落地后为 `coagent/v1.37.12-coagent.17`）。
 
 ## 1. 目标与非目标
 
@@ -81,7 +81,7 @@ delegate({
   3. **与调用方不同**、且未处于额度暂停、未超并发上限的可用 provider（按固定顺序选取）；
   4. 调用方自身 provider。
   - 若目标 provider 处于额度暂停或已满并发上限（例如 Antigravity 默认 `defaultCap = 1`），**直接报错并列出当前可用的替代 provider**，不派出一个会长时间干等的 helper。
-- **模型参数（`#provider:model`）**：由模型解析前缀中的 `:model` 填入 `model`；broker 校验其为合法非空字符串（复用 `workerConfig`）并透传给 CloudCLI `POST /api/agent`（coagent.15 动态模型列表在宿主侧生效）；若宿主拒绝未知模型，透传错误提示。一期不做模糊匹配，不扩展 `:effort` 前缀写法。
+- **模型参数（`#provider:model`）**：由模型解析前缀中的 `:model` 填入 `model`；broker 校验其为合法非空字符串（复用 `workerConfig`）并透传给 CloudCLI `POST /api/agent`（coagent.16 动态模型列表在宿主侧生效）；若宿主拒绝未知模型，透传错误提示。一期不做模糊匹配，不扩展 `:effort` 前缀写法。
 - **返回值**：`{ id, role, provider, providerReason, writable, branch?, notify, tabUrl, userSummary }`。
   - 此时 CloudCLI 尚未回传 `session-id`（`turns.ts:221` 之前），**只返回 `tabUrl`**，会话链接在 tab 与后续投递中出现。
   - 统一用 `<provider>·<id>` 标识 helper（如 `codex·helper-3f2a`），便于用户口头指代。
@@ -213,7 +213,7 @@ delegate({
   - `manifest.json` 支持可选字段 `inputCompletions: [{ trigger: '#', position: 'line-start' }]`。
   - 插件入口模块（`dist/index.js`）可选导出 `getInputCompletions(context, host)`：
     - `context`: `{ trigger, query, textBeforeCursor, project, sessionId, provider }`
-    - `host`: `{ rpc(method, path, body?), listProviders(): Promise<PluginProviderInfo[]> }`（其中 `listProviders()` 直接复用宿主各 provider 可用性与 coagent.15 动态模型列表缓存）。
+    - `host`: `{ rpc(method, path, body?), listProviders(): Promise<PluginProviderInfo[]> }`（其中 `listProviders()` 直接复用宿主各 provider 可用性与 coagent.16 动态模型列表缓存）。
     - 返回 `PluginCompletionItem[]`：`{ id, label, insertText, description?, detail?, group?, providerIcon?, keepOpen?: boolean }`。
   - `ChatComposer` 命中已启用插件的触发符与位置规则时，异步查询并复用现有 `CommandMenu` 风格浮层与键盘导航（↑/↓、Tab/Enter 插入、Esc 关闭）；vanilla CloudCLI 或无插件时零影响优雅降级。
 - **CoAgent 插件补全实现（`src/frontend/completions.ts` + `manifest.json`）**：
@@ -266,7 +266,7 @@ delegate({
 
 | 位置 | 改动 |
 |---|---|
-| `src/modules/plugins/`、`src/modules/chat/composer/`、`src/shared/types.ts` | 新增通用 `inputCompletions` 插件扩展点：解析 manifest `inputCompletions`、复用插件模块加载器调用 `getInputCompletions(context, host)`、向插件暴露 `host.listProviders()`（含 coagent.15 动态模型列表），并在 `ChatComposer` 中复用 `CommandMenu` 风格渲染 `#` 补全浮层与键盘选择 |
+| `src/modules/plugins/`、`src/modules/chat/composer/`、`src/shared/types.ts` | 新增通用 `inputCompletions` 插件扩展点：解析 manifest `inputCompletions`、复用插件模块加载器调用 `getInputCompletions(context, host)`、向插件暴露 `host.listProviders()`（含 coagent.16 动态模型列表），并在 `ChatComposer` 中复用 `CommandMenu` 风格渲染 `#` 补全浮层与键盘选择 |
 | `src/modules/sidebar/SidebarProjectSessions.tsx`、`SidebarChildSessionItem.tsx` | 侧边栏子会话树（A）：父节点支持折叠/展开子会话与数量角标、运行中子会话高亮保持展开、子会话状态清晰区分与快捷归档/清理 |
 
 ## 6. 验证
