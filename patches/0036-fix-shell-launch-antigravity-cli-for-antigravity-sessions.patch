@@ -1,0 +1,802 @@
+From 2b721843debc9e62766ca7082a801feb7a83b444 Mon Sep 17 00:00:00 2001
+From: hectorqin <14220132+hectorqin@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:19:08 +0000
+Subject: [PATCH] fix(shell): launch agy CLI for Antigravity terminal sessions
+
+The Shell tab fell through to Claude Code for any provider it did not know,
+so Antigravity sessions opened `claude` instead of `agy`.
+
+- Start the resolved agy binary (quoted; `&` call operator on PowerShell),
+  resume with `agy --conversation "<id>" || agy`, and pass
+  --dangerously-skip-permissions when bypass is on.
+- Only `claude` (the default when no provider is sent) starts Claude Code;
+  an unknown provider gets a plain shell and a neutral welcome line.
+- Welcome line and connect overlay name the provider (Antigravity, Codex, ...)
+  instead of always saying Claude.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/modules/providers/index.ts             |   4 +
+ .../services/shell-websocket.service.ts       |  54 +++++--
+ .../tests/shell-websocket.service.test.ts     | 132 ++++++++++++++++++
+ src/modules/i18n/locales/cs/chat.json         |   4 +-
+ src/modules/i18n/locales/de/chat.json         |   4 +-
+ src/modules/i18n/locales/en/chat.json         |   4 +-
+ src/modules/i18n/locales/es/chat.json         |   4 +-
+ src/modules/i18n/locales/fr/chat.json         |   4 +-
+ src/modules/i18n/locales/he/chat.json         |   4 +-
+ src/modules/i18n/locales/id/chat.json         |   4 +-
+ src/modules/i18n/locales/it/chat.json         |   4 +-
+ src/modules/i18n/locales/ja/chat.json         |   4 +-
+ src/modules/i18n/locales/ko/chat.json         |   4 +-
+ src/modules/i18n/locales/pt-BR/chat.json      |   4 +-
+ src/modules/i18n/locales/ru/chat.json         |   4 +-
+ src/modules/i18n/locales/tr/chat.json         |   4 +-
+ src/modules/i18n/locales/zh-CN/chat.json      |   4 +-
+ src/modules/i18n/locales/zh-TW/chat.json      |   4 +-
+ src/modules/shell/Shell.tsx                   |  30 ++--
+ .../shell/hooks/useShellBypassPermissions.ts  |  41 ++++++
+ src/modules/shell/hooks/useShellConnection.ts |   4 +-
+ .../tests/shellBypassPermissions.test.ts      |  49 +++++++
+ .../shell/tests/shellProviderName.test.ts     |  19 +++
+ src/modules/shell/utils/shellProviderName.ts  |  14 ++
+ 24 files changed, 351 insertions(+), 56 deletions(-)
+ create mode 100644 src/modules/shell/hooks/useShellBypassPermissions.ts
+ create mode 100644 src/modules/shell/tests/shellBypassPermissions.test.ts
+ create mode 100644 src/modules/shell/tests/shellProviderName.test.ts
+ create mode 100644 src/modules/shell/utils/shellProviderName.ts
+
+diff --git a/server/modules/providers/index.ts b/server/modules/providers/index.ts
+index 3f39cd24..60f1f7c6 100644
+--- a/server/modules/providers/index.ts
++++ b/server/modules/providers/index.ts
+@@ -19,6 +19,10 @@ export { reapOrphanedOpenCodeServers } from './list/opencode/opencode-runtime.pr
+ // the same Codex install that chats run.
+ export { resolveCodexCommandLine } from './list/codex/codex-cli.js';
+ 
++// resolveAntigravityBinary: used by the websocket module's Shell tab to start
++// the same agy install that Antigravity chats run.
++export { resolveAntigravityBinary } from './list/antigravity/antigravity-preset.js';
++
+ export { initializeSessionsWatcher } from './services/sessions-watcher.service.js';
+ export { closeSessionsWatcher } from './services/sessions-watcher.service.js';
+ 
+diff --git a/server/modules/websocket/services/shell-websocket.service.ts b/server/modules/websocket/services/shell-websocket.service.ts
+index b28a6e95..91ac3842 100644
+--- a/server/modules/websocket/services/shell-websocket.service.ts
++++ b/server/modules/websocket/services/shell-websocket.service.ts
+@@ -5,7 +5,7 @@ import path from 'node:path';
+ import pty, { type IPty } from 'node-pty';
+ import { WebSocket, type RawData } from 'ws';
+ 
+-import { resolveCodexCommandLine } from '@/modules/providers/index.js';
++import { resolveAntigravityBinary, resolveCodexCommandLine } from '@/modules/providers/index.js';
+ import { parseIncomingJsonObject, stripAnsiSequences } from '@/shared/utils.js';
+ 
+ type ShellIncomingMessage = {
+@@ -128,6 +128,8 @@ type ShellWebSocketDependencies = {
+   spawnPty?: typeof pty.spawn;
+   /** Program and arguments that start Codex; tests replace the real resolver. */
+   resolveCodexCommandLine?: () => string[] | null;
++  /** Path (or bare name) of the agy binary; tests replace the real resolver. */
++  resolveAntigravityBinary?: () => string;
+ };
+ 
+ /**
+@@ -172,6 +174,15 @@ function parseShellMessage(rawMessage: RawData): ShellIncomingMessage | null {
+   return payload as ShellIncomingMessage;
+ }
+ 
++/** Providers the Shell tab starts a CLI for; any other provider gets a plain shell. */
++const SHELL_PROVIDER_NAMES = new Map<string, string>([
++  ['claude', 'Claude'],
++  ['cursor', 'Cursor'],
++  ['codex', 'Codex'],
++  ['opencode', 'OpenCode'],
++  ['antigravity', 'Antigravity'],
++]);
++
+ const SAFE_SESSION_ID_PATTERN = /^[a-zA-Z0-9_.\-:]+$/;
+ 
+ function resolveResumeSessionId(
+@@ -267,6 +278,36 @@ function buildShellCommand(
+     return otherProgram(initialCommand || 'opencode');
+   }
+ 
++  if (provider === 'antigravity') {
++    // The binary chats run: ~/.local/bin (the installer's target) is often
++    // missing from the PATH a systemd-started CloudCLI hands this shell.
++    const binary = (dependencies.resolveAntigravityBinary ?? resolveAntigravityBinary)() || 'agy';
++    let agy = binary === 'agy' ? binary : quoteShellArgument(binary);
++    if (os.platform() === 'win32' && agy !== binary) {
++      // PowerShell runs a quoted program only through the call operator.
++      agy = `& ${agy}`;
++    }
++    const agyBypassFlag = readBoolean(message.bypassPermissions)
++      ? ' --dangerously-skip-permissions'
++      : '';
++    if (resumeSessionId) {
++      // resolveResumeSessionId only returns ids matching SAFE_SESSION_ID_PATTERN.
++      if (os.platform() === 'win32') {
++        return otherProgram(
++          `${agy} --conversation "${resumeSessionId}"${agyBypassFlag}; if ($LASTEXITCODE -ne 0) { ${agy}${agyBypassFlag} }`,
++        );
++      }
++      return otherProgram(`${agy} --conversation "${resumeSessionId}"${agyBypassFlag} || ${agy}${agyBypassFlag}`);
++    }
++    return otherProgram(initialCommand || `${agy}${agyBypassFlag}`);
++  }
++
++  if (provider !== 'claude') {
++    // A provider this Shell does not know how to start gets a plain shell
++    // rather than Claude Code, so a new provider never launches the wrong CLI.
++    return otherProgram(initialCommand);
++  }
++
+   // Launching with the flag is what unlocks "bypass permissions" in the CLI's
+   // shift+tab permission-mode cycle; it cannot be enabled from inside a
+   // session started without it.
+@@ -841,15 +882,8 @@ export function handleShellConnection(
+         });
+ 
+         let welcomeMsg = `\x1b[36mStarting terminal in: ${projectPath}\x1b[0m\r\n`;
+-        if (!isPlainShell) {
+-          const providerName =
+-            provider === 'cursor'
+-              ? 'Cursor'
+-              : provider === 'codex'
+-                ? 'Codex'
+-                : provider === 'opencode'
+-                    ? 'OpenCode'
+-                  : 'Claude';
++        const providerName = SHELL_PROVIDER_NAMES.get(provider);
++        if (!isPlainShell && providerName) {
+           welcomeMsg = hasSession && resumeSessionId
+             ? `\x1b[36mResuming ${providerName} session ${resumeSessionId} in: ${projectPath}\x1b[0m\r\n`
+             : `\x1b[36mStarting new ${providerName} session in: ${projectPath}\x1b[0m\r\n`;
+diff --git a/server/modules/websocket/tests/shell-websocket.service.test.ts b/server/modules/websocket/tests/shell-websocket.service.test.ts
+index bffc8784..46950187 100644
+--- a/server/modules/websocket/tests/shell-websocket.service.test.ts
++++ b/server/modules/websocket/tests/shell-websocket.service.test.ts
+@@ -917,3 +917,135 @@ test('reattaching cancels the cleanup and replays what the pty printed meanwhile
+   shell.tick(1);
+   assert.equal(shell.pty.killed, true);
+ });
++
++/**
++ * Records spawns with a stubbed agy resolver, so no test depends on the
++ * Antigravity CLI installed on this machine.
++ */
++function antigravityRecorder(resumeSessionId: string | null, agyBinary: string) {
++  const recorder = spawnRecorder(resumeSessionId);
++  return {
++    calls: recorder.calls,
++    dependencies: { ...recorder.dependencies, resolveAntigravityBinary: () => agyBinary },
++  };
++}
++
++const welcomeText = (socket: ReturnType<typeof createFakeSocket>) =>
++  socket.frames
++    .map((frame) => JSON.parse(frame) as { type?: string; data?: unknown })
++    .filter((frame) => frame.type === 'output' && typeof frame.data === 'string')
++    .map((frame) => frame.data as string)
++    .join('');
++
++test('antigravity starts the resolved agy, quoted for bash and for PowerShell', (t) => {
++  if (os.platform() === 'win32') {
++    t.skip('asserts the bash launch first');
++    return;
++  }
++  const { calls, dependencies } = antigravityRecorder(null, "/home/it's me/.local/bin/agy");
++
++  launch(dependencies, { provider: 'antigravity' });
++  t.mock.method(os, 'platform', () => 'win32');
++  launch(dependencies, { provider: 'antigravity' });
++
++  assert.deepEqual(calls.map((call) => [call.shell, ...call.args]), [
++    ['bash', '-c', `'/home/it'\\''s me/.local/bin/agy'`],
++    ['powershell.exe', '-Command', `& '/home/it''s me/.local/bin/agy'`],
++  ]);
++});
++
++test('antigravity falls back to a bare agy when nothing is resolved', (t) => {
++  if (os.platform() === 'win32') {
++    t.skip('asserts the bash launch');
++    return;
++  }
++  const bare = antigravityRecorder(null, 'agy');
++  launch(bare.dependencies, { provider: 'antigravity' });
++  const empty = antigravityRecorder(null, '');
++  launch(empty.dependencies, { provider: 'antigravity' });
++
++  assert.deepEqual([...bare.calls, ...empty.calls].map((call) => call.command), ['agy', 'agy']);
++});
++
++test('antigravity resumes the conversation and falls back to a new one', (t) => {
++  if (os.platform() === 'win32') {
++    t.skip('asserts the bash launch first');
++    return;
++  }
++  const { calls, dependencies } = antigravityRecorder('agy-conversation-1', '/opt/agy/bin/agy');
++
++  launch(dependencies, { provider: 'antigravity', hasSession: true });
++  t.mock.method(os, 'platform', () => 'win32');
++  launch(dependencies, { provider: 'antigravity', hasSession: true });
++
++  assert.deepEqual(calls.map((call) => call.command), [
++    `'/opt/agy/bin/agy' --conversation "agy-conversation-1" || '/opt/agy/bin/agy'`,
++    `& '/opt/agy/bin/agy' --conversation "agy-conversation-1"; if ($LASTEXITCODE -ne 0) { & '/opt/agy/bin/agy' }`,
++  ]);
++});
++
++test('antigravity carries bypassPermissions into new and resumed launches', (t) => {
++  if (os.platform() === 'win32') {
++    t.skip('asserts the bash launch');
++    return;
++  }
++  const fresh = antigravityRecorder(null, 'agy');
++  launch(fresh.dependencies, { provider: 'antigravity', bypassPermissions: true });
++  const resumed = antigravityRecorder('agy-conversation-2', 'agy');
++  launch(resumed.dependencies, { provider: 'antigravity', hasSession: true, bypassPermissions: true });
++
++  assert.deepEqual([...fresh.calls, ...resumed.calls].map((call) => call.command), [
++    'agy --dangerously-skip-permissions',
++    'agy --conversation "agy-conversation-2" --dangerously-skip-permissions || agy --dangerously-skip-permissions',
++  ]);
++});
++
++test('antigravity never resumes an unsafe conversation id', (t) => {
++  if (os.platform() === 'win32') {
++    t.skip('asserts the bash launch');
++    return;
++  }
++  const { calls, dependencies } = antigravityRecorder('bad"; rm -rf ~; echo "', 'agy');
++  launch(dependencies, { provider: 'antigravity', hasSession: true });
++
++  assert.deepEqual(calls.map((call) => call.command), ['agy']);
++});
++
++test('antigravity runs an explicit initial command as given', () => {
++  const { calls, dependencies } = antigravityRecorder(null, '/opt/agy/bin/agy');
++  // hasSession keeps this an agent shell; without a session to resume the
++  // caller's own command is what runs.
++  launch(dependencies, { provider: 'antigravity', hasSession: true, initialCommand: 'agy conversations list' });
++
++  assert.deepEqual(calls.map((call) => call.command), ['agy conversations list']);
++});
++
++test('the welcome line names Antigravity, not Claude', () => {
++  const fresh = antigravityRecorder(null, 'agy');
++  const freshSocket = launch(fresh.dependencies, { provider: 'antigravity' });
++  const resumed = antigravityRecorder('agy-conversation-3', 'agy');
++  const resumedSocket = launch(resumed.dependencies, { provider: 'antigravity', hasSession: true });
++
++  assert.match(welcomeText(freshSocket), /Starting new Antigravity session in:/);
++  assert.match(welcomeText(resumedSocket), /Resuming Antigravity session agy-conversation-3 in:/);
++  assert.doesNotMatch(welcomeText(freshSocket) + welcomeText(resumedSocket), /Claude/);
++});
++
++test('an unknown provider gets a plain shell instead of Claude Code', () => {
++  const { calls, dependencies } = spawnRecorder('some-session');
++  const socket = launch(dependencies, { provider: 'future-provider', hasSession: true });
++  launch(dependencies, { provider: 'toString', hasSession: true, initialCommand: 'echo hi' });
++
++  assert.deepEqual(calls.map((call) => call.command), ['', 'echo hi']);
++  assert.doesNotMatch(welcomeText(socket), /Claude/);
++  assert.match(welcomeText(socket), /Starting terminal in:/);
++});
++
++test('a launch without a provider still starts Claude Code', () => {
++  const { calls, dependencies } = spawnRecorder(null);
++  const socket = launch(dependencies, {});
++
++  assert.equal(calls.length, 1);
++  assert.match(calls[0].command, /^claude\b/);
++  assert.match(welcomeText(socket), /Starting new Claude session in:/);
++});
+diff --git a/src/modules/i18n/locales/cs/chat.json b/src/modules/i18n/locales/cs/chat.json
+index 8290f4a7..3952b2f3 100644
+--- a/src/modules/i18n/locales/cs/chat.json
++++ b/src/modules/i18n/locales/cs/chat.json
+@@ -277,10 +277,10 @@
+     },
+     "loading": "Načítání terminálu...",
+     "connecting": "Připojování k shellu...",
+-    "startSession": "Zahájit novou relaci Claude",
++    "startSession": "Zahájit novou relaci {{provider}}",
+     "resumeSession": "Pokračovat v relaci: {{displayName}}...",
+     "runCommand": "Spustit {{command}} v projektu {{projectName}}",
+-    "startCli": "Spouštění Claude CLI v projektu {{projectName}}",
++    "startCli": "Spouštění {{provider}} CLI v projektu {{projectName}}",
+     "defaultCommand": "příkaz"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/de/chat.json b/src/modules/i18n/locales/de/chat.json
+index c8aaa4bf..cc0d151a 100644
+--- a/src/modules/i18n/locales/de/chat.json
++++ b/src/modules/i18n/locales/de/chat.json
+@@ -216,10 +216,10 @@
+     },
+     "loading": "Terminal wird geladen...",
+     "connecting": "Verbindung zum Terminal wird hergestellt...",
+-    "startSession": "Neue Claude-Sitzung starten",
++    "startSession": "Neue {{provider}}-Sitzung starten",
+     "resumeSession": "Sitzung fortsetzen: {{displayName}}...",
+     "runCommand": "{{command}} in {{projectName}} ausführen",
+-    "startCli": "Claude CLI wird in {{projectName}} gestartet",
++    "startCli": "{{provider}} CLI wird in {{projectName}} gestartet",
+     "defaultCommand": "Befehl"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/en/chat.json b/src/modules/i18n/locales/en/chat.json
+index 657ba8d4..8c5775e2 100644
+--- a/src/modules/i18n/locales/en/chat.json
++++ b/src/modules/i18n/locales/en/chat.json
+@@ -335,10 +335,10 @@
+     },
+     "loading": "Loading terminal...",
+     "connecting": "Connecting to shell...",
+-    "startSession": "Start a new Claude session",
++    "startSession": "Start a new {{provider}} session",
+     "resumeSession": "Resume session: {{displayName}}...",
+     "runCommand": "Run {{command}} in {{projectName}}",
+-    "startCli": "Starting Claude CLI in {{projectName}}",
++    "startCli": "Starting {{provider}} CLI in {{projectName}}",
+     "defaultCommand": "command"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/es/chat.json b/src/modules/i18n/locales/es/chat.json
+index bf4859c1..c31424fa 100644
+--- a/src/modules/i18n/locales/es/chat.json
++++ b/src/modules/i18n/locales/es/chat.json
+@@ -269,10 +269,10 @@
+     },
+     "loading": "Cargando terminal...",
+     "connecting": "Conectando a la shell...",
+-    "startSession": "Iniciar una sesión nueva de Claude",
++    "startSession": "Iniciar una sesión nueva de {{provider}}",
+     "resumeSession": "Reanudar sesión: {{displayName}}...",
+     "runCommand": "Ejecutar {{command}} en {{projectName}}",
+-    "startCli": "Iniciando Claude CLI en {{projectName}}",
++    "startCli": "Iniciando {{provider}} CLI en {{projectName}}",
+     "defaultCommand": "comando"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/fr/chat.json b/src/modules/i18n/locales/fr/chat.json
+index 40b636d7..ada5b575 100644
+--- a/src/modules/i18n/locales/fr/chat.json
++++ b/src/modules/i18n/locales/fr/chat.json
+@@ -211,10 +211,10 @@
+     },
+     "loading": "Chargement du terminal...",
+     "connecting": "Connexion au shell...",
+-    "startSession": "Démarrer une nouvelle session Claude",
++    "startSession": "Démarrer une nouvelle session {{provider}}",
+     "resumeSession": "Reprendre la session : {{displayName}}...",
+     "runCommand": "Exécuter {{command}} dans {{projectName}}",
+-    "startCli": "Démarrage du CLI Claude dans {{projectName}}",
++    "startCli": "Démarrage du CLI {{provider}} dans {{projectName}}",
+     "defaultCommand": "commande"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/he/chat.json b/src/modules/i18n/locales/he/chat.json
+index c18e7c45..61c849d2 100644
+--- a/src/modules/i18n/locales/he/chat.json
++++ b/src/modules/i18n/locales/he/chat.json
+@@ -240,10 +240,10 @@
+     },
+     "loading": "טוען טרמינל…",
+     "connecting": "מתחבר ל-shell…",
+-    "startSession": "התחלת סשן Claude חדש",
++    "startSession": "התחלת סשן {{provider}} חדש",
+     "resumeSession": "המשך סשן: {{displayName}}…",
+     "runCommand": "הרצת {{command}} ב-{{projectName}}",
+-    "startCli": "מפעיל את Claude CLI ב-{{projectName}}",
++    "startCli": "מפעיל את {{provider}} CLI ב-{{projectName}}",
+     "defaultCommand": "פקודה"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/id/chat.json b/src/modules/i18n/locales/id/chat.json
+index 3cdb0723..5abd161a 100644
+--- a/src/modules/i18n/locales/id/chat.json
++++ b/src/modules/i18n/locales/id/chat.json
+@@ -249,10 +249,10 @@
+     },
+     "loading": "Memuat terminal...",
+     "connecting": "Menghubungkan ke shell...",
+-    "startSession": "Mulai sesi Claude baru",
++    "startSession": "Mulai sesi {{provider}} baru",
+     "resumeSession": "Lanjutkan sesi: {{displayName}}...",
+     "runCommand": "Jalankan {{command}} di {{projectName}}",
+-    "startCli": "Memulai Claude CLI di {{projectName}}",
++    "startCli": "Memulai {{provider}} CLI di {{projectName}}",
+     "defaultCommand": "perintah"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/it/chat.json b/src/modules/i18n/locales/it/chat.json
+index 71f8f932..a69e5310 100644
+--- a/src/modules/i18n/locales/it/chat.json
++++ b/src/modules/i18n/locales/it/chat.json
+@@ -209,10 +209,10 @@
+     },
+     "loading": "Caricamento terminale...",
+     "connecting": "Connessione alla shell...",
+-    "startSession": "Avvia una nuova sessione Claude",
++    "startSession": "Avvia una nuova sessione {{provider}}",
+     "resumeSession": "Riprendi sessione: {{displayName}}...",
+     "runCommand": "Esegui {{command}} in {{projectName}}",
+-    "startCli": "Avvio Claude CLI in {{projectName}}",
++    "startCli": "Avvio {{provider}} CLI in {{projectName}}",
+     "defaultCommand": "comando"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/ja/chat.json b/src/modules/i18n/locales/ja/chat.json
+index 25749f1b..b3d9e0c0 100644
+--- a/src/modules/i18n/locales/ja/chat.json
++++ b/src/modules/i18n/locales/ja/chat.json
+@@ -196,10 +196,10 @@
+     },
+     "loading": "ターミナルを読み込んでいます...",
+     "connecting": "シェルに接続しています...",
+-    "startSession": "新しいClaudeセッションを開始",
++    "startSession": "新しい{{provider}}セッションを開始",
+     "resumeSession": "セッションを再開: {{displayName}}...",
+     "runCommand": "{{projectName}}で{{command}}を実行",
+-    "startCli": "{{projectName}}でClaude CLIを起動しています",
++    "startCli": "{{projectName}}で{{provider}} CLIを起動しています",
+     "defaultCommand": "コマンド"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/ko/chat.json b/src/modules/i18n/locales/ko/chat.json
+index adef983d..02332663 100644
+--- a/src/modules/i18n/locales/ko/chat.json
++++ b/src/modules/i18n/locales/ko/chat.json
+@@ -241,10 +241,10 @@
+     },
+     "loading": "터미널 로딩 중...",
+     "connecting": "Shell에 연결 중...",
+-    "startSession": "새 Claude 세션 시작",
++    "startSession": "새 {{provider}} 세션 시작",
+     "resumeSession": "세션 재개: {{displayName}}...",
+     "runCommand": "{{projectName}}에서 {{command}} 실행",
+-    "startCli": "{{projectName}}에서 Claude CLI 시작",
++    "startCli": "{{projectName}}에서 {{provider}} CLI 시작",
+     "defaultCommand": "명령어"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/pt-BR/chat.json b/src/modules/i18n/locales/pt-BR/chat.json
+index 73c99252..0ac31b78 100644
+--- a/src/modules/i18n/locales/pt-BR/chat.json
++++ b/src/modules/i18n/locales/pt-BR/chat.json
+@@ -261,10 +261,10 @@
+     },
+     "loading": "Carregando terminal...",
+     "connecting": "Conectando ao shell...",
+-    "startSession": "Iniciar nova sessão do Claude",
++    "startSession": "Iniciar nova sessão do {{provider}}",
+     "resumeSession": "Retomar sessão: {{displayName}}...",
+     "runCommand": "Executar {{command}} em {{projectName}}",
+-    "startCli": "Iniciando CLI do Claude em {{projectName}}",
++    "startCli": "Iniciando CLI do {{provider}} em {{projectName}}",
+     "defaultCommand": "comando"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/ru/chat.json b/src/modules/i18n/locales/ru/chat.json
+index 60529bef..b46fdb00 100644
+--- a/src/modules/i18n/locales/ru/chat.json
++++ b/src/modules/i18n/locales/ru/chat.json
+@@ -221,10 +221,10 @@
+     },
+     "loading": "Загрузка терминала...",
+     "connecting": "Подключение к оболочке...",
+-    "startSession": "Начать новый сеанс Claude",
++    "startSession": "Начать новый сеанс {{provider}}",
+     "resumeSession": "Возобновить сеанс: {{displayName}}...",
+     "runCommand": "Выполнить {{command}} в {{projectName}}",
+-    "startCli": "Запуск Claude CLI в {{projectName}}",
++    "startCli": "Запуск {{provider}} CLI в {{projectName}}",
+     "defaultCommand": "команда"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/tr/chat.json b/src/modules/i18n/locales/tr/chat.json
+index 0bd303be..1980dace 100644
+--- a/src/modules/i18n/locales/tr/chat.json
++++ b/src/modules/i18n/locales/tr/chat.json
+@@ -317,10 +317,10 @@
+     },
+     "loading": "Terminal yükleniyor...",
+     "connecting": "Shell'e bağlanılıyor...",
+-    "startSession": "Yeni bir Claude oturumu başlat",
++    "startSession": "Yeni bir {{provider}} oturumu başlat",
+     "resumeSession": "Oturuma devam et: {{displayName}}...",
+     "runCommand": "{{projectName}} içinde {{command}} çalıştır",
+-    "startCli": "{{projectName}} içinde Claude CLI başlatılıyor",
++    "startCli": "{{projectName}} içinde {{provider}} CLI başlatılıyor",
+     "defaultCommand": "komut"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/zh-CN/chat.json b/src/modules/i18n/locales/zh-CN/chat.json
+index 67dc8693..f7926f6e 100644
+--- a/src/modules/i18n/locales/zh-CN/chat.json
++++ b/src/modules/i18n/locales/zh-CN/chat.json
+@@ -249,10 +249,10 @@
+     },
+     "loading": "正在加载终端...",
+     "connecting": "正在连接到 Shell...",
+-    "startSession": "启动新的 Claude 会话",
++    "startSession": "启动新的 {{provider}} 会话",
+     "resumeSession": "恢复会话：{{displayName}}...",
+     "runCommand": "在 {{projectName}} 中运行 {{command}}",
+-    "startCli": "在 {{projectName}} 中启动 Claude CLI",
++    "startCli": "在 {{projectName}} 中启动 {{provider}} CLI",
+     "defaultCommand": "命令"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/i18n/locales/zh-TW/chat.json b/src/modules/i18n/locales/zh-TW/chat.json
+index b4766ad7..2e5329c9 100644
+--- a/src/modules/i18n/locales/zh-TW/chat.json
++++ b/src/modules/i18n/locales/zh-TW/chat.json
+@@ -239,10 +239,10 @@
+     },
+     "loading": "正在載入終端機...",
+     "connecting": "正在連線到 Shell...",
+-    "startSession": "啟動新的 Claude 工作階段",
++    "startSession": "啟動新的 {{provider}} 工作階段",
+     "resumeSession": "恢復工作階段：{{displayName}}...",
+     "runCommand": "在 {{projectName}} 中執行 {{command}}",
+-    "startCli": "在 {{projectName}} 中啟動 Claude CLI",
++    "startCli": "在 {{projectName}} 中啟動 {{provider}} CLI",
+     "defaultCommand": "指令"
+   },
+   "claudeStatus": {
+diff --git a/src/modules/shell/Shell.tsx b/src/modules/shell/Shell.tsx
+index 075e07e1..0d85d1d9 100644
+--- a/src/modules/shell/Shell.tsx
++++ b/src/modules/shell/Shell.tsx
+@@ -3,11 +3,12 @@ import { useTranslation } from 'react-i18next';
+ 
+ import '@xterm/xterm/css/xterm.css';
+ import type { Project, ProjectSession } from '@/shared/types';
++import { useShellBypassPermissions } from '@/modules/shell/hooks/useShellBypassPermissions';
+ import { useShellRuntime } from '@/modules/shell/hooks/useShellRuntime';
+ import { sendSocketMessage } from '@/modules/shell/utils/socket';
++import { getShellProviderName } from '@/modules/shell/utils/shellProviderName';
+ import { getSessionTitle } from '@/shared/utils';
+ import { readSelectedProvider } from '@/shared/selectedProvider';
+-import { getClaudeSettings } from '@/modules/chat';
+ import ShellConnectionOverlay from '@/modules/shell/ShellConnectionOverlay';
+ import ShellEmptyState from '@/modules/shell/ShellEmptyState';
+ import ShellHeader from '@/modules/shell/ShellHeader';
+@@ -48,12 +49,15 @@ export default function Shell({
+   isActive = true,
+ }: ShellProps) {
+   const { t } = useTranslation('chat');
++  const shellProvider = isPlainShell
++    ? 'plain-shell'
++    : selectedSession?.__provider || readSelectedProvider();
++  const {
++    bypassPermissions,
++    supportsBypassPermissions,
++    toggleBypassPermissions,
++  } = useShellBypassPermissions(shellProvider);
+   const [isRestarting, setIsRestarting] = useState(false);
+-  // Seeded from the chat composer's persisted permission setting; the header
+-  // toggle only changes this shell's launches, not the chat setting.
+-  const [bypassPermissions, setBypassPermissions] = useState(
+-    () => getClaudeSettings().skipPermissions,
+-  );
+   const [cliPromptOptions, setCliPromptOptions] = useState<CliPromptOption[] | null>(null);
+   const promptCheckTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+   const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+@@ -216,17 +220,15 @@ export default function Shell({
+     }, SHELL_RESTART_DELAY_MS);
+   }, []);
+ 
+-  const shellProvider = isPlainShell
+-    ? 'plain-shell'
+-    : selectedSession?.__provider || readSelectedProvider();
++  const shellProviderName = getShellProviderName(shellProvider);
+ 
+   const handleToggleBypassPermissions = useCallback(() => {
+-    setBypassPermissions((enabled) => !enabled);
++    toggleBypassPermissions();
+     // The flag only applies at launch, so a running CLI must be restarted.
+     if (isConnected) {
+       handleRestartShell();
+     }
+-  }, [handleRestartShell, isConnected]);
++  }, [handleRestartShell, isConnected, toggleBypassPermissions]);
+ 
+   const handleDisconnectShell = useCallback(() => {
+     restartAfterInitRef.current = false;
+@@ -283,14 +285,14 @@ export default function Shell({
+       })
+     : selectedSession
+       ? t('shell.resumeSession', { displayName: sessionDisplayNameLong })
+-      : t('shell.startSession');
++      : t('shell.startSession', { provider: shellProviderName });
+ 
+   const connectingDescription = isPlainShell
+     ? t('shell.runCommand', {
+         command: initialCommand || t('shell.defaultCommand'),
+         projectName: selectedProject.displayName,
+       })
+-    : t('shell.startCli', { projectName: selectedProject.displayName });
++    : t('shell.startCli', { provider: shellProviderName, projectName: selectedProject.displayName });
+ 
+   const overlayMode = !isInitialized ? 'loading' : isConnecting ? 'connecting' : !isConnected ? 'connect' : null;
+   const overlayDescription = overlayMode === 'connecting' ? connectingDescription : readyDescription;
+@@ -315,7 +317,7 @@ export default function Shell({
+         restartLabel={t('shell.actions.restart')}
+         restartTitle={t('shell.actions.restartTitle')}
+         disableRestart={isRestarting || !isInitialized}
+-        showBypassToggle={shellProvider === 'claude'}
++        showBypassToggle={supportsBypassPermissions}
+         bypassEnabled={bypassPermissions}
+         onToggleBypass={handleToggleBypassPermissions}
+         bypassLabel={t('shell.actions.bypass')}
+diff --git a/src/modules/shell/hooks/useShellBypassPermissions.ts b/src/modules/shell/hooks/useShellBypassPermissions.ts
+new file mode 100644
+index 00000000..75f6cebb
+--- /dev/null
++++ b/src/modules/shell/hooks/useShellBypassPermissions.ts
+@@ -0,0 +1,41 @@
++import { useCallback, useState } from 'react';
++
++import { PROVIDER_PERMISSION_PREFERENCE_KEYS } from '@/shared/constants';
++import { readUserPreference } from '@/shared/userSettings';
++
++type ShellBypassProvider = 'claude' | 'antigravity';
++type ShellBypassPermissions = Record<ShellBypassProvider, boolean>;
++
++function isShellBypassProvider(provider: string): provider is ShellBypassProvider {
++  return provider === 'claude' || provider === 'antigravity';
++}
++
++function readProviderBypassPermission(provider: ShellBypassProvider): boolean {
++  const settings = readUserPreference<{ skipPermissions?: unknown }>(
++    PROVIDER_PERMISSION_PREFERENCE_KEYS[provider],
++    {},
++  );
++  return settings.skipPermissions === true;
++}
++
++/** Keeps launch-time bypass choices isolated between the CLIs that support them. */
++export function useShellBypassPermissions(provider: string) {
++  const [permissions, setPermissions] = useState<ShellBypassPermissions>(() => ({
++    claude: readProviderBypassPermission('claude'),
++    antigravity: readProviderBypassPermission('antigravity'),
++  }));
++  const supportsBypassPermissions = isShellBypassProvider(provider);
++  const bypassPermissions = supportsBypassPermissions ? permissions[provider] : false;
++
++  const toggleBypassPermissions = useCallback(() => {
++    if (!isShellBypassProvider(provider)) {
++      return;
++    }
++    setPermissions((current) => ({
++      ...current,
++      [provider]: !current[provider],
++    }));
++  }, [provider]);
++
++  return { bypassPermissions, supportsBypassPermissions, toggleBypassPermissions };
++}
+diff --git a/src/modules/shell/hooks/useShellConnection.ts b/src/modules/shell/hooks/useShellConnection.ts
+index 3ef1fe6a..d226bb11 100644
+--- a/src/modules/shell/hooks/useShellConnection.ts
++++ b/src/modules/shell/hooks/useShellConnection.ts
+@@ -176,8 +176,8 @@ export function useShellConnection({
+               initialCommand: initialCommandRef.current,
+               isPlainShell: isPlainShellRef.current,
+               forceRestart,
+-              // Launch-time flag: bypass mode can only join the CLI's
+-              // shift+tab cycle when claude starts with it.
++              // Launch-time flag: supported CLIs must start in bypass mode;
++              // the Shell keeps this choice isolated per provider.
+               bypassPermissions: bypassPermissionsRef.current,
+               // Launch-time too: a CLI picks its colours when it starts.
+               colorScheme: isDarkModeRef.current ? 'dark' : 'light',
+diff --git a/src/modules/shell/tests/shellBypassPermissions.test.ts b/src/modules/shell/tests/shellBypassPermissions.test.ts
+new file mode 100644
+index 00000000..8b30daab
+--- /dev/null
++++ b/src/modules/shell/tests/shellBypassPermissions.test.ts
+@@ -0,0 +1,49 @@
++import { act, renderHook } from '@testing-library/react';
++import { beforeEach, describe, expect, it, vi } from 'vitest';
++
++import { useShellBypassPermissions } from '@/modules/shell/hooks/useShellBypassPermissions';
++import { readUserPreference } from '@/shared/userSettings';
++
++vi.mock('@/shared/userSettings', () => ({
++  readUserPreference: vi.fn(),
++}));
++
++const readPreference = vi.mocked(readUserPreference);
++
++describe('useShellBypassPermissions', () => {
++  beforeEach(() => {
++    readPreference.mockImplementation((key, fallback) => {
++      if (key === 'claudePermissions') return { skipPermissions: true } as typeof fallback;
++      if (key === 'antigravityPermissions') return { skipPermissions: false } as typeof fallback;
++      return fallback;
++    });
++  });
++
++  it('does not inherit Claude skipPermissions when switching to Antigravity', () => {
++    const view = renderHook(
++      ({ provider }) => useShellBypassPermissions(provider),
++      { initialProps: { provider: 'claude' } },
++    );
++
++    expect(view.result.current.bypassPermissions).toBe(true);
++    expect(view.result.current.supportsBypassPermissions).toBe(true);
++
++    view.rerender({ provider: 'antigravity' });
++    expect(view.result.current.bypassPermissions).toBe(false);
++
++    act(() => view.result.current.toggleBypassPermissions());
++    expect(view.result.current.bypassPermissions).toBe(true);
++
++    view.rerender({ provider: 'claude' });
++    expect(view.result.current.bypassPermissions).toBe(true);
++  });
++
++  it('never enables bypass for a provider without a visible toggle', () => {
++    const view = renderHook(() => useShellBypassPermissions('future-provider'));
++
++    expect(view.result.current.supportsBypassPermissions).toBe(false);
++    expect(view.result.current.bypassPermissions).toBe(false);
++    act(() => view.result.current.toggleBypassPermissions());
++    expect(view.result.current.bypassPermissions).toBe(false);
++  });
++});
+diff --git a/src/modules/shell/tests/shellProviderName.test.ts b/src/modules/shell/tests/shellProviderName.test.ts
+new file mode 100644
+index 00000000..32a9ca38
+--- /dev/null
++++ b/src/modules/shell/tests/shellProviderName.test.ts
+@@ -0,0 +1,19 @@
++import { describe, expect, it } from 'vitest';
++
++import { getShellProviderName } from '@/modules/shell/utils/shellProviderName';
++
++describe('getShellProviderName', () => {
++  it('names each provider the Shell tab can start', () => {
++    expect(getShellProviderName('claude')).toBe('Claude');
++    expect(getShellProviderName('codex')).toBe('Codex');
++    expect(getShellProviderName('cursor')).toBe('Cursor');
++    expect(getShellProviderName('opencode')).toBe('OpenCode');
++    expect(getShellProviderName('antigravity')).toBe('Antigravity');
++  });
++
++  it('keeps the Claude wording for a missing or unknown provider', () => {
++    expect(getShellProviderName(undefined)).toBe('Claude');
++    expect(getShellProviderName('')).toBe('Claude');
++    expect(getShellProviderName('toString')).toBe('Claude');
++  });
++});
+diff --git a/src/modules/shell/utils/shellProviderName.ts b/src/modules/shell/utils/shellProviderName.ts
+new file mode 100644
+index 00000000..edc2737e
+--- /dev/null
++++ b/src/modules/shell/utils/shellProviderName.ts
+@@ -0,0 +1,14 @@
++import { MCP_PROVIDER_NAMES } from '@/shared/constants';
++
++/**
++ * Display name of the CLI the Shell tab starts for `provider`, for the
++ * connect overlay. A missing provider matches the server's historical Claude
++ * default; an unknown provider defensively uses the same label here, while
++ * the server gives it a neutral terminal welcome and starts no provider CLI.
++ */
++export function getShellProviderName(provider: string | null | undefined): string {
++  if (provider && Object.prototype.hasOwnProperty.call(MCP_PROVIDER_NAMES, provider)) {
++    return MCP_PROVIDER_NAMES[provider as keyof typeof MCP_PROVIDER_NAMES];
++  }
++  return MCP_PROVIDER_NAMES.claude;
++}
+-- 
+2.53.0
+
