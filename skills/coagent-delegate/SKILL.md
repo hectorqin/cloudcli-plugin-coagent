@@ -21,7 +21,7 @@ If the `delegate` tool is unavailable in this session, tell the user to restart 
 - `task`: write a self-contained task (goal, relevant files, constraints, expected output); the helper cannot see this conversation.
 - `role` controls read/write access: `helper`, `reviewer`, and `planner` are read-only; `coder` and `tester` are writable (isolated git worktree).
 - `write: true` is shorthand **only** when `role` is omitted (equivalent to `role: "coder"`). Never pass a conflicting `role` and `write`.
-- Read-only helpers default to `permissionMode: "plan"` on Claude and Antigravity when omitted (Codex does not support `plan` and keeps its default).
+- Leave `permissionMode` omitted unless the user asks for a stricter mode (omitted uses CloudCLI Agent API's default so background helpers can call `report_result` without blocking on approval prompts).
 - Use `notify: "none"` for silent execution (results remain in the CoAgent tab and inbox without interrupting this chat).
 - Use `wait: true` only when the user wants to wait in place; cancelling a wait does not cancel the background worker.
 

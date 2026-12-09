@@ -517,7 +517,7 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
       model: z.string().optional().describe('Provider model identifier (e.g. from #provider:model).'),
       effort: z.string().optional().describe('Provider reasoning effort.'),
       permissionMode: z.enum(['bypassPermissions', 'default', 'acceptEdits', 'plan']).optional()
-        .describe('Provider permission mode; read-only helpers default to "plan" on Claude and Antigravity.'),
+        .describe('Provider permission mode for this helper (omitted uses CloudCLI Agent API default).'),
       wait: z.boolean().optional()
         .describe('Wait until the delegated helper finishes (default false). Cancelling the wait does not cancel the background worker.'),
       notify: z.enum(['each', 'none']).optional()

@@ -336,11 +336,7 @@ export class ToolRouter {
           fail(`${cap ?? `${provider} is temporarily paused by a usage limit${Number.isFinite(pausedUntil) ? ` until ${new Date(pausedUntil!).toISOString()}` : ''}.`} Available alternatives: ${alternatives.join(', ') || 'none'}.`, 409);
         }
         const notify = run.kind === 'planned' ? 'batch' : a.notify === 'none' ? 'none' : 'each';
-        const configArgs = { ...a };
-        if (configArgs.permissionMode === undefined && !writable && (provider === 'claude' || provider === 'antigravity')) {
-          configArgs.permissionMode = 'plan';
-        }
-        const config = workerConfig(configArgs, provider);
+        const config = workerConfig(a, provider);
         const resolved = { ...a, task, role, provider, providerReason, writable, notify,
           ...(config.model ? { model: config.model } : {}), ...(config.effort ? { effort: config.effort } : {}),
           ...(config.permissionMode ? { permissionMode: config.permissionMode } : {}) };

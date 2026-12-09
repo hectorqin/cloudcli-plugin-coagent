@@ -653,9 +653,11 @@ describe('flexible delegation', () => {
     expect(store.run(run.id)!.status).toBe('ended');
   });
 
-  it('uses plan permission for read-only Claude helpers and rejects writable delegate in planned runs', async () => {
+  it('leaves permissionMode unset by default for read-only helpers, honors explicit permissionMode, and rejects writable delegate in planned runs', async () => {
     const delegated = await call('delegate', { task: 'inspect', provider: 'claude' });
-    expect(store.agent(delegated.delegation!.agentId!)!.permissionMode).toBe('plan');
+    expect(store.agent(delegated.delegation!.agentId!)!.permissionMode).toBeNull();
+    const explicit = await call('delegate', { task: 'plan only', provider: 'claude', permissionMode: 'plan' });
+    expect(store.agent(explicit.delegation!.agentId!)!.permissionMode).toBe('plan');
     await call('submit_plan', { plan: 'upgrade' });
     const plan = store.gates(store.runs()[0].id).findLast((gate) => gate.kind === 'plan')!;
     await broker.decideGate(plan.id, true, null); await broker.settle();
@@ -3606,7 +3608,7 @@ describe('v0.6 provider caps, auto-handoff and token budget', () => {
     const request = store.delegationRequest('budget-delegate')!;
     expect(request).toMatchObject({ status: 'spawned', agentId: expect.stringMatching(/^helper-/) });
     expect(store.agents(run.id)).toHaveLength(before + 1);
-    expect(store.agent(request.agentId!)!.permissionMode).toBe('plan');
+    expect(store.agent(request.agentId!)!.permissionMode).toBeNull();
     const retry = await call('delegate', { request_id: 'budget-delegate' });
     expect(retry.delegation).toMatchObject({ status: 'spawned', agentId: request.agentId });
     expect(store.agents(run.id)).toHaveLength(before + 1);

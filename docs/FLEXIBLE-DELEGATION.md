@@ -94,9 +94,8 @@ delegate({
   - `role` 决定可写性：`helper` / `planner` / `reviewer` 为只读，`coder` / `tester` 为可写。
   - 未传 `role` 时，`write` 作为简写：`write: true` → `coder`（可写），未传或 `write: false` → `helper`（只读）。
   - 同时传 `role` 与 `write` 且冲突时拒绝，并给出正确写法提示。
-- **只读 helper 权限默认值**：
-  - 未显式传 `permissionMode` 时，只读 helper 在支持 `plan` 模式的 provider（`claude`、`antigravity`）上默认使用 `permissionMode: 'plan'`；`codex` 不支持 `plan`（`PROVIDER_PERMISSION_MODES.codex` 仅 `bypassPermissions`/`acceptEdits`），维持默认并在文档注明。
-  - 可写 helper 默认沿用 CloudCLI Agent API 的 `bypassPermissions`，首次出现在某个 `adhoc` run 时 tab 显示一次提示，不阻塞。
+- **helper 权限默认值**：
+  - 未显式传 `permissionMode` 时，只读与可写 helper 均沿用 CloudCLI Agent API 的默认 `bypassPermissions`（与现有 `spawn_agent` 的 `planner`/`reviewer` 一致；Claude 和 Antigravity 的 `plan` 模式会拦截 `mcp__coagent__report_result` 等 MCP 工具导致后台 helper 卡在审批弹窗），调用方仍可按需显式传入 `permissionMode`。可写 helper 首次出现在某个 `adhoc` run 时 tab 显示一次提示，不阻塞。
 - **可写 helper 的合并与审查**：
   - 复用抽离出的 `SpawnService` 完成 worktree 创建、operation 记录与原子落库。
   - `adhoc` run 默认 `auto_review: false`，且 **`request_merge` 不强制前置 `request_review`**。
@@ -273,7 +272,7 @@ delegate({
 
 - **单元/集成与迁移测试**（`test/broker.test.ts`、`test/migrations.test.ts`、`test/shim-retry.test.ts`、`test/toolCards.test.ts`、`test/timeline.test.ts`、`test/runPhase.test.ts`）：
   - 无 run 会话 `delegate` → 创建 `adhoc` run，无计划关卡，只读 helper 共享 cwd；并发两次首次 `delegate` 仅建一个 run。
-  - 角色与 `write` 校验全覆盖；`agents.writable` 快照替代 `READONLY_ROLES`；Claude/agy 只读 helper 默认 `permissionMode: 'plan'`，Codex 保持默认。
+  - 角色与 `write` 校验全覆盖；`agents.writable` 快照替代 `READONLY_ROLES`；未传 `permissionMode` 时保持默认（`null`），显式传入时按 provider 校验生效。
   - 默认 provider 解析优先级（显式 > 设置 > 异构可用 > 自身）；目标暂停或满 cap（如 agy=1）时快速报错并列替代项。
   - 状态权限矩阵：`planned` 未批准拒绝 `delegate`、已批准仅允许只读 `delegate`；`upgrade_pending` 拒绝 `delegate`；worker 拒绝 `delegate`；`adhoc` 拒绝 `spawn_agent`。
   - 投递分流：`each` 逐个投递、`none` 静默留 inbox；`each` 与 `batch` 同队列互不串流。
@@ -297,7 +296,7 @@ delegate({
 | 3 | 是否允许 `planned` run 的 lead 用 `delegate` 派可写 helper？ | **一期仅允许只读**；可写任务统一走 `spawn_agent`。 |
 | 4 | `#agy` 等前缀是否支持模型名（如 `#codex:gpt-5.5`）？ | **支持 `#provider:model`**（透传给 CloudCLI 校验，不做模糊匹配），暂不扩展 `:effort`。 |
 | 5 | `adhoc` 可写 helper 是否强制前置 `request_review`？ | **不强制**；合并关卡标注“未经 agent 审查”并展示完整 diff，由用户在「直接合并」和「先让另一 provider 审查」间二选一。 |
-| 6 | 只读 helper 默认权限模式？ | Claude / Antigravity 默认 `permissionMode: 'plan'`；Codex 不支持 `plan`，维持默认并注明。 |
+| 6 | 只读 helper 默认权限模式？ | 默认沿用 CloudCLI Agent API 的 `bypassPermissions`（与 `spawn_agent` 一致，避免 `plan` 模式拦截 `report_result` 等 MCP 工具）；仍支持显式传 `permissionMode`。 |
 | 7 | 协议版本号是否升为 2？ | **保持 `PROTOCOL_VERSION = 1`**（向后兼容扩展，不打断已打开会话）。 |
 | 8 | 一期取消是否中止运行中轮次？ | **一期不强杀**，UI/文案如实说明“停止接收结果，当前轮次自然跑完”；C3 `abort` 放二期。 |
 | 9 | 前端会话树形态？ | **A + B 都要**：CloudCLI 侧边栏子会话树支持折叠/计数与状态增强（fork 补丁），同时 CoAgent Tab 提供以主会话为根的会话树视图（纯插件）。 |
