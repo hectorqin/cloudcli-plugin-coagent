@@ -1,36 +1,38 @@
-From 97c906bc7bbbfe664c00b0920703e02257064093 Mon Sep 17 00:00:00 2001
+From 9ee7cd45fcf925b674d807b8cd53979ed5be38ee Mon Sep 17 00:00:00 2001
 From: hectorqin <14220132+hectorqin@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 04:22:33 +0000
 Subject: [PATCH] feat(plugins): add composer inputCompletions extension point
 
 ---
- .../plugins/plugin-registry.service.ts        |  17 ++
- .../plugin-input-completions-manifest.test.ts |  22 ++
- src/modules/chat/ChatInterface.tsx            |   9 +
+ .../plugins/plugin-registry.service.ts        |  18 +++
+ .../plugin-input-completions-manifest.test.ts |  22 +++
+ src/modules/chat/ChatInterface.tsx            |   9 ++
  src/modules/chat/composer/ChatComposer.tsx    |  17 ++
- .../chat/hooks/useChatComposerState.ts        |  41 +++-
+ .../chat/hooks/useChatComposerState.ts        |  41 ++++-
  src/modules/chat/hooks/useFileMentions.tsx    |   1 +
- .../chat/hooks/usePluginInputCompletions.ts   | 136 ++++++++++++
+ .../chat/hooks/usePluginInputCompletions.ts   | 151 ++++++++++++++++++
+ .../tests/pluginInputCompletions.test.tsx     | 135 ++++++++++++++++
  src/modules/plugins/index.ts                  |   5 +
- .../PluginCompletionMenu.tsx                  |  50 +++++
- .../fetchPluginCompletions.ts                 | 102 +++++++++
- .../input-completions/matchInputCompletion.ts |  40 ++++
- .../plugins/tests/inputCompletions.test.tsx   | 204 ++++++++++++++++++
- .../tool-renderers/loadToolRendererModule.ts  |  36 ++++
+ .../PluginCompletionMenu.tsx                  |  50 ++++++
+ .../fetchPluginCompletions.ts                 | 102 ++++++++++++
+ .../input-completions/matchInputCompletion.ts |  40 +++++
+ .../plugins/tests/inputCompletions.test.tsx   | 119 ++++++++++++++
+ .../tool-renderers/loadToolRendererModule.ts  |  36 +++++
  src/shared/types.ts                           |   8 +
- 14 files changed, 686 insertions(+), 2 deletions(-)
+ 15 files changed, 752 insertions(+), 2 deletions(-)
  create mode 100644 server/modules/plugins/tests/plugin-input-completions-manifest.test.ts
  create mode 100644 src/modules/chat/hooks/usePluginInputCompletions.ts
+ create mode 100644 src/modules/chat/tests/pluginInputCompletions.test.tsx
  create mode 100644 src/modules/plugins/input-completions/PluginCompletionMenu.tsx
  create mode 100644 src/modules/plugins/input-completions/fetchPluginCompletions.ts
  create mode 100644 src/modules/plugins/input-completions/matchInputCompletion.ts
  create mode 100644 src/modules/plugins/tests/inputCompletions.test.tsx
 
 diff --git a/server/modules/plugins/plugin-registry.service.ts b/server/modules/plugins/plugin-registry.service.ts
-index acad2130..8de326b7 100644
+index acad2130..dc857e35 100644
 --- a/server/modules/plugins/plugin-registry.service.ts
 +++ b/server/modules/plugins/plugin-registry.service.ts
-@@ -99,6 +99,19 @@ export function validateManifest(manifest) {
+@@ -99,6 +99,20 @@ export function validateManifest(manifest) {
      }
    }
  
@@ -39,7 +41,8 @@ index acad2130..8de326b7 100644
 +      || !manifest.inputCompletions.every(declaration => declaration
 +        && typeof declaration === 'object'
 +        && typeof declaration.trigger === 'string'
-+        && /^[^A-Za-z0-9\s/@]$/.test(declaration.trigger)
++        && /^[!-~]$/.test(declaration.trigger)
++        && !/[A-Za-z0-9/@]/.test(declaration.trigger)
 +        && (declaration.position === undefined
 +          || declaration.position === 'line-start'
 +          || declaration.position === 'anywhere'))) {
@@ -50,7 +53,7 @@ index acad2130..8de326b7 100644
    if (manifest.permissions !== undefined) {
      if (!Array.isArray(manifest.permissions) || !manifest.permissions.every(p => typeof p === 'string')) {
        return { valid: false, error: 'Permissions must be an array of strings' };
-@@ -226,6 +239,10 @@ export function scanPlugins() {
+@@ -226,6 +240,10 @@ export function scanPlugins() {
          server: manifest.server || null,
          permissions: manifest.permissions || [],
          toolRenderers: manifest.toolRenderers || [],
@@ -63,7 +66,7 @@ index acad2130..8de326b7 100644
          repoUrl,
 diff --git a/server/modules/plugins/tests/plugin-input-completions-manifest.test.ts b/server/modules/plugins/tests/plugin-input-completions-manifest.test.ts
 new file mode 100644
-index 00000000..fd82176e
+index 00000000..a4b56844
 --- /dev/null
 +++ b/server/modules/plugins/tests/plugin-input-completions-manifest.test.ts
 @@ -0,0 +1,22 @@
@@ -82,7 +85,7 @@ index 00000000..fd82176e
 +test('inputCompletions rejects reserved, non-symbol, malformed and excessive declarations', () => {
 +  const invalid = [
 +    '#', [{ trigger: '/' }], [{ trigger: '@' }], [{ trigger: 'a' }], [{ trigger: '1' }],
-+    [{ trigger: ' ' }], [{ trigger: '##' }], [{ trigger: '#', position: 'middle' }],
++    [{ trigger: ' ' }], [{ trigger: '中' }], [{ trigger: 'é' }], [{ trigger: '##' }], [{ trigger: '#', position: 'middle' }],
 +    new Array(11).fill({ trigger: '#' }),
 +  ];
 +  for (const inputCompletions of invalid) {
@@ -311,10 +314,10 @@ index ed4133e9..43172dfa 100644
    };
 diff --git a/src/modules/chat/hooks/usePluginInputCompletions.ts b/src/modules/chat/hooks/usePluginInputCompletions.ts
 new file mode 100644
-index 00000000..bbceef0f
+index 00000000..d2dd82f8
 --- /dev/null
 +++ b/src/modules/chat/hooks/usePluginInputCompletions.ts
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,151 @@
 +import { useCallback, useEffect, useRef, useState } from 'react';
 +import type { Dispatch, KeyboardEvent, RefObject, SetStateAction } from 'react';
 +
@@ -365,6 +368,7 @@ index 00000000..bbceef0f
 +  const [showPluginCompletions, setShowPluginCompletions] = useState(false);
 +  const requestIdRef = useRef(0);
 +  const matchRef = useRef<ReturnType<typeof matchPluginInputCompletion>>(null);
++  const suppressedTokenRef = useRef<string | null>(null);
 +
 +  useEffect(() => {
 +    const requestId = ++requestIdRef.current;
@@ -379,10 +383,22 @@ index 00000000..bbceef0f
 +    const match = matchPluginInputCompletion(plugins, textBeforeCursor);
 +    matchRef.current = match;
 +    if (!match) {
++      suppressedTokenRef.current = null;
 +      setShowPluginCompletions(false);
 +      setPluginCompletionItems([]);
 +      return;
 +    }
++
++    const tokenKey = `${match.tokenStart}:${textBeforeCursor.slice(match.tokenStart)}`;
++    if (suppressedTokenRef.current === tokenKey) {
++      setShowPluginCompletions(false);
++      setPluginCompletionItems([]);
++      return;
++    }
++    suppressedTokenRef.current = null;
++    // Never leave results for the previous token selectable while this request is in flight.
++    setShowPluginCompletions(false);
++    setPluginCompletionItems([]);
 +
 +    void fetchPluginCompletions({
 +      plugins: match.plugins,
@@ -410,6 +426,7 @@ index 00000000..bbceef0f
 +    if (!match) return;
 +    const nextInput = `${input.slice(0, match.tokenStart)}${item.insertText}${input.slice(cursorPosition)}`;
 +    const nextCursor = match.tokenStart + item.insertText.length;
++    suppressedTokenRef.current = item.keepOpen ? null : `${match.tokenStart}:${item.insertText}`;
 +    setInput(nextInput);
 +    setCursorPosition(nextCursor);
 +    if (!item.keepOpen) setShowPluginCompletions(false);
@@ -420,6 +437,7 @@ index 00000000..bbceef0f
 +  }, [cursorPosition, input, setCursorPosition, setInput, textareaRef]);
 +
 +  const handlePluginCompletionKeyDown = useCallback((event: KeyboardEvent<HTMLTextAreaElement>): boolean => {
++    if (event.nativeEvent?.isComposing) return false;
 +    if (!showPluginCompletions) return false;
 +    if (event.key === 'Escape') {
 +      event.preventDefault();
@@ -451,6 +469,147 @@ index 00000000..bbceef0f
 +    handlePluginCompletionKeyDown,
 +  };
 +}
+diff --git a/src/modules/chat/tests/pluginInputCompletions.test.tsx b/src/modules/chat/tests/pluginInputCompletions.test.tsx
+new file mode 100644
+index 00000000..1fce5a9b
+--- /dev/null
++++ b/src/modules/chat/tests/pluginInputCompletions.test.tsx
+@@ -0,0 +1,135 @@
++import assert from 'node:assert/strict';
++
++import { useState } from 'react';
++import type { KeyboardEvent } from 'react';
++import { act, renderHook, waitFor } from '@testing-library/react';
++import { beforeEach, describe, it, vi } from 'vitest';
++
++import type { Plugin } from '@/shared/types';
++import type { PluginCompletionItem } from '@/modules/plugins';
++
++const testState = vi.hoisted(() => ({
++  plugins: [] as Plugin[],
++  fetch: vi.fn(),
++}));
++
++vi.mock('@/modules/plugins', () => ({
++  useOptionalPlugins: () => testState.plugins,
++  matchPluginInputCompletion: (plugins: Plugin[], text: string) => {
++    if (plugins.length === 0) return null;
++    const match = /(?:^|\s)(#)([^\s]*)$/.exec(text);
++    if (!match) return null;
++    return { trigger: '#', query: match[2], tokenStart: match.index + match[0].lastIndexOf('#'), plugins };
++  },
++  fetchPluginCompletions: (...args: unknown[]) => testState.fetch(...args),
++}));
++
++const { usePluginInputCompletions } = await import('@/modules/chat/hooks/usePluginInputCompletions');
++
++const plugin: Plugin = {
++  name: 'keyboard', displayName: 'Keyboard', version: '1.0.0', description: '', author: '', icon: 'Puzzle',
++  type: 'module', slot: 'tab', entry: 'dist/index.js', server: null, permissions: [],
++  inputCompletions: [{ trigger: '#', position: 'anywhere' }], enabled: true, serverRunning: false,
++  dirName: 'keyboard', repoUrl: null,
++};
++
++const items: PluginCompletionItem[] = [
++  { id: 'a', label: 'Alpha', insertText: '#alpha ' },
++  { id: 'b', label: 'Beta', insertText: '#beta ' },
++];
++
++const key = (value: string, isComposing = false) => ({
++  key: value,
++  preventDefault: vi.fn(),
++  altKey: false,
++  ctrlKey: false,
++  metaKey: false,
++  shiftKey: false,
++  nativeEvent: { isComposing },
++}) as unknown as KeyboardEvent<HTMLTextAreaElement>;
++
++function useCompletionHarness(initialInput: string) {
++  const [input, setInput] = useState(initialInput);
++  const [cursorPosition, setCursorPosition] = useState(initialInput.indexOf(' suffix') >= 0
++    ? initialInput.indexOf(' suffix')
++    : initialInput.length);
++  const completion = usePluginInputCompletions({
++    input, cursorPosition, setCursorPosition, setInput,
++    textareaRef: { current: null }, selectedProject: null, sessionId: null, provider: 'codex',
++    isCommandMenuOpen: false, isFileDropdownOpen: false,
++  });
++  return {
++    input,
++    replaceInput(value: string) {
++      setInput(value);
++      setCursorPosition(value.length);
++    },
++    ...completion,
++  };
++}
++
++beforeEach(() => {
++  testState.plugins = [plugin];
++  testState.fetch.mockReset();
++  testState.fetch.mockResolvedValue(items);
++});
++
++describe('usePluginInputCompletions', () => {
++  it('navigates and inserts with Tab without disturbing text after the cursor', async () => {
++    const view = renderHook(() => useCompletionHarness('prefix #x suffix'));
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('ArrowDown')); });
++    assert.equal(view.result.current.selectedPluginCompletionIndex, 1);
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('ArrowUp')); });
++    assert.equal(view.result.current.selectedPluginCompletionIndex, 0);
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Tab')); });
++    assert.equal(view.result.current.input, 'prefix #alpha  suffix');
++  });
++
++  it('handles Enter and Escape, and leaves IME candidate keys untouched', async () => {
++    const view = renderHook(() => useCompletionHarness('#x'));
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++    const composingArrow = key('ArrowDown', true);
++    assert.equal(view.result.current.handlePluginCompletionKeyDown(composingArrow), false);
++    assert.equal(vi.mocked(composingArrow.preventDefault).mock.calls.length, 0);
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Enter')); });
++    assert.equal(view.result.current.input, '#alpha ');
++
++    act(() => { view.result.current.replaceInput('#x'); });
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Escape')); });
++    assert.equal(view.result.current.showPluginCompletions, false);
++  });
++
++  it('keeps a non-whitespace completion closed until the inserted token changes', async () => {
++    testState.fetch.mockResolvedValue([{ id: 'a', label: 'Alpha', insertText: '#alpha' }]);
++    const view = renderHook(() => useCompletionHarness('#x'));
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Enter')); });
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, false));
++    assert.equal(view.result.current.input, '#alpha');
++
++    act(() => { view.result.current.replaceInput('#alphax'); });
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++  });
++
++  it('clears stale items while the next token request is pending and degrades with no plugins', async () => {
++    let resolveNext!: (value: PluginCompletionItem[]) => void;
++    testState.fetch.mockImplementation(({ context }: { context: { query: string } }) => (
++      context.query.endsWith(':')
++        ? new Promise<PluginCompletionItem[]>((resolve) => { resolveNext = resolve; })
++        : Promise.resolve(items)
++    ));
++    const view = renderHook(() => useCompletionHarness('#x'));
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++    act(() => { view.result.current.replaceInput('#x:'); });
++    await waitFor(() => assert.equal(view.result.current.pluginCompletionItems.length, 0));
++    assert.equal(view.result.current.showPluginCompletions, false);
++    act(() => { resolveNext(items); });
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
++
++    testState.plugins = [];
++    act(() => { view.result.current.replaceInput('#none'); });
++    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, false));
++  });
++});
 diff --git a/src/modules/plugins/index.ts b/src/modules/plugins/index.ts
 index 4da1ed31..12b48c89 100644
 --- a/src/modules/plugins/index.ts
@@ -522,7 +681,7 @@ index 00000000..928bfd68
 +}
 diff --git a/src/modules/plugins/input-completions/fetchPluginCompletions.ts b/src/modules/plugins/input-completions/fetchPluginCompletions.ts
 new file mode 100644
-index 00000000..7312a79a
+index 00000000..156b2922
 --- /dev/null
 +++ b/src/modules/plugins/input-completions/fetchPluginCompletions.ts
 @@ -0,0 +1,102 @@
@@ -605,7 +764,7 @@ index 00000000..7312a79a
 +            return {
 +              id,
 +              label,
-+              available: Boolean(catalog),
++              ...(catalog ? { available: true } : {}),
 +              models: catalog?.OPTIONS.map(option => ({ value: option.value, label: option.label })) ?? [],
 +            };
 +          }));
@@ -676,32 +835,25 @@ index 00000000..1ef38de4
 +}
 diff --git a/src/modules/plugins/tests/inputCompletions.test.tsx b/src/modules/plugins/tests/inputCompletions.test.tsx
 new file mode 100644
-index 00000000..4cb5e7c2
+index 00000000..620d59b0
 --- /dev/null
 +++ b/src/modules/plugins/tests/inputCompletions.test.tsx
-@@ -0,0 +1,204 @@
+@@ -0,0 +1,119 @@
 +import assert from 'node:assert/strict';
-+import { useRef, useState } from 'react';
-+import type { KeyboardEvent } from 'react';
 +
-+import { act, renderHook, waitFor } from '@testing-library/react';
 +import { beforeEach, describe, it, vi } from 'vitest';
 +
 +import type { Plugin, ProviderModelsDefinition } from '@/shared/types';
++import type * as LoaderModule from '@/modules/plugins/tool-renderers/loadToolRendererModule';
 +import type { PluginCompletionContext, PluginCompletionHostApi, PluginToolRendererModule } from '@/modules/plugins/tool-renderers/loadToolRendererModule';
 +
 +const testState = vi.hoisted(() => ({
-+  plugins: [] as Plugin[],
 +  modules: new Map<string, PluginToolRendererModule>(),
 +  modelResponses: new Map<string, unknown>(),
 +}));
 +
-+vi.mock('@/modules/plugins/context/PluginsContext', () => ({
-+  useOptionalPlugins: () => testState.plugins,
-+}));
-+
 +vi.mock('@/modules/plugins/tool-renderers/loadToolRendererModule', async (importOriginal) => {
-+  const actual = await importOriginal<typeof import('@/modules/plugins/tool-renderers/loadToolRendererModule')>();
++  const actual = await importOriginal<typeof LoaderModule>();
 +  return {
 +    ...actual,
 +    loadToolRendererModule: vi.fn(async (name: string) => {
@@ -726,7 +878,6 @@ index 00000000..4cb5e7c2
 +
 +const { matchPluginInputCompletion } = await import('@/modules/plugins/input-completions/matchInputCompletion');
 +const { fetchPluginCompletions } = await import('@/modules/plugins/input-completions/fetchPluginCompletions');
-+const { usePluginInputCompletions } = await import('@/modules/chat/hooks/usePluginInputCompletions');
 +
 +const plugin = (name: string, position: 'line-start' | 'anywhere' = 'line-start'): Plugin => ({
 +  name,
@@ -748,7 +899,6 @@ index 00000000..4cb5e7c2
 +});
 +
 +beforeEach(() => {
-+  testState.plugins = [];
 +  testState.modules.clear();
 +  testState.modelResponses.clear();
 +});
@@ -806,82 +956,6 @@ index 00000000..4cb5e7c2
 +    const second = await fetchPluginCompletions({ ...base, context: { trigger: '#', query: 'codex:gpt', textBeforeCursor: '#codex:gpt', project: null, sessionId: null, provider: null } });
 +    assert.equal(first[0]?.insertText, '#codex ');
 +    assert.equal(second[0]?.insertText, '#codex:gpt-6-sol ');
-+  });
-+});
-+
-+const key = (value: string) => ({ key: value, preventDefault: vi.fn(), altKey: false, ctrlKey: false, metaKey: false, shiftKey: false }) as unknown as KeyboardEvent<HTMLTextAreaElement>;
-+
-+describe('usePluginInputCompletions', () => {
-+  it('navigates and inserts with Tab without disturbing surrounding text', async () => {
-+    testState.plugins = [plugin('keyboard', 'anywhere')];
-+    testState.modules.set('keyboard', { getInputCompletions: async () => [
-+      { id: 'a', label: 'Alpha', insertText: '#alpha ' },
-+      { id: 'b', label: 'Beta', insertText: '#beta ' },
-+    ] });
-+
-+    const view = renderHook(() => {
-+      const [input, setInput] = useState('prefix #x suffix');
-+      const [cursorPosition, setCursorPosition] = useState('prefix #x'.length);
-+      const textareaRef = useRef<HTMLTextAreaElement>(document.createElement('textarea'));
-+      const completion = usePluginInputCompletions({
-+        input,
-+        cursorPosition,
-+        setCursorPosition,
-+        setInput,
-+        textareaRef,
-+        selectedProject: null,
-+        sessionId: null,
-+        provider: 'codex',
-+        isCommandMenuOpen: false,
-+        isFileDropdownOpen: false,
-+      });
-+      return { input, ...completion };
-+    });
-+    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
-+    act(() => { view.result.current.handlePluginCompletionKeyDown(key('ArrowDown')); });
-+    assert.equal(view.result.current.selectedPluginCompletionIndex, 1);
-+    act(() => { view.result.current.handlePluginCompletionKeyDown(key('ArrowUp')); });
-+    assert.equal(view.result.current.selectedPluginCompletionIndex, 0);
-+    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Tab')); });
-+    assert.equal(view.result.current.input, 'prefix #alpha  suffix');
-+  });
-+
-+  it('inserts with Enter and closes with Escape', async () => {
-+    testState.plugins = [plugin('keyboard')];
-+    testState.modules.set('keyboard', { getInputCompletions: async () => [{ id: 'a', label: 'Alpha', insertText: '#alpha ' }] });
-+    const view = renderHook(() => {
-+      const [input, setInput] = useState('#x');
-+      const [cursorPosition, setCursorPosition] = useState(2);
-+      return { input, ...usePluginInputCompletions({
-+        input, cursorPosition, setCursorPosition, setInput,
-+        textareaRef: { current: null }, selectedProject: null, sessionId: null, provider: null,
-+        isCommandMenuOpen: false, isFileDropdownOpen: false,
-+      }) };
-+    });
-+    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, true));
-+    act(() => { view.result.current.handlePluginCompletionKeyDown(key('Enter')); });
-+    assert.equal(view.result.current.input, '#alpha ');
-+
-+    const escapeView = renderHook(() => usePluginInputCompletions({
-+      input: '#x', cursorPosition: 2, setCursorPosition: () => undefined, setInput: () => undefined,
-+      textareaRef: { current: null }, selectedProject: null, sessionId: null, provider: null,
-+      isCommandMenuOpen: false, isFileDropdownOpen: false,
-+    }));
-+    await waitFor(() => assert.equal(escapeView.result.current.showPluginCompletions, true));
-+    act(() => { escapeView.result.current.handlePluginCompletionKeyDown(key('Escape')); });
-+    assert.equal(escapeView.result.current.showPluginCompletions, false);
-+  });
-+
-+  it('degrades to a closed menu with no plugins or a failed module load', async () => {
-+    const view = renderHook(() => usePluginInputCompletions({
-+      input: '#x', cursorPosition: 2, setCursorPosition: () => undefined, setInput: () => undefined,
-+      textareaRef: { current: null }, selectedProject: null, sessionId: null, provider: null,
-+      isCommandMenuOpen: false, isFileDropdownOpen: false,
-+    }));
-+    assert.equal(view.result.current.showPluginCompletions, false);
-+    testState.plugins = [plugin('missing')];
-+    view.rerender();
-+    await waitFor(() => assert.equal(view.result.current.showPluginCompletions, false));
 +  });
 +});
 diff --git a/src/modules/plugins/tool-renderers/loadToolRendererModule.ts b/src/modules/plugins/tool-renderers/loadToolRendererModule.ts
