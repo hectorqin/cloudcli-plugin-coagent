@@ -329,3 +329,12 @@
     - gh 缺少 headRefOid 时偏离标记会丢。
     - canManage 判断逻辑重复。
     - 模板切换后 autoReview 和 merge_strategy 会沿用旧值。
+- **v0.7.0 发布（2026-12-10，runs `r-273295` / `r-bdcb32` / `r-9cca3e` / `r-fb8b9a` / `r-67c48a`）：Antigravity 全栈支持 + 灵活委派一期落地。**
+  - **Antigravity 与 Provider 注册表**：`src/shared/providers.ts` 收口全部 provider 元数据；支持 Antigravity 作为 worker 与 lead（7200s MCP 超时、默认 cap=1、ToS 提示、按轮用量统计、ACP provider 工厂与各 CLI 动态模型列表）。
+  - **灵活委派一期（[FLEXIBLE-DELEGATION.md](FLEXIBLE-DELEGATION.md)）**：
+    - 新增 `delegate` 工具与轻量 `adhoc` run（保持 `PROTOCOL_VERSION = 1`），支持 `request_id` 幂等与预算 gate 绑定 exactly-once 派生、`each/none/batch` 消息级投递分流、120 分钟持久化空闲回收、`upgrade_pending` 原地升级（拒绝回退 `adhoc`）、未审合并关卡「直接合并 / 先让另一 provider 审查」双路径；
+    - 拆出可自动触发的 `coagent-delegate` skill（支持 `#claude/#codex/#agy` 与 `#provider:model`）并补齐 Antigravity `skillDir`；
+    - CoAgent Tab 新增**会话树视图**、委派分组批量归档与 `getInputCompletions` 插件导出；
+    - Schema 升至 v16（v15 增 `model/permission_mode/effort`，v16 增 `runs.kind/upgrade_status/adhoc_idle_since`、`agents.writable/result_delivery_policy/reply_to_agent_id`、`messages.delivery_policy`、`delegation_requests`）。
+  - **CloudCLI fork `1.37.12-coagent.18`（`patches/0034`–`0036`）**：通用 `inputCompletions` 插件扩展点 + `host.listProviders()`、侧边栏子会话树数量角标与空闲快捷归档、Antigravity 终端启动 `agy` 与分 provider 独立 Bypass 开关。
+  - **后续候选方向（2026-12-09 竞品调研摘要，run `r-7fb8f9`）**：Diff 行内评论直转结构化 rework + 确定性验证钩子、worktree 环境初始化、fork C3（`abort`/`messages`/`needsInput`）、fork 补丁分批上游收敛、离桌 Webhook 通知与跨 Run 待办箱、自定义角色（C2）+ 共享记忆（C1）+ 多 Agent 讨论室。

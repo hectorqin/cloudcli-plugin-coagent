@@ -5,8 +5,37 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-10
+
 ### Added
 
+- Flexible delegation (`delegate` tool, Phase 1 — see `docs/FLEXIBLE-DELEGATION.md`):
+  - Any CloudCLI Claude, Codex, or Antigravity session can delegate a read-only (`helper`, default) or writable
+    (`write: true` / `coder` / `tester`, isolated git worktree) task in one call without writing a plan or waiting for
+    plan approval. The first `delegate` creates a lightweight **ad-hoc run** with a compact lead prompt and keeps
+    `PROTOCOL_VERSION = 1` for backward compatibility with running shims.
+  - Default provider resolution picks an explicit provider, `delegateDefaultProvider` / `roleProviders`, another
+    available (non-paused, uncapped) provider different from the caller, and finally the caller itself, failing fast
+    with available alternatives when a target provider is paused or capped.
+  - Per-message delivery policy (`notify: 'each' | 'none'` in ad-hoc runs, `'batch'` in planned runs): `each` results
+    deliver individually without flushing queued `batch` results; `none` stays silent in the tab and inbox for on-demand
+    retrieval.
+  - Idempotent `delegation_requests` keyed by a shim-generated `request_id`, bound to over-budget approval gates so
+    approval spawns the helper exactly once (with crash recovery) and `wait: true` chains cleanly into `wait_for_agents`
+    for both inline-approval (Claude) and tab-approval clients.
+  - Persistent `adhoc_idle_since` auto-end (default 120 minutes, configurable via `adhocIdleMinutes`, alongside
+    `adhocBudgetTokens` and `delegateDefaultProvider`), plus in-place upgrade (`submit_plan` enters `upgrade_pending`,
+    commits `planned` on approval and clears old ad-hoc budget overrides, or rolls back to `adhoc` on rejection).
+  - Unreviewed ad-hoc merge gates: writable ad-hoc helpers can enter `request_merge` without a prior `request_review`;
+    the gate shows the full diff, flags “unreviewed” and dirty lead working trees, and offers both **Merge directly**
+    and **Send to `<provider>` for review** (`POST /gates/:id/review`).
+  - Auto-invocable `coagent-delegate` skill (`skills/coagent-delegate/SKILL.md`) for natural-language delegation and
+    line-start `#claude`, `#codex`, `#agy` / `#provider:model` prefixes, registered alongside `/coagent` for Claude,
+    Codex, and Antigravity (`skillDir` added for Antigravity).
+  - CoAgent tab **Session Tree** view (`Lead → helper/worker → reviewer`) with collapse/expand, delivery badges, token
+    usage, and quick open/stop/abandon actions; ad-hoc run grouping and permission-checked batch archive; plus
+    `manifest.json` `inputCompletions` and `getInputCompletions` export for line-start `#provider` and `#provider:model`
+    autocomplete.
 - Antigravity sessions can act as leads, with a once-per-run ToS warning and a 7200-second global MCP tool timeout so
   long-running calls such as `wait_for_agents` are not cut off by agy's three-minute default.
 - Antigravity CLI (`agy`) worker support (`provider: 'antigravity'`) for `spawn_agent` and `handoff_agent`, with
@@ -30,19 +59,30 @@ All notable changes to this project are documented in this file. The format is b
   leave behind on every check.
 - CloudCLI fork `1.37.11-coagent.13` patch (`patches/0029`): the update check ignores the fork's version suffix, so a
   `1.37.11-coagent.N` build no longer shows "update available" for upstream `v1.37.11`.
-- CloudCLI fork `1.37.11-coagent.15` patch (`patches/0033`): model pickers list each CLI's own models instead of a
-  fixed catalog: `agy models` for Antigravity (a fresh start no longer offers only the default model), `codex debug
-  models` for Codex, and the Agent SDK's `supportedModels()` (no prompt, `persistSession: false`) for Claude. Listings
-  are cached for 5 minutes and fall back to the built-in catalogs when they fail.
 - CloudCLI fork `1.37.11-coagent.14` patches (`patches/0030`–`0032`): ACP providers are assembled from one
   `AcpProviderDefinition` (binary lookup, sign-in probe, model cache, sessions, MCP and skills come from a shared ACP
   layer), so another ACP harness needs only a definition. Antigravity behaves as before.
+- CloudCLI fork `1.37.12-coagent.16` patch (`patches/0033`): model pickers list each CLI's own models instead of a
+  fixed catalog: `agy models` for Antigravity (a fresh start no longer offers only the default model), `codex debug
+  models` for Codex, and the Agent SDK's `supportedModels()` (no prompt, `persistSession: false`) for Claude. Listings
+  are cached for 5 minutes and fall back to the built-in catalogs when they fail.
+- CloudCLI fork `1.37.12-coagent.17` patches (`patches/0034`–`0035`): generic composer `inputCompletions` plugin
+  extension point (`getInputCompletions` + `host.listProviders()` using cached CLI model catalogs) and sidebar child
+  session tree enhancements (child count badges, collapsed running-child indicator, and quick archive on idle children).
+- CloudCLI fork `1.37.12-coagent.18` patch (`patches/0036`): launch the resolved `agy` CLI (`--conversation` resume,
+  per-provider isolated bypass toggle) in Antigravity terminal sessions instead of falling back to `claude`, and fall
+  back unknown providers to a plain shell.
 - Provider registry (`src/shared/providers.ts`): caller identification, permission modes, usage shape, default caps,
   ToS warnings and MCP/skill registration come from one spec per provider (see `docs/HARNESSES.md`).
 
 ### Changed
 
-- Schema v15: adds `model`, `permission_mode`, and `effort` columns to `agents`.
+- Schema v15–v16: v15 adds `model`, `permission_mode`, and `effort` to `agents`; v16 adds `runs.kind`,
+  `runs.upgrade_status`, `runs.adhoc_idle_since`, `agents.writable` (replacing hardcoded `READONLY_ROLES` checks),
+  `agents.result_delivery_policy`, `agents.reply_to_agent_id`, `messages.delivery_policy`, and `delegation_requests`.
+- Extracted shared `SpawnService` (`src/broker/spawn.ts`) for `spawn_agent`, `delegate`, and budget-approved spawns.
+- `scripts/check-release.mjs` and `scripts/smoke-install.sh` also validate `skills/coagent-delegate/SKILL.md` and
+  `manifest.json` `inputCompletions`.
 
 ## [0.6.0] - 2026-12-01
 

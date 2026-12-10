@@ -25,7 +25,7 @@ merge in the CoAgent tab.
 - **Tab** (`dist/index.js`) shows the run the current session belongs to (or all runs): agents, messages, and
   pending plan/merge approvals.
 
-Tools: `list_templates`, `submit_plan`, `archive_run`, `get_run_report`, `spawn_agent`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
+Tools: `list_templates`, `submit_plan`, `archive_run`, `get_run_report`, `spawn_agent`, `delegate`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
 `report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
 summary in ordinary delivery; `get_result` fetches full details on demand. With a Claude lead, plan and merge approvals
 appear as a form in the lead's chat (MCP elicitation), and
@@ -119,9 +119,10 @@ CoAgent writes the following user-level state:
   marks its entry with `env.COAGENT_MCP_OWNER = "cloudcli-coagent"`; registration and unregistration skip an unmarked
   same-name entry. Its `timeoutSeconds: 7200` lets long-running calls such as `wait_for_agents` outlive agy's
   three-minute default. The original file is backed up once as `mcp_config.json.coagent.bak`.
-- `~/.claude/skills/coagent/SKILL.md`: the Claude `/coagent` skill.
-- `~/.agents/skills/coagent/SKILL.md`: the shared Codex/Antigravity `$coagent` skill (CloudCLI, Codex and Antigravity
-  discover this global source).
+- `~/.claude/skills/coagent/SKILL.md` and `~/.claude/skills/coagent-delegate/SKILL.md`: the Claude `/coagent` and
+  auto-invocable quick-delegation skills.
+- `~/.agents/skills/coagent/SKILL.md` and `~/.agents/skills/coagent-delegate/SKILL.md`: the shared Codex/Antigravity
+  skills (CloudCLI, Codex and Antigravity discover this global source).
 - `~/.cloudcli-coagent/`: the database, migration backups, runtime discovery file, and broker log.
 
 Skill directories include a `.coagent-owned` marker. `SKILL.md` is managed content, so edits to it are overwritten on
@@ -133,7 +134,8 @@ To uninstall safely, first click **Unregister MCP + skill** in the CoAgent tab. 
 If the tab is no longer available, run `claude mcp remove -s user coagent` and remove only the
 `[mcp_servers.coagent]` section from `~/.codex/config.toml`. From `~/.gemini/config/mcp_config.json`, remove only
 `mcpServers.coagent` when its `env.COAGENT_MCP_OWNER` is `cloudcli-coagent`. You may also remove
-`~/.claude/skills/coagent/` and `~/.agents/skills/coagent/` if their `.coagent-owned` marker is present. Never remove
+`~/.claude/skills/coagent/`, `~/.claude/skills/coagent-delegate/`, `~/.agents/skills/coagent/`, and
+`~/.agents/skills/coagent-delegate/` if their `.coagent-owned` marker is present. Never remove
 an unmarked directory, because it belongs to the user. You can also delete the one-time
 `~/.codex/config.toml.coagent.bak` and `~/.gemini/config/mcp_config.json.coagent.bak` after confirming the remaining config is correct. Finally, after preserving anything
 you need, delete `~/.cloudcli-coagent/` to remove all run data and backups. Restart existing Claude and Codex sessions
@@ -148,14 +150,22 @@ so the script copies the build into `~/.claude-code-ui/plugins/cloudcli-coagent`
 |---|---|
 | 1.37.9 – 1.37.10 | Core workflow and the CoAgent tab. Tool calls show as plain rows; handoff and worktree removal stay conservative because the session status is unknown. |
 | **1.37.11 and newer** | Adds live chat tool cards (`toolRenderers`, upstream #1862) and session-status-aware recovery, handoff and cleanup (`GET /api/agent/sessions/:id`, upstream #1863). |
-| Fork `coagent/v1.37.11-coagent.15` at https://github.com/hectorqin/claudecodeui | Also sidebar grouping of worktree projects (pending upstream #1861) and one-click archive/delete of worker projects and sessions (upstream #1880), worker sessions nested under the lead in the sidebar (child sessions, `childSessions` capability), and the generic ACP provider with the Antigravity (`agy acp`) preset needed for `antigravity` workers (see `docs/ANTIGRAVITY.md`), plus a subscription usage panel (plan limits and local token statistics for Claude, Codex and Antigravity) on the Settings account page, and model pickers that list each CLI's own models (`agy models`, `codex debug models`, Claude SDK `supportedModels()`). |
+| Fork `coagent/v1.37.12-coagent.18` at https://github.com/hectorqin/claudecodeui | Also sidebar grouping of worktree projects (pending upstream #1861) and one-click archive/delete of worker projects and sessions (upstream #1880), worker sessions nested under the lead in the sidebar with child counts, collapsed running indicators and quick archive on idle children (`childSessions` capability), the generic ACP provider with the Antigravity (`agy acp`) preset and `agy` terminal launch (see `docs/ANTIGRAVITY.md`), a subscription usage panel on the Settings account page, CLI-backed dynamic model pickers (`agy models`, `codex debug models`, Claude SDK `supportedModels()`), and the `inputCompletions` plugin extension point powering line-start `#provider` / `#provider:model` composer autocomplete. |
 
 Unsupported hosts fall back to their normal tool-call display; none of the enhancements is required for the core
 workflow.
 
 ## Use
 
-In any CloudCLI session, invoke `/coagent <task>` in Claude or `$coagent <task>` in Codex or Antigravity. The session
+**Quick delegation (ad-hoc, no plan needed):** in any CloudCLI Claude, Codex or Antigravity session, start a message with
+`#claude`, `#codex`, `#agy` (or `#provider:model`, e.g. `#codex:gpt-5.5`), or ask directly (e.g. “have codex review
+this file”). The session calls `delegate` to open a lightweight ad-hoc run (read-only `helper` by default, or isolated
+worktree with `write: true`). Results arrive when your chat is idle (or stay silent with `notify: "none"`), writable
+helpers can merge directly or be sent for cross-provider review from the merge gate, and `submit_plan` upgrades an
+ad-hoc run in place when formal multi-stage work is needed. With fork `coagent.17+`, typing `#` at the start of the
+composer opens live provider and model autocomplete.
+
+**Planned multi-agent runs:** invoke `/coagent <task>` in Claude or `$coagent <task>` in Codex or Antigravity. The session
 calls `submit_plan` and becomes the lead. You can also ask it to “plan this and delegate it to sub-agents.” Approve the
 plan in the CoAgent tab; workers appear there; approve merges in the tab when the lead requests them. Codex and
 Antigravity cannot approve these gates inline in chat.
@@ -232,4 +242,4 @@ See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 ## License
 
 MIT for the plugin. The files in `patches/` modify CloudCLI and are AGPL-3.0 like CloudCLI itself; see `LICENSE`.
-The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.11-coagent.15`).
+The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.12-coagent.18`).
