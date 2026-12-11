@@ -26,7 +26,7 @@ merge in the CoAgent tab.
   pending plan/merge approvals.
 
 Tools: `list_templates`, `submit_plan`, `archive_run`, `get_run_report`, `spawn_agent`, `delegate`, `wait_for_agents`, `send_message`, `read_inbox`, `report_result`, `request_review`,
-`report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`. Worker reports keep a compact
+`report_review`, `request_merge`, `pr_status`, `get_result`, `end_agent`, `handoff_agent`, `list_agents`, `read_session`, `send_to_session`. Worker reports keep a compact
 summary in ordinary delivery; `get_result` fetches full details on demand. With a Claude lead, plan and merge approvals
 appear as a form in the lead's chat (MCP elicitation), and
 `wait_for_agents` keeps the call open until the workers are done, so delegation reads like native subagents. With the
@@ -150,7 +150,7 @@ so the script copies the build into `~/.claude-code-ui/plugins/cloudcli-coagent`
 |---|---|
 | 1.37.9 – 1.37.10 | Core workflow and the CoAgent tab. Tool calls show as plain rows; handoff and worktree removal stay conservative because the session status is unknown. |
 | **1.37.11 and newer** | Adds live chat tool cards (`toolRenderers`, upstream #1862) and session-status-aware recovery, handoff and cleanup (`GET /api/agent/sessions/:id`, upstream #1863). |
-| Fork `coagent/v1.37.12-coagent.18` at https://github.com/hectorqin/claudecodeui | Also sidebar grouping of worktree projects (pending upstream #1861) and one-click archive/delete of worker projects and sessions (upstream #1880), worker sessions nested under the lead in the sidebar with child counts, collapsed running indicators and quick archive on idle children (`childSessions` capability), the generic ACP provider with the Antigravity (`agy acp`) preset and `agy` terminal launch (see `docs/ANTIGRAVITY.md`), a subscription usage panel on the Settings account page, CLI-backed dynamic model pickers (`agy models`, `codex debug models`, Claude SDK `supportedModels()`), and the `inputCompletions` plugin extension point powering line-start `#provider` / `#provider:model` composer autocomplete. |
+| Fork `coagent/v1.37.12-coagent.19` at https://github.com/hectorqin/claudecodeui | Everything in `coagent.18` (worktree grouping, one-click archive/delete, nested `childSessions` with counts and idle archive, generic ACP / Antigravity runtime and `agy` shell launch, subscription usage panel, CLI-backed dynamic model pickers, and `inputCompletions` composer autocomplete) **plus** generic Agent API `C3` (`sessionAbort`, filtered `sessionMessages`, and `needsInput` approval detection) powering quiet turn aborts, 16 KiB deterministic history handoff, `Needs you` wakeups, and `read_session` / `send_to_session`. |
 
 Unsupported hosts fall back to their normal tool-call display; none of the enhancements is required for the core
 workflow.
@@ -242,4 +242,4 @@ See `docs/DESIGN.md` for the full design and the verified assumptions behind it.
 ## License
 
 MIT for the plugin. The files in `patches/` modify CloudCLI and are AGPL-3.0 like CloudCLI itself; see `LICENSE`.
-The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.12-coagent.18`).
+The patched CloudCLI build lives in the fork: https://github.com/hectorqin/claudecodeui (branch `coagent/v1.37.12-coagent.19`).

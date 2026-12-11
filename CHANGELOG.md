@@ -5,6 +5,53 @@ All notable changes to this project are documented in this file. The format is b
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-11
+
+### Added
+
+- **Diff inline comments → structured Rework**: pending merge gates in the CoAgent tab now support per-line `+` comments
+  in both Unified and Split diff layouts (persisted in page memory across layout toggles and refreshes). Submitting
+  **Request changes (N comments)** (`POST /gates/:id/request-changes`) atomically records a human blocking review round,
+  rejects the merge gate, and sends structured `ReviewFinding[]` rework directly to the worker.
+- **Worktree environment provisioning & pre-gate `verifyCommand`**: reads `<leadRepo>/.coagent/worktree.json` (with
+  `<data-dir>/worktree.json` fallback) for declarative `copyFiles` and `symlinkPaths` (strict relative-path + `realpath`
+  anti-traversal containment) and optional `setupCommand` / `verifyCommand`. Repo shell commands never run automatically:
+  each command requires explicit SHA-256 hash approval in SQLite (`trusted_commands`, via Tab banner & `/trusted-commands`
+  endpoints). Trusted `setupCommand` receives `COAGENT_SLOT_INDEX` and rolls back the worktree on failure; `verifyCommand`
+  attaches PASS/FAIL/UNTRUSTED badges and output logs to `MergeSnapshot.verification` (and blocks + returns failure output
+  to the worker when `verifyRequired: true`).
+- **Delivery packer (C4), lightweight & full history handoff (C5a/C5b), and Cross-Run Attention Bar**:
+  - `formatInbox()` enforces a 16 KiB UTF-8 total budget (4 KiB normal / 12 KiB gate·system·rework, multi-byte safe),
+    folding older ordinary messages into compact index lines readable via `read_inbox(from_id, to_id)`.
+  - `handoverTask()` enforces a 16,000 UTF-8 byte cap with `untrustedBlock` wrapping; on CloudCLI hosts supporting
+    `sessionMessages`, `handoff_agent` embeds a deterministic 16 KiB transcript excerpt (first-turn anchor + newest turns
+    + omitted middle summary) and falls back unconditionally to C5a on any failure.
+  - Compact Cross-Run Attention Bar below the global header surfaces pending gates, paused, error, and `Needs you` counts
+    across active runs with click-to-jump navigation.
+- **CloudCLI fork `1.37.12-coagent.19` patch (`patches/0037`) & C3 plugin consumers**:
+  - Generic Agent API additions: `sessionAbort`, `sessionMessages`, and `needsInput` capabilities; `POST /api/agent/sessions/:id/abort`
+    (idempotent); `GET /api/agent/sessions/:id/messages` (strictly filtered visible text + optional `includeToolSummary=1`,
+    tail-paginated); `needsInput` / `pendingApprovalCount` on `GET /api/agent/sessions/:id`.
+  - **Quiet abort**: `end_agent` (optional `abort`, default `true` when supported), `endRun`, and Tab/Session Tree
+    **Stop turn / Abort & End** controls (`POST /agents/:id/abort`) abort running worker turns without waking the lead with
+    redundant abort notices, degrading gracefully on vanilla CloudCLI.
+  - **C6 "Needs You"**: tracks native permission prompts on running workers, highlights them in the Attention Bar, Session
+    Tree, and Agent Drawer, and wakes `wait_for_agents` early so the lead can notify the user.
+  - **Flexible Delegation Phase 2 (`A2`: `read_session` / `send_to_session`)**: cross-session reading (`view: 'result' | 'messages'`,
+    16 KiB `untrustedBlock`) and queued sending backed by SQLite `external_outbox` (409 queueing, ≤50 msgs / ≤256 KiB per
+    recipient, 6h expiry `undeliverable`). Strictly rejects workers, self, and active broker agents, and requires either the
+    target session ID/URL in the caller's latest user message or explicit approval via a `session_access` confirmation gate.
+  - Prepared standalone upstream PR branches in `cloudcli-fork`: `pr/child-sessions-backend` and `pr/plugin-input-completions`.
+
+### Changed
+
+- Schema v17–v18 (keeping `PROTOCOL_VERSION = 1`): v17 adds `pull_requests.observed_head_sha` (backfilling and stripping
+  legacy `{ __coagentObservedHeadSha }` markers from `checks`) and `trusted_commands`; v18 adds `external_outbox` and
+  supports `session_access` gates.
+- Cleaned up v0.6 leftovers: missing `gh` `headRefOid` no longer masquerades as matching `headSha` to auto-mark PRs merged;
+  deduplicated `canManageRun` into `Store.canManageRun`; switching `template` in `submit_plan` resets undeclared
+  `autoReview` / `mergeStrategy` to defaults instead of carrying over the prior template's settings.
+
 ## [0.7.0] - 2026-12-10
 
 ### Added
