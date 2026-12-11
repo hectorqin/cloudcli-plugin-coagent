@@ -108,6 +108,38 @@ export interface MergeSnapshotFile {
   binary: boolean;
 }
 
+export type TrustedCommandKind = 'setup' | 'verify';
+
+export interface VerifyResultDTO {
+  command: string;
+  commandHash?: string;
+  exitCode: number | null;
+  passed: boolean;
+  durationMs: number;
+  output: string;
+  truncated: boolean;
+  timedOut?: boolean;
+  skippedReason?: string | null;
+}
+
+export interface TrustedCommandDTO {
+  repoKey: string;
+  kind: TrustedCommandKind;
+  commandHash: string;
+  command: string;
+  approvedAt: string;
+}
+
+export interface PendingTrustPromptDTO {
+  repoKey: string;
+  repoPath: string;
+  kind: TrustedCommandKind;
+  commandHash: string;
+  command: string;
+  runId?: string;
+  firstSeenAt?: string;
+}
+
 /** Immutable review material captured when a merge gate is opened. */
 export interface MergeSnapshot {
   workerHead: string;
@@ -121,6 +153,8 @@ export interface MergeSnapshot {
   reviews?: ReviewDTO[];
   /** Present only when the lead explicitly bypassed review policy. */
   skipReviewReason?: string | null;
+  /** Deterministic verification command result run before opening the gate, if configured. */
+  verification?: VerifyResultDTO | null;
 }
 
 export type ReviewStatus = 'pending' | 'running' | 'passed' | 'blocked' | 'failed' | 'skipped';
@@ -252,6 +286,8 @@ export interface AgentDTO {
   pauseReason?: string | null;
   pausedAt?: string | null;
   busy: boolean;
+  /** True when the host reports a pending permission/approval prompt in this worker's native session. */
+  needsInput?: boolean;
   /** Most recent things the agent did in turns the broker ran (newest last; in memory only). */
   activity: { ts: string; text: string }[];
   usage: AgentUsageDTO;
@@ -312,7 +348,7 @@ export type EventType =
   | 'wait_start' | 'wait_end' | 'recovered' | 'agent_ended'
   | 'agent_reopened'
   | 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed' | 'branches_deleted'
-  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning' | 'provider_warning';
+  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning' | 'provider_warning' | 'verify_failed';
 
 /** Timeline facts that are not messages. `agentId` is the lane the event belongs to (null = the user). */
 export interface EventDTO {
@@ -371,7 +407,11 @@ export interface StateDTO {
   /** Agent id of the session the user is currently viewing, if it belongs to a run. */
   me: string | null;
   current: RunDetailDTO | null;
-  runs: (RunDTO & { agentCount: number; pendingGates: number })[];
+  runs: (RunDTO & { agentCount: number; pendingGates: number; pausedCount?: number; errorCount?: number; needsInputCount?: number })[];
+  /** Untrusted repo setup/verify commands awaiting explicit user approval. */
+  pendingTrust?: PendingTrustPromptDTO[];
+  /** Already-trusted repo commands for the current/selected repository. */
+  trustedCommands?: TrustedCommandDTO[];
   /** Every run led by this app session, newest first, including archived runs. Absent on older brokers. */
   sessionRuns?: SessionRunDTO[];
   /** Templates visible to the selected/current lead repository, in override order. */

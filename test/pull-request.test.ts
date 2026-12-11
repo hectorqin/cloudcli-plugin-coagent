@@ -186,4 +186,23 @@ describe('PullRequestService', () => {
       mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null });
     expect(pr).toMatchObject({ state, headSha: 'abc', observedHeadSha: 'external' });
   });
+
+  it('preserves existing observedHeadSha (or stays null) when gh omits headRefOid', async () => {
+    const runner = new FakeRunner();
+    const original = runner.run.bind(runner);
+    runner.run = async (file, args) => {
+      if (file === 'gh' && args[0] === 'pr' && args[1] === 'view') {
+        return { stdout: JSON.stringify({ number: 7, url: args[2], state: 'MERGED', mergeable: 'UNKNOWN', statusCheckRollup: [], baseRefName: 'main' }), stderr: '' };
+      }
+      return original(file, args);
+    };
+    const unknown = await new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
+      url: 'https://github.test/o/r/pull/7', number: 7, headSha: 'abc', base: 'main', state: 'OPEN',
+      mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null });
+    expect(unknown.observedHeadSha).toBeNull();
+    const drifted = await new PullRequestService(runner).status('/repo', { workerId: 'coder', remote: 'origin',
+      url: 'https://github.test/o/r/pull/7', number: 7, headSha: 'abc', observedHeadSha: 'external-drift', base: 'main', state: 'OPEN',
+      mergeable: null, mergeStateStatus: null, checks: [], checkedAt: null });
+    expect(drifted.observedHeadSha).toBe('external-drift');
+  });
 });

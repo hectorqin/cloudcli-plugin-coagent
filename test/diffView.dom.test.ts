@@ -65,4 +65,41 @@ describe('diff panel in the DOM', () => {
     first.querySelector<HTMLInputElement>('.d2h-file-collapse-input')!.click();
     expect(first.querySelector('.d2h-file-diff')!.classList.contains('d2h-d-none')).toBe(true);
   });
+
+  it('renders verification PASS/FAIL badge and preserves inline diff comments across Unified/Split layout toggles', async () => {
+    const target = document.createElement('div');
+    document.body.append(target);
+    const seen: unknown[] = [];
+    await mountDiff(target, async () => ({ diff: DIFF, truncated: false }), 77, {
+      dark: false,
+      commentable: true,
+      verification: { command: 'npm test', exitCode: 0, passed: true, durationMs: 42, output: 'all green', truncated: false },
+      onCommentsChange: (next) => seen.push(next),
+    });
+    expect(target.querySelector('[data-cad-verify="pass"]')?.textContent).toContain('PASS');
+    expect(target.querySelector('[data-cad-verify="pass"]')?.textContent).toContain('npm test');
+
+    const addBtn = target.querySelector<HTMLButtonElement>('[data-cad-add]')!;
+    expect(addBtn).not.toBeNull();
+    addBtn.click();
+    const ta = target.querySelector<HTMLTextAreaElement>('.cad-editor textarea')!;
+    ta.value = 'Please use const here';
+    target.querySelector<HTMLButtonElement>('[data-cad-save]')!.click();
+    expect(target.querySelector('.cad-comment-body')?.textContent).toBe('Please use const here');
+    expect(seen.at(-1)).toHaveLength(1);
+
+    // Toggle to Split and verify comment survives!
+    target.querySelector<HTMLButtonElement>('[data-cad-layout="split"]')!.click();
+    expect(target.querySelector('.cad-comment-body')?.textContent).toBe('Please use const here');
+
+    // Edit & Delete
+    target.querySelector<HTMLButtonElement>('[data-cad-edit]')!.click();
+    const editTa = target.querySelector<HTMLTextAreaElement>('.cad-editor textarea')!;
+    editTa.value = 'Updated comment';
+    target.querySelector<HTMLButtonElement>('[data-cad-save]')!.click();
+    expect(target.querySelector('.cad-comment-body')?.textContent).toBe('Updated comment');
+    target.querySelector<HTMLButtonElement>('[data-cad-del]')!.click();
+    expect(target.querySelector('.cad-comment-body')).toBeNull();
+    expect(seen.at(-1)).toHaveLength(0);
+  });
 });

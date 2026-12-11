@@ -114,7 +114,8 @@ export class PullRequestService {
         throw new Error(`PR head ${view.headRefOid} differs from reviewed commit ${pr.headSha}`);
       }
       return { ...this.dto(pr.workerId, pr.remote, pr.headSha, pr.base, view), headSha: pr.headSha,
-        observedHeadSha: view.headRefOid ?? null };
+        // Preserve any previously recorded drift when `gh pr view` omits `headRefOid`.
+        observedHeadSha: view.headRefOid ?? pr.observedHeadSha ?? null };
     }
     catch (e) { throw new Error(`cannot refresh PR status: ${firstLine(e)}`); }
   }
@@ -143,6 +144,7 @@ export class PullRequestService {
   private dto(workerId: string, remote: string, headSha: string, base: string, view: GhView): PullRequestDTO {
     return { workerId, remote, url: view.url, number: view.number, headSha: view.headRefOid ?? headSha,
       base: view.baseRefName ?? base, state: view.state ?? null, mergeable: view.mergeable ?? null,
-      mergeStateStatus: view.mergeStateStatus ?? null, checks: view.statusCheckRollup ?? [], checkedAt: this.now().toISOString() };
+      mergeStateStatus: view.mergeStateStatus ?? null, checks: view.statusCheckRollup ?? [], checkedAt: this.now().toISOString(),
+      observedHeadSha: view.headRefOid ?? null };
   }
 }

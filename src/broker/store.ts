@@ -5,7 +5,8 @@ import type {
   AgentDTO, AgentStatus, DeliveryState, EventDTO, EventType, GateDTO, GateKind, GateStatus, MergeSnapshot,
   AgentUsageDTO, MergeSnapshotData, MessageDTO, PlanStatus, Provider, RunDTO, RunUsageDTO, TurnOutcome,
   ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO, PermissionMode,
-  RunKind, UpgradeStatus, ResultDeliveryPolicy, DelegationRequestDTO, DelegationRequestStatus,
+  RunKind, UpgradeStatus, ResultDeliveryPolicy, DelegationRequestDTO, DelegationRequestStatus, TrustedCommandDTO,
+  VerifyResultDTO,
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
@@ -301,6 +302,23 @@ const DELEGATION_REQUESTS_FRAGMENT: SchemaFragment = {
   },
 };
 
+const PR_OBSERVED_HEAD_FRAGMENT: SchemaFragment = {
+  table: 'pull_requests',
+  columns: { observed_head_sha: 'TEXT' },
+};
+const TRUSTED_COMMANDS_FRAGMENT: SchemaFragment = {
+  table: 'trusted_commands',
+  create: `CREATE TABLE IF NOT EXISTS trusted_commands (
+    repo_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    command_hash TEXT NOT NULL,
+    command TEXT NOT NULL,
+    approved_at TEXT NOT NULL,
+    PRIMARY KEY (repo_key, kind, command_hash)
+  )`,
+  columns: { repo_key: 'TEXT', kind: 'TEXT', command_hash: 'TEXT', command: 'TEXT', approved_at: 'TEXT' },
+};
+
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
   indexes: {
@@ -435,6 +453,26 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
   fragmentStep(15, 'per-worker provider configuration', [AGENT_CONFIG_FRAGMENT], 'agents'),
   fragmentStep(16, 'flexible delegation runs, agents, messages and requests', [FLEXIBLE_DELEGATION_FRAGMENT,
     FLEXIBLE_AGENT_FRAGMENT, FLEXIBLE_MESSAGE_FRAGMENT, FLEXIBLE_GATE_FRAGMENT, DELEGATION_REQUESTS_FRAGMENT], 'delegation_requests'),
+  { version: 17, description: 'pull request observed head column and trusted repo commands', table: 'trusted_commands',
+    repair: [PR_OBSERVED_HEAD_FRAGMENT, TRUSTED_COMMANDS_FRAGMENT],
+    up: (db) => {
+      applyFragment(db, PR_OBSERVED_HEAD_FRAGMENT);
+      applyFragment(db, TRUSTED_COMMANDS_FRAGMENT);
+      // Backfill observed_head_sha from legacy checks JSON markers and strip the synthetic marker entry.
+      const rows = db.prepare('SELECT worker_id, checks, observed_head_sha FROM pull_requests').all() as Row[];
+      const update = db.prepare('UPDATE pull_requests SET observed_head_sha = ?, checks = ? WHERE worker_id = ?');
+      for (const row of rows) {
+        let parsed: unknown[];
+        try { parsed = JSON.parse(String(row.checks ?? '[]')) as unknown[]; } catch { continue; }
+        if (!Array.isArray(parsed)) continue;
+        const marker = parsed.find((c) => c && typeof c === 'object'
+          && typeof (c as Record<string, unknown>).__coagentObservedHeadSha === 'string') as Record<string, unknown> | undefined;
+        if (!marker) continue;
+        const cleaned = parsed.filter((c) => c !== marker);
+        const observed = s(row.observed_head_sha) ?? String(marker.__coagentObservedHeadSha);
+        update.run(observed, JSON.stringify(cleaned), String(row.worker_id));
+      }
+    } },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -662,8 +700,9 @@ export class Store {
         'findings', 'worker_head', 'created_at', 'decided_at'],
       broker_lease: ['singleton', 'owner', 'pid', 'heartbeat_at', 'expires_at'],
       operations: ['id', 'kind', 'state', 'payload', 'created_at', 'updated_at'],
-      pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at'],
+      pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at', 'observed_head_sha'],
       delegation_requests: ['request_id', 'run_id', 'lead_agent_id', 'args_json', 'status', 'gate_id', 'agent_id', 'error', 'created_at', 'updated_at'],
+      trusted_commands: ['repo_key', 'kind', 'command_hash', 'command', 'approved_at'],
       kv: ['k', 'v'],
     };
     const missingColumns: Record<string, string[]> = {};
@@ -782,11 +821,16 @@ export class Store {
     return rows.map((r) => this.toRun(r, usage));
   }
   /** The run list for the tab: counts come from grouped queries, so the cost does not grow per run. */
-  runSummaries(limit = 50, includeArchived = false): (RunDTO & { agentCount: number; pendingGates: number })[] {
+  runSummaries(limit = 50, includeArchived = false): (RunDTO & { agentCount: number; pendingGates: number; pausedCount: number; errorCount: number })[] {
     const count = (sql: string) => new Map((this.db.prepare(sql).all() as Row[]).map((r) => [String(r.k), Number(r.n)]));
     const agents = count('SELECT run_id AS k, COUNT(*) AS n FROM agents GROUP BY run_id');
     const gates = count("SELECT run_id AS k, COUNT(*) AS n FROM gates WHERE status = 'pending' GROUP BY run_id");
-    return this.runs(limit, includeArchived).map((r) => ({ ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0 }));
+    const paused = count("SELECT run_id AS k, COUNT(*) AS n FROM agents WHERE status = 'paused' GROUP BY run_id");
+    const errors = count("SELECT run_id AS k, COUNT(*) AS n FROM agents WHERE status IN ('error','interrupted') GROUP BY run_id");
+    return this.runs(limit, includeArchived).map((r) => ({
+      ...r, agentCount: agents.get(r.id) ?? 0, pendingGates: gates.get(r.id) ?? 0,
+      pausedCount: paused.get(r.id) ?? 0, errorCount: errors.get(r.id) ?? 0,
+    }));
   }
   /** Every run led by one CloudCLI app session, including archived runs, newest first. */
   runsLedByAppSession(appSessionId: string): Pick<RunDTO, 'id' | 'status' | 'archived' | 'createdAt' | 'parentRunId' | 'planStatus' | 'kind' | 'upgradeStatus'>[] {
@@ -812,6 +856,40 @@ export class Store {
       id: String(row.id), provider: String(row.provider) as Provider, providerSessionId: s(row.provider_session_id),
       appSessionId: s(row.app_session_id),
     }]));
+  }
+  /** Single source of truth for whether an actor agent belongs to the same CloudCLI session as a run's lead. */
+  canManageRun(runId: string, actorAgentId: string): boolean {
+    const run = this.run(runId);
+    const actor = this.agent(actorAgentId);
+    const owner = run && this.agent(run.leadAgentId);
+    return sameSessionIdentity(actor, owner);
+  }
+  // ── trusted repo commands (worktree setup / verify) ──────────────
+  isCommandTrusted(repoKey: string, kind: 'setup' | 'verify', commandHash: string): boolean {
+    return !!this.db.prepare('SELECT 1 FROM trusted_commands WHERE repo_key=? AND kind=? AND command_hash=?').get(repoKey, kind, commandHash);
+  }
+  trustCommand(repoKey: string, kind: 'setup' | 'verify', commandHash: string, command: string): TrustedCommandDTO {
+    const approvedAt = this.ts();
+    this.transaction(() => {
+      this.db.prepare(`INSERT INTO trusted_commands(repo_key, kind, command_hash, command, approved_at) VALUES(?,?,?,?,?)
+        ON CONFLICT(repo_key, kind, command_hash) DO UPDATE SET command=excluded.command, approved_at=excluded.approved_at`)
+        .run(repoKey, kind, commandHash, command, approvedAt);
+    });
+    return { repoKey, kind, commandHash, command, approvedAt };
+  }
+  listTrustedCommands(repoKey?: string): TrustedCommandDTO[] {
+    const rows = (repoKey
+      ? this.db.prepare('SELECT * FROM trusted_commands WHERE repo_key=? ORDER BY approved_at DESC').all(repoKey)
+      : this.db.prepare('SELECT * FROM trusted_commands ORDER BY approved_at DESC').all()) as Row[];
+    return rows.map((r) => ({
+      repoKey: String(r.repo_key), kind: String(r.kind) as 'setup' | 'verify',
+      commandHash: String(r.command_hash), command: String(r.command), approvedAt: String(r.approved_at),
+    }));
+  }
+  revokeTrustedCommand(repoKey: string, kind: 'setup' | 'verify', commandHash: string): boolean {
+    return this.transaction(() =>
+      Number(this.db.prepare('DELETE FROM trusted_commands WHERE repo_key=? AND kind=? AND command_hash=?')
+        .run(repoKey, kind, commandHash).changes) > 0);
   }
   setPlanStatus(runId: string, st: PlanStatus) {
     this.db.prepare('UPDATE runs SET plan_status = ? WHERE id = ?').run(st, runId);
@@ -1124,6 +1202,11 @@ export class Store {
     return (this.db.prepare("SELECT * FROM messages WHERE to_agent = ? AND delivery_state = 'dispatching' ORDER BY id").all(agentId) as Row[])
       .map(toMessage);
   }
+  /** Messages addressed to `agentId` within an inclusive id range (C4 readback for folded inbox entries). */
+  messagesInRange(agentId: string, fromId: number, toId: number, limit = 50): MessageDTO[] {
+    return (this.db.prepare('SELECT * FROM messages WHERE to_agent = ? AND id >= ? AND id <= ? ORDER BY id LIMIT ?')
+      .all(agentId, fromId, toId, limit) as Row[]).map(toMessage);
+  }
   /** Agents of active runs, any status (for startup recovery). */
   activeRunAgents(): AgentDTO[] {
     const usage = this.agentUsages();
@@ -1153,7 +1236,7 @@ export class Store {
       VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
       runId, kind, requestedBy, subjectAgent, payload, this.ts(), snapshot?.workerHead ?? null, snapshot?.leadHead ?? null,
       snapshot?.mergeBase ?? null, snapshot?.stat ?? null, snapshot?.nameStatus ?? null,
-      snapshot ? JSON.stringify({ files: snapshot.files, baseBranch: snapshot.baseBranch }) : null,
+      snapshot ? JSON.stringify({ files: snapshot.files, baseBranch: snapshot.baseBranch, ...(snapshot.verification ? { verification: snapshot.verification } : {}) }) : null,
       snapshot?.diff ?? null, snapshot ? Number(snapshot.diffTruncated) : null,
       JSON.stringify(reviews), skipReviewReason, mergeStrategy, metadata.unreviewed == null ? null : Number(metadata.unreviewed),
       metadata.leadDirty == null ? null : Number(metadata.leadDirty), metadata.reviewProvider ?? null, metadata.delegationRequestId ?? null);
@@ -1164,16 +1247,13 @@ export class Store {
     return r ? toPullRequest(r) : null;
   }
   savePullRequest(pr: PullRequestDTO) {
-    const checks = pr.observedHeadSha && pr.observedHeadSha !== pr.headSha
-      ? [...pr.checks, { __coagentObservedHeadSha: pr.observedHeadSha }]
-      : pr.checks;
     this.transaction(() => { this.db.prepare(`INSERT INTO pull_requests
-      (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
+      (worker_id, remote, url, number, head_sha, base, state, mergeable, merge_state_status, checks, checked_at, observed_head_sha)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(worker_id) DO UPDATE SET remote=excluded.remote, url=excluded.url,
       number=excluded.number, head_sha=excluded.head_sha, base=excluded.base, state=excluded.state,
       mergeable=excluded.mergeable, merge_state_status=excluded.merge_state_status, checks=excluded.checks,
-      checked_at=excluded.checked_at`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
-      pr.mergeable, pr.mergeStateStatus, JSON.stringify(checks), pr.checkedAt); });
+      checked_at=excluded.checked_at, observed_head_sha=excluded.observed_head_sha`).run(pr.workerId, pr.remote, pr.url, pr.number, pr.headSha, pr.base, pr.state,
+      pr.mergeable, pr.mergeStateStatus, JSON.stringify(pr.checks), pr.checkedAt, pr.observedHeadSha ?? null); });
   }
   gate(id: number): GateDTO | null {
     const r = this.db.prepare('SELECT * FROM gates WHERE id = ?').get(id) as Row | undefined;
@@ -1561,15 +1641,17 @@ function toMessage(r: Row): MessageDTO {
   };
 }
 function toGate(r: Row): GateDTO {
-  const stored = JSON.parse(String(r.snapshot_files ?? '[]')) as MergeSnapshot['files'] | { files?: MergeSnapshot['files']; baseBranch?: unknown };
+  const stored = JSON.parse(String(r.snapshot_files ?? '[]')) as MergeSnapshot['files'] | { files?: MergeSnapshot['files']; baseBranch?: unknown; verification?: VerifyResultDTO | null };
   const files = Array.isArray(stored) ? stored : (stored.files ?? []);
   const baseBranch = Array.isArray(stored) || typeof stored.baseBranch !== 'string' ? undefined : stored.baseBranch;
+  const verification = Array.isArray(stored) ? undefined : (stored.verification ?? undefined);
   const snapshot = r.worker_head == null ? null : {
     workerHead: String(r.worker_head), leadHead: String(r.lead_head), mergeBase: String(r.merge_base),
     baseBranch, files,
     diffTruncated: Boolean(r.diff_truncated),
     reviews: JSON.parse(String(r.review_rounds ?? '[]')) as ReviewDTO[],
     skipReviewReason: s(r.skip_review_reason),
+    ...(verification ? { verification } : {}),
   };
   return {
     id: Number(r.id), runId: String(r.run_id), kind: String(r.kind) as GateKind, requestedBy: String(r.requested_by),
@@ -1591,15 +1673,30 @@ function toDelegationRequest(r: Row): DelegationRequestDTO {
     createdAt: String(r.created_at), updatedAt: String(r.updated_at) };
 }
 
+export interface SessionIdentity {
+  id: string;
+  provider: Provider;
+  providerSessionId: string | null;
+  appSessionId: string | null;
+}
+
+export function sameSessionIdentity(actor: SessionIdentity | null | undefined, owner: SessionIdentity | null | undefined): boolean {
+  return !!actor && !!owner && (actor.id === owner.id
+    || (!!actor.providerSessionId && actor.provider === owner.provider && actor.providerSessionId === owner.providerSessionId)
+    || (!!actor.appSessionId && actor.appSessionId === owner.appSessionId));
+}
+
 function toPullRequest(r: Row): PullRequestDTO {
   const storedChecks = JSON.parse(String(r.checks ?? '[]')) as unknown[];
   const marker = storedChecks.find((check) => check && typeof check === 'object'
     && typeof (check as Record<string, unknown>).__coagentObservedHeadSha === 'string') as Record<string, unknown> | undefined;
-  const checks = storedChecks.filter((check) => check !== marker);
+  const checks = marker ? storedChecks.filter((check) => check !== marker) : storedChecks;
+  const colObserved = s(r.observed_head_sha);
+  const observedHeadSha = colObserved !== null ? colObserved : (marker ? String(marker.__coagentObservedHeadSha) : null);
   return { workerId: String(r.worker_id), remote: String(r.remote), url: String(r.url), number: Number(r.number),
     headSha: String(r.head_sha), base: String(r.base), state: s(r.state), mergeable: s(r.mergeable),
     mergeStateStatus: s(r.merge_state_status), checks, checkedAt: s(r.checked_at),
-    observedHeadSha: marker ? String(marker.__coagentObservedHeadSha) : undefined };
+    observedHeadSha };
 }
 
 function toReview(r: Row): ReviewDTO {

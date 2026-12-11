@@ -191,9 +191,38 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
       d.store.setJson('autoRegister', action === 'register');
       return d.register(action);
     }
+    if (p === '/trusted-commands' && method === 'POST') {
+      const body = await readJson(req);
+      const repoKey = typeof body.repoKey === 'string' && body.repoKey.trim() ? body.repoKey.trim() : null;
+      const kind = body.kind === 'setup' || body.kind === 'verify' ? body.kind : null;
+      const commandHash = typeof body.commandHash === 'string' && body.commandHash.trim() ? body.commandHash.trim() : null;
+      const command = typeof body.command === 'string' && body.command.trim() ? body.command.trim() : null;
+      if (!repoKey || !kind || !commandHash || !command) throw new HttpError(400, 'repoKey, kind ("setup"|"verify"), commandHash, and command are required');
+      try { return d.broker.trustCommand(repoKey, kind, commandHash, command); }
+      catch (e) { throw new HttpError(400, (e as Error).message); }
+    }
+    if (p === '/trusted-commands/dismiss' && method === 'POST') {
+      const body = await readJson(req);
+      const repoKey = typeof body.repoKey === 'string' && body.repoKey.trim() ? body.repoKey.trim() : null;
+      const kind = body.kind === 'setup' || body.kind === 'verify' ? body.kind : null;
+      const commandHash = typeof body.commandHash === 'string' && body.commandHash.trim() ? body.commandHash.trim() : null;
+      if (!repoKey || !kind || !commandHash) throw new HttpError(400, 'repoKey, kind ("setup"|"verify"), and commandHash are required');
+      return d.broker.dismissTrustPrompt(repoKey, kind, commandHash);
+    }
+    if (p === '/trusted-commands' && method === 'DELETE') {
+      const repoKey = url.searchParams.get('repoKey')?.trim() || null;
+      const kind = url.searchParams.get('kind') === 'setup' || url.searchParams.get('kind') === 'verify' ? url.searchParams.get('kind') as 'setup' | 'verify' : null;
+      const commandHash = url.searchParams.get('commandHash')?.trim() || null;
+      if (!repoKey || !kind || !commandHash) throw new HttpError(400, 'repoKey, kind ("setup"|"verify"), and commandHash query parameters are required');
+      return d.broker.revokeTrustedCommand(repoKey, kind, commandHash);
+    }
     let match: RegExpMatchArray | null;
     if ((match = p.match(/^\/gates\/(\d+)\/diff$/)) && method === 'GET') return d.broker.gateDiff(Number(match[1]));
     if ((match = p.match(/^\/gates\/(\d+)\/review$/)) && method === 'POST') return d.broker.sendGateToReview(Number(match[1]));
+    if ((match = p.match(/^\/gates\/(\d+)\/request-changes$/)) && method === 'POST') {
+      const body = await readJson(req);
+      return d.broker.requestGateChanges(Number(match[1]), body.comments, body.summary ?? null);
+    }
     if ((match = p.match(/^\/gates\/(\d+)$/)) && method === 'POST') {
       const body = await readJson(req);
       return d.broker.decideGate(Number(match[1]), body.approve === true, typeof body.comment === 'string' && body.comment.trim() ? body.comment.trim() : null);

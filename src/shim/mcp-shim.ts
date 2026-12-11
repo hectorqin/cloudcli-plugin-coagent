@@ -544,8 +544,12 @@ const TOOLS: { name: ToolName; description: string; shape: z.ZodRawShape }[] = [
   },
   {
     name: 'read_inbox',
-    description: 'Fetch messages addressed to you that have not been delivered yet.',
-    shape: { agent_id: agentId },
+    description: 'Fetch messages addressed to you that have not been delivered yet, or read back specific message IDs (from_id/to_id) that were folded in a delivery summary.',
+    shape: {
+      agent_id: agentId,
+      from_id: z.number().int().positive().optional().describe('Optional lower message ID (inclusive) to read back historical messages addressed to you.'),
+      to_id: z.number().int().positive().optional().describe('Optional upper message ID (inclusive) to read back historical messages addressed to you.'),
+    },
   },
   {
     name: 'report_result',

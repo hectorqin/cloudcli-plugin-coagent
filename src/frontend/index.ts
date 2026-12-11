@@ -1,7 +1,7 @@
 /** CoAgent tab. Bundled into one ES module (the host imports it from a Blob URL). */
 import type { AgentDTO, EventDTO, GateDTO, MessageDTO, Provider, RunDetailDTO, StateDTO } from '../shared/protocol.js';
 import { PROVIDER_IDS, providerLabelList, providerSpec } from '../shared/providers.js';
-import { mountDiff } from './diffView.js';
+import { mountDiff, verifyBannerHtml, type InlineDiffComment } from './diffView.js';
 import { buildTimeline, laneMustStayExpanded, type Ref, type Row, type Timeline, type Tone, USER_LANE } from './timeline.js';
 import { budgetHtml, drawerUsageHtml, laneUsageHtml, runUsageText } from './usage.js';
 import { controlsLocked, runKindBadge, runPhase, runPhaseBadge } from './runPhase.js';
@@ -107,6 +107,11 @@ const CSS = `
 .ca .unreviewed{border:1px solid var(--bad);border-radius:8px;padding:8px 10px;margin:8px 0;background:color-mix(in srgb,var(--bad) 8%,var(--bg))}
 .ca .settings-field{display:flex;gap:6px;align-items:center}.ca .settings-field input,.ca .settings-field select{width:auto;max-width:180px}
 .ca .notice{display:flex;gap:8px;align-items:center;padding:6px 16px;background:color-mix(in srgb,var(--accent) 10%,var(--bg));border-top:1px solid var(--line)}
+.ca .attention-bar{display:flex;gap:6px;align-items:center;flex-wrap:wrap;padding:5px 16px;background:color-mix(in srgb,var(--warn) 10%,var(--bg));border-top:1px solid var(--line);font-size:12px}
+.ca .attention-item{display:inline-flex;gap:5px;align-items:center;padding:2px 8px;border-radius:999px;border:1px solid var(--warn);background:var(--bg);color:var(--fg);font-size:11.5px;cursor:pointer}
+.ca .attention-item:hover{border-color:var(--accent);color:var(--accent)}
+.ca .trust-banner{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:7px 16px;background:color-mix(in srgb,var(--bad) 8%,var(--bg));border-top:1px solid var(--line);font-size:12px}
+.ca .trust-banner code{padding:1px 5px;border-radius:4px;background:var(--card);border:1px solid var(--line);font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 @media(max-width:600px){
   .ca .global-bar,.ca .run-bar{padding:8px 10px;align-items:flex-start}.ca .global-title{padding-top:2px}.ca .run-identity,.ca .run-actions{flex-basis:100%;justify-content:flex-start}
   .ca .run-bar{flex-wrap:wrap}.ca .run-meta{padding:0 10px 8px}.ca .run-budget{padding-left:10px;padding-right:10px}.ca .meta-path{flex-basis:100%}.ca .menu-panel{position:fixed;right:10px;top:auto;margin-top:5px}
@@ -147,6 +152,8 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   const openMenus = new Set<string>();
   /** Gate diffs the user opened: kept open across re-renders (the diff itself is cached by diffView). */
   const openDiffs = new Set<number>();
+  /** Draft inline diff comments per merge gate id (kept in page memory across Unified/Split toggles and refreshes). */
+  const inlineCommentsByGate = new Map<number, InlineDiffComment[]>();
   /** Unreviewed merge gates open their full diff once by default; afterwards the user's toggle wins. */
   const autoOpened = new Set<number>();
   /** The last batch archive of ended adhoc runs had failures (its result line is shown as an error). */
@@ -415,7 +422,35 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         ${delegationSettings()}
         <div class="row"><button data-act="register">Register MCP (${providerLabels}) + skills</button><button class="danger" data-act="unregister">Unregister MCP (${providerLabels}) + skills</button>
           <button data-act="diagnostics">${diagnosticsOpen ? 'Hide diagnostics' : 'Diagnostics'}</button></div>
-      </div></details></div>${diagnosticsView()}`;
+      </div></details></div>${attentionBar()}${trustBanners()}${diagnosticsView()}`;
+  }
+
+  function attentionBar(): string {
+    const items = (state?.runs ?? []).filter((r) =>
+      r.status === 'active'
+      && (r.pendingGates > 0 || (r.pausedCount ?? 0) > 0 || (r.errorCount ?? 0) > 0 || (r.needsInputCount ?? 0) > 0),
+    );
+    if (!items.length) return '';
+    const pills = items.map((r) => {
+      const parts: string[] = [];
+      if (r.pendingGates > 0) parts.push(`${r.pendingGates} gate${r.pendingGates === 1 ? '' : 's'}`);
+      if ((r.needsInputCount ?? 0) > 0) parts.push(`${r.needsInputCount} needs you`);
+      if ((r.pausedCount ?? 0) > 0) parts.push(`${r.pausedCount} paused`);
+      if ((r.errorCount ?? 0) > 0) parts.push(`${r.errorCount} error`);
+      const active = state?.current?.run.id === r.id;
+      return `<button type="button" class="attention-item" data-act="open-run" data-id="${esc(r.id)}"${active ? ' aria-current="true"' : ''}><b>${esc(r.id)}</b><span>${esc(parts.join(' · '))}</span></button>`;
+    }).join('');
+    return `<div class="attention-bar" data-attention-bar><span class="sub"><b>Attention:</b></span>${pills}</div>`;
+  }
+
+  function trustBanners(): string {
+    const prompts = state?.pendingTrust ?? [];
+    if (!prompts.length) return '';
+    return prompts.map((p, i) => `<div class="trust-banner" data-trust-banner="${i}">
+      <span class="grow"><b>Untrusted repo ${esc(p.kind)} command</b> (${esc(p.repoPath)} · <code>${esc(p.commandHash.slice(0, 10))}</code>):
+      <code>${esc(p.command)}</code></span>
+      <button class="primary" data-act="trust-command" data-idx="${i}">Trust command</button>
+      <button data-act="dismiss-trust" data-idx="${i}">Skip for now</button></div>`).join('');
   }
 
   function delegationSettings(): string {
@@ -789,17 +824,23 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       </div>` : '';
     const dirty = g.kind === 'merge' && g.leadDirty === true && g.status === 'pending'
       ? '<div class="err" data-lead-dirty><b>lead 工作区存在未提交改动</b>：合并前请先提交或暂存，否则合并可能失败或混入无关改动。</div>' : '';
+    const commentCount = (inlineCommentsByGate.get(g.id) ?? []).length;
+    const reqChangesBtn = g.kind === 'merge'
+      ? `<button data-act="request-changes" data-id="${g.id}" data-comment-btn="${g.id}"${commentCount === 0 ? ' hidden' : ''}>Request changes (${commentCount} comment${commentCount === 1 ? '' : 's'})</button>`
+      : '';
     const actions = g.status === 'pending' && !ended && unreviewed
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
         <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">直接合并</button>
-        ${reviewBtn}<button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
+        ${reviewBtn}${reqChangesBtn}<button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
       : g.status === 'pending' && !ended
       ? `<textarea data-draft="gate-${g.id}" placeholder="Comment (optional; sent to the lead)"></textarea>
         <div class="row" style="margin-top:6px"><button class="primary" data-act="approve" data-id="${g.id}">${g.mergeStrategy === 'pull_request' ? 'Publish PR' : 'Approve'}</button>
-        <button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
+        ${reqChangesBtn}<button class="danger" data-act="reject" data-id="${g.id}">Reject</button></div>`
       : `<div class="sub">Decision: <span class="badge b-${esc(g.status)}">${esc(g.status)}</span>${g.comment ? ` — ${esc(g.comment)}` : ''}</div>`;
     const rounds = g.snapshot?.reviews?.length ? `<h3>Review rounds</h3>${g.snapshot.reviews.map((r) => `<div class="file"><span>round ${r.round}</span><span class="badge b-${r.status === 'passed' ? 'approved' : r.status === 'blocked' || r.status === 'failed' ? 'rejected' : r.status}">${esc(r.verdict ?? r.status)}</span><span class="path">${esc(r.provider)}${r.reviewerAgent ? ` · ${esc(r.reviewerAgent)}` : ''}</span></div>${r.findings.map((f) => `<div class="sub">[${esc(f.severity)}] ${esc(f.file)}${f.line ? `:${f.line}` : ''}: ${esc(f.problem)} — ${esc(f.fix)}</div>`).join('')}`).join('')}${g.snapshot.skipReviewReason ? `<div class="sub">Review skipped: ${esc(g.snapshot.skipReviewReason)}</div>` : ''}` : '';
+    const verifyHtml = g.snapshot?.verification ? `<div class="cad${api.context.theme === 'dark' ? ' cad-dark' : ''}">${verifyBannerHtml(g.snapshot.verification)}</div>` : '';
     const review = g.snapshot ? `<div class="sub">Reviewed worker ${esc(g.snapshot.workerHead.slice(0, 10))} · base ${esc(g.snapshot.mergeBase.slice(0, 10))}</div>
+      ${verifyHtml}
       <div class="files">${g.snapshot.files.map((f) => `<div class="file"><span>${esc(f.status)}</span><span class="path">${f.oldPath ? `${esc(f.oldPath)} → ` : ''}${esc(f.path)}</span>${f.binary
         ? '<span>binary</span>' : `<span class="plus">+${f.additions ?? 0}</span><span class="minus">-${f.deletions ?? 0}</span>`}</div>`).join('')}</div>
       ${rounds}<details data-diff="${g.id}"${unreviewed && g.status === 'pending' ? ' data-auto-open' : ''}><summary>View diff${g.snapshot.diffTruncated ? ' (truncated at 200 KB)' : ''}</summary></details>` : '';
@@ -1046,6 +1087,42 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         void act(() => api.rpc('POST', `gates/${id}`, { approve: ds.act === 'approve', comment })).then(() => drafts.delete(`gate-${id}`));
         break;
       }
+      case 'request-changes': {
+        const gateNum = Number(id);
+        const comments = inlineCommentsByGate.get(gateNum) ?? [];
+        if (!comments.length) break;
+        const summary = (drafts.get(`gate-${id}`) ?? '').trim() || null;
+        el.setAttribute('disabled', '');
+        void act(async () => {
+          await api.rpc('POST', `gates/${gateNum}/request-changes`, {
+            comments: comments.map((c) => ({ file: c.file, line: c.line, comment: c.comment })),
+            summary,
+          });
+          inlineCommentsByGate.delete(gateNum);
+          drafts.delete(`gate-${id}`);
+        });
+        break;
+      }
+      case 'trust-command': {
+        const idx = Number(ds.idx);
+        const prompt = state?.pendingTrust?.[idx];
+        if (!prompt) break;
+        el.setAttribute('disabled', '');
+        void act(() => api.rpc('POST', 'trusted-commands', {
+          repoKey: prompt.repoKey, kind: prompt.kind, commandHash: prompt.commandHash, command: prompt.command,
+        }));
+        break;
+      }
+      case 'dismiss-trust': {
+        const idx = Number(ds.idx);
+        const prompt = state?.pendingTrust?.[idx];
+        if (!prompt) break;
+        el.setAttribute('disabled', '');
+        void act(() => api.rpc('POST', 'trusted-commands/dismiss', {
+          repoKey: prompt.repoKey, kind: prompt.kind, commandHash: prompt.commandHash,
+        }));
+        break;
+      }
       case 'msg': {
         const body = (drafts.get(`msg-${id}`) ?? '').trim();
         if (!body) return;
@@ -1211,8 +1288,24 @@ export function mount(container: HTMLElement, api: PluginAPI) {
     el.dataset.loaded = 'true';
     el.dataset.theme = api.context.theme;
     const gate = state?.current?.gates.find((g) => g.id === id);
-    void mountDiff(el, api.rpc.bind(api), id, { dark: api.context.theme === 'dark', snapshotFiles: gate?.snapshot?.files })
-      .then((ok) => { if (!ok) delete el.dataset.loaded; });
+    const commentable = !!gate && gate.kind === 'merge' && gate.status === 'pending'
+      && !!state?.current && !controlsLocked(state.current.run);
+    void mountDiff(el, api.rpc.bind(api), id, {
+      dark: api.context.theme === 'dark',
+      snapshotFiles: gate?.snapshot?.files,
+      verification: gate?.snapshot?.verification,
+      commentable,
+      comments: inlineCommentsByGate.get(id) ?? [],
+      onCommentsChange: (next) => {
+        if (next.length) inlineCommentsByGate.set(id, next);
+        else inlineCommentsByGate.delete(id);
+        const btn = root.querySelector<HTMLButtonElement>(`[data-comment-btn="${id}"]`);
+        if (btn) {
+          btn.hidden = next.length === 0;
+          btn.textContent = `Request changes (${next.length} comment${next.length === 1 ? '' : 's'})`;
+        }
+      },
+    }).then((ok) => { if (!ok) delete el.dataset.loaded; });
   };
   root.addEventListener('toggle', onToggle, true);
 

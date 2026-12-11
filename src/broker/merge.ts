@@ -1,6 +1,6 @@
 /** Merge gates, immutable snapshots, repository locking, merge decisions, and branch cleanup. */
-import type { AgentDTO, GateDTO, MergeStrategyName, Provider, PullRequestDTO } from '../shared/protocol.js';
-import { fail, withRepoMutex } from './helpers.js';
+import type { AgentDTO, GateDTO, MergeStrategyName, Provider, PullRequestDTO, ReviewFinding } from '../shared/protocol.js';
+import { fail, reworkMessage, str, withRepoMutex } from './helpers.js';
 import type { BaseFeatureContext } from './feature.js';
 import { GONE } from './constants.js';
 
@@ -242,6 +242,68 @@ export class MergeService {
     return { gate: store.gate(gate.id)!, text };
   }
 
+  /** Rejects a pending merge gate with human inline diff comments and sends structured rework straight to the worker. */
+  async requestGateChanges(
+    gateId: number,
+    rawComments: unknown,
+    rawSummary: unknown = null,
+  ): Promise<{ gate: GateDTO; round: number; findingsCount: number }> {
+    const { store } = this.context.deps;
+    if (!Array.isArray(rawComments) || rawComments.length === 0) return fail('At least one inline comment is required.', 400);
+    if (rawComments.length > 50) return fail('At most 50 inline comments are allowed per request.', 400);
+    const findings: ReviewFinding[] = rawComments.map((item: unknown, i: number) => {
+      if (!item || typeof item !== 'object') return fail(`comments[${i}] must be an object.`, 400);
+      const c = item as Record<string, unknown>;
+      const file = str(c.file, `comments[${i}].file`).slice(0, 500);
+      const comment = str(c.comment, `comments[${i}].comment`).slice(0, 2_000);
+      const line = c.line === undefined || c.line === null ? null : Number(c.line);
+      if (line !== null && (!Number.isInteger(line) || line < 1)) return fail(`comments[${i}].line must be a positive integer.`, 400);
+      const severity = typeof c.severity === 'string' && c.severity.trim() ? c.severity.trim().slice(0, 80) : 'major';
+      return { severity, file, line, problem: comment, fix: comment };
+    });
+    const summary = typeof rawSummary === 'string' && rawSummary.trim() ? rawSummary.trim().slice(0, 2_000) : null;
+
+    const gate = store.gate(gateId) ?? fail(`No gate #${gateId}`, 404);
+    const run = store.run(gate.runId) ?? fail(`No run ${gate.runId}`, 404);
+    if (!this.context.runOpen(run.id)) return fail('This run has ended.', 409);
+    if (gate.kind !== 'merge' || gate.status !== 'pending') return fail('Only a pending merge gate can request changes.', 409);
+    const workerId = gate.subjectAgent ?? fail('Merge gate has no worker.', 409);
+    const lead = store.agent(run.leadAgentId)!;
+
+    const round = await this.withLeadRepo(lead, async () => {
+      return store.transaction(() => {
+        if (!this.context.runOpen(run.id)) return fail('This run has ended.', 409);
+        const curGate = store.gate(gate.id);
+        if (!curGate || curGate.status !== 'pending') return fail(`Gate #${gate.id} was already decided.`, 409);
+        const curWorker = store.agent(workerId);
+        if (!curWorker || GONE.has(curWorker.status)) return fail(`Worker ${workerId} is ${curWorker?.status ?? 'missing'} and cannot receive rework.`, 409);
+
+        const nextRound = (store.latestReview(run.id, workerId)?.round ?? 0) + 1;
+        const reviewId = store.addReview(run.id, workerId, nextRound, null, curWorker.provider, curGate.snapshot?.workerHead ?? '', 'pending');
+        store.decideReview(reviewId, 'blocked', 'block', findings);
+
+        const countLabel = `${findings.length} inline comment${findings.length === 1 ? '' : 's'}`;
+        const gateComment = summary ? `${summary} (${countLabel})` : `Requested changes (${countLabel})`;
+        if (!store.decideGate(gate.id, 'rejected', gateComment)) fail(`Gate #${gate.id} was already decided.`, 409);
+
+        store.addEvent(run.id, null, 'gate_decided', {
+          gate: gate.id, kind: 'merge', subject: workerId, status: 'rejected', comment: gateComment,
+          reviewRound: nextRound, inlineComments: findings.length,
+        });
+        const reworkBody = summary
+          ? `${reworkMessage(nextRound, findings)}\n\nUser summary: ${summary}`
+          : reworkMessage(nextRound, findings);
+        store.addMessage(run.id, null, workerId, 'message', reworkBody);
+        store.addMessage(run.id, null, run.leadAgentId, 'gate',
+          `The user requested changes on ${workerId} (gate #${gate.id}, ${countLabel}) and sent structured rework (review round ${nextRound}) directly to ${workerId}. Wait for ${workerId} to address the comments and call report_result again.${summary ? `\nSummary: ${summary}` : ''}`,
+          gate.id);
+        return nextRound;
+      });
+    });
+    this.context.kick();
+    return { gate: store.gate(gate.id)!, round, findingsCount: findings.length };
+  }
+
   gateDiff(gateId: number) {
     const gate = this.context.deps.store.gate(gateId) ?? fail(`No gate #${gateId}`);
     const patch = this.context.deps.store.gatePatch(gateId) ?? fail(`Gate #${gateId} has no code snapshot.`);
@@ -257,7 +319,7 @@ export class MergeService {
     const pr = await pullRequests!.status(lead.cwd, existing);
     store.savePullRequest(pr);
     if (pr.state?.toUpperCase() === 'MERGED' && worker.status !== 'merged'
-      && (pr.observedHeadSha ?? pr.headSha) === pr.headSha) await this.withLeadRepo(lead, async () => {
+      && pr.observedHeadSha === pr.headSha) await this.withLeadRepo(lead, async () => {
       let current = store.agent(workerId);
       const recorded = store.pullRequest(workerId);
       if (!current || GONE.has(current.status) || !recorded || recorded.headSha !== pr.headSha) return;

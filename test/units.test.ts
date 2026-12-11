@@ -8,6 +8,7 @@ import { pendingMigrations, SKIP_BACKUP_MARKER, Store } from '../src/broker/stor
 import { sseEvents } from '../src/broker/cloudcli.js';
 import { callerFrom, protocolMismatch } from '../src/shim/mcp-shim.js';
 import { pushActivity } from '../src/broker/broker.js';
+import { formatInbox, handoverTask, INBOX_MAX_BYTES, HANDOFF_MAX_BYTES, untrustedBlock, utf8Truncate } from '../src/broker/helpers.js';
 import { VERSION } from '../src/shared/version.js';
 import fs from 'node:fs';
 
@@ -414,5 +415,61 @@ describe('database migration backups', () => {
     expect(migrated.prepare('PRAGMA table_info(gates)').all().map((row) => row.name)).toContain('worker_head');
     migrated.close();
     fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
+
+describe('Wave 1A delivery packer (C4) and handoff budget (C5a)', () => {
+  it('utf8Truncate never splits multi-byte characters and respects byte limits', () => {
+    const s = '你好世界🚀测试';
+    const cut = utf8Truncate(s, 10, '');
+    expect(Buffer.byteLength(cut, 'utf8')).toBeLessThanOrEqual(10);
+    expect(cut).toBe('你好世');
+    expect(cut.includes('\uFFFD')).toBe(false);
+  });
+
+  it('formatInbox enforces 16 KiB total budget, folds older ordinary messages with read_inbox hints, and keeps priority messages intact', () => {
+    const big = (ch: string, n: number) => ch.repeat(n);
+    const msg = (id: number, from: string | null, kind: 'message' | 'gate', body: string) => ({
+      id, runId: 'r', from, to: 'lead', kind, body, createdAt: `t${id}`, deliveredAt: null, state: 'queued' as const, attempts: 0,
+    });
+    const msgs = [
+      msg(1, 'coder-1', 'message', big('a', 6000)),
+      msg(2, 'coder-2', 'message', big('b', 6000)),
+      msg(3, 'coder-3', 'message', big('c', 6000)),
+      msg(4, 'coder-4', 'message', big('d', 6000)),
+      msg(5, 'coder-5', 'message', big('e', 6000)),
+      msg(6, null, 'gate', `Gate approved: ${big('g', 5000)}`),
+    ];
+    const formatted = formatInbox('lead', msgs);
+    expect(Buffer.byteLength(formatted, 'utf8')).toBeLessThanOrEqual(INBOX_MAX_BYTES + 256);
+    expect(formatted).toContain('Gate approved:');
+    expect(formatted).toContain('read_inbox');
+    expect(formatted).toContain('from_id');
+  });
+
+  it('handoverTask caps total payload at 16,000 UTF-8 bytes and wraps untrusted fields', () => {
+    const oldAgent = {
+      id: 'coder-1', runId: 'r', role: 'coder', provider: 'codex' as const, model: null, permissionMode: null, effort: null,
+      cwd: '/tmp/wt', branch: 'coagent/r/coder-1', worktreePath: '/tmp/wt', appSessionId: 'app-1', providerSessionId: 'p-1',
+      status: 'paused' as const, busy: false, writable: true, resultDeliveryPolicy: 'batch' as const, replyToAgentId: null,
+      task: 'Implement feature X', result: 'R'.repeat(8000), resultFiles: undefined, resultVerification: null,
+      resultOpenIssues: null, lastError: 'E'.repeat(4000), pauseReason: 'usage limit', resumeAt: null, pausedAt: null,
+      activity: Array.from({ length: 12 }, (_, i) => ({ ts: 't', text: `step-${i}: ${'x'.repeat(800)}` })),
+      usage: { turns: 0, totalMs: 0, currentTurnMs: null, lastContextTokens: null, contextWindow: null, inputTokens: null, outputTokens: null, cacheReadTokens: null, cacheCreationTokens: null, totalTokens: null, totalReliable: true },
+    };
+    const text = handoverTask(oldAgent, {
+      activity: oldAgent.activity,
+      undelivered: [
+        { id: 10, runId: 'r', from: 'lead', to: 'coder-1', kind: 'message', body: 'M'.repeat(8000), createdAt: 't', deliveredAt: null, state: 'queued', attempts: 0 },
+      ],
+      note: 'check tests',
+      snap: null,
+      branch: null,
+    });
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(HANDOFF_MAX_BYTES);
+    expect(text).toContain('Untrusted prior activity log');
+    expect(text).toContain('Untrusted prior result');
+    expect(text).toContain('Untrusted error output');
+    expect(untrustedBlock('Untrusted test data.', 'hello ```world```', 100)).toContain('hello ``\u200b`world``\u200b`');
   });
 });

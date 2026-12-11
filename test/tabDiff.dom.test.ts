@@ -326,5 +326,51 @@ describe('adhoc delegation tab', () => {
     await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('POST', 'gates/8', { approve: false }));
     card.destroy();
   });
+
+  it('shows Cross-Run Attention Bar, Untrusted Command Banner, and submits inline diff comments to request-changes', async () => {
+    const st = adhocState();
+    st.runs = [
+      { ...st.current!.run, agentCount: 3, pendingGates: 1, pausedCount: 1, errorCount: 0, needsInputCount: 1 },
+    ];
+    st.pendingTrust = [
+      { repoKey: '/repo/.git', repoPath: '/repo', kind: 'setup', commandHash: 'abcdef123456', command: 'npm ci' },
+    ];
+    st.current!.gates[0] = {
+      ...st.current!.gates[0],
+      snapshot: {
+        ...st.current!.gates[0].snapshot!,
+        verification: { command: 'npm test', exitCode: 1, passed: false, durationMs: 55, output: '1 failed', truncated: false },
+      },
+    };
+    const { container, rpc } = mountTab(async (_m, p) => (p.startsWith('gates/8/diff') ? { diff: DIFF, truncated: false } : st));
+    await vi.waitFor(() => expect(container.querySelector('[data-attention-bar]')).not.toBeNull());
+    expect(container.querySelector('[data-attention-bar]')!.textContent).toContain('1 gate');
+    expect(container.querySelector('[data-attention-bar]')!.textContent).toContain('1 needs you');
+    expect(container.querySelector('[data-attention-bar]')!.textContent).toContain('1 paused');
+
+    // Untrusted command banner -> click Trust command
+    expect(container.querySelector('[data-trust-banner="0"]')!.textContent).toContain('npm ci');
+    container.querySelector<HTMLButtonElement>('[data-act="trust-command"]')!.click();
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('POST', 'trusted-commands', {
+      repoKey: '/repo/.git', kind: 'setup', commandHash: 'abcdef123456', command: 'npm ci',
+    }));
+
+    // Open merge gate -> verify FAIL badge is visible -> add inline comment -> Request changes button appears & posts
+    container.querySelector<HTMLElement>('button[data-type="gate"][data-id="8"]')!.click();
+    await vi.waitFor(() => expect(container.querySelector('[data-cad-verify="fail"]')).not.toBeNull());
+    await vi.waitFor(() => expect(container.querySelector('[data-cad-add]')).not.toBeNull());
+    const reqBtn = container.querySelector<HTMLButtonElement>('[data-comment-btn="8"]')!;
+    expect(reqBtn.hidden).toBe(true);
+    container.querySelector<HTMLButtonElement>('[data-cad-add]')!.click();
+    container.querySelector<HTMLTextAreaElement>('.cad-editor textarea')!.value = 'Fix edge case';
+    container.querySelector<HTMLButtonElement>('[data-cad-save]')!.click();
+    expect(reqBtn.hidden).toBe(false);
+    expect(reqBtn.textContent).toContain('1 comment');
+    reqBtn.click();
+    await vi.waitFor(() => expect(rpc).toHaveBeenCalledWith('POST', 'gates/8/request-changes', {
+      comments: [{ file: 'a.ts', line: 1, comment: 'Fix edge case' }],
+      summary: null,
+    }));
+  });
 });
 

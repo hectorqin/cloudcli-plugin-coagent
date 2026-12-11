@@ -1,4 +1,4 @@
-import type { AgentDTO, Provider, RunDTO, ToolRequest, ToolResponse } from '../shared/protocol.js';
+import type { AgentDTO, Provider, RunDTO, ToolRequest, ToolResponse, TrustedCommandKind } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { PROVIDER_SPECS, providerSlashList, providerSpec } from '../shared/providers.js';
 import type { CloudCli } from './cloudcli.js';
@@ -17,6 +17,7 @@ import { TurnService } from './turns.js';
 import { ToolRouter } from './tool-router.js';
 import { PullRequestService } from './pull-request.js';
 import { generateRunReport } from './report.js';
+import { WorktreeSetupService } from './worktree-setup.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
@@ -35,11 +36,13 @@ export interface BrokerDeps {
   now?: () => number;
   log?: (...args: unknown[]) => void;
   pullRequests?: PullRequestService;
+  worktreeSetup?: WorktreeSetupService;
 }
 
 
 export class Broker {
   private runtime: RuntimeState = createRuntimeState();
+  private worktreeSetup: WorktreeSetupService;
   private stateService: StateService;
   private deliveryService: DeliveryService;
   private reviewService: ReviewService;
@@ -54,7 +57,8 @@ export class Broker {
     d.pullRequests ??= new PullRequestService();
     this.now = d.now ?? Date.now;
     this.log = d.log ?? (() => undefined);
-    this.stateService = new StateService(d);
+    this.worktreeSetup = d.worktreeSetup ?? new WorktreeSetupService(d.store, d.git, { now: this.now });
+    this.stateService = new StateService({ ...d, pendingTrust: () => this.worktreeSetup.pendingTrustPrompts() });
     const base = { deps: d, runtime: this.runtime, now: this.now, log: this.log };
     this.deliveryService = new DeliveryService({
       ...base,
@@ -127,6 +131,8 @@ export class Broker {
       archiveRun: (id, archived, by) => this.archiveRun(id, archived, by),
       runReport: (id, persist, regenerate) => this.runReport(id, persist, regenerate),
       canManageRun: (run, agent) => this.canManageRun(run, agent),
+      provisionWorktree: (input) => this.worktreeSetup.provisionWorktree(input),
+      runVerifyCommand: (input) => this.worktreeSetup.runVerifyCommand(input),
     });
   }
 
@@ -153,6 +159,7 @@ export class Broker {
   decideGate(...args: Parameters<MergeService['decideGate']>): ReturnType<MergeService['decideGate']> { return this.mergeService.decideGate(...args); }
   gateDiff(...args: Parameters<MergeService['gateDiff']>): ReturnType<MergeService['gateDiff']> { return this.mergeService.gateDiff(...args); }
   sendGateToReview(...args: Parameters<MergeService['sendGateToReview']>): ReturnType<MergeService['sendGateToReview']> { return this.mergeService.sendGateToReview(...args); }
+  requestGateChanges(...args: Parameters<MergeService['requestGateChanges']>): ReturnType<MergeService['requestGateChanges']> { return this.mergeService.requestGateChanges(...args); }
   prStatus(...args: Parameters<MergeService['prStatus']>): ReturnType<MergeService['prStatus']> { return this.mergeService.prStatus(...args); }
   private withLeadRepo<T>(lead: AgentDTO, fn: () => Promise<T>): Promise<T> { return this.mergeService.withLeadRepo(lead, fn); }
   deleteMergedBranches(...args: Parameters<MergeService['deleteMergedBranches']>): ReturnType<MergeService['deleteMergedBranches']> { return this.mergeService.deleteMergedBranches(...args); }
@@ -211,11 +218,19 @@ export class Broker {
     return report;
   }
   canManageRun(runId: string, agentId: string): boolean {
-    const run = this.d.store.run(runId), actor = this.d.store.agent(agentId);
-    const owner = run && this.d.store.agent(run.leadAgentId);
-    return !!actor && !!owner && (actor.id === owner.id
-      || (!!actor.providerSessionId && actor.provider === owner.provider && actor.providerSessionId === owner.providerSessionId)
-      || (!!actor.appSessionId && actor.appSessionId === owner.appSessionId));
+    return this.d.store.canManageRun(runId, agentId);
+  }
+  trustCommand(repoKey: string, kind: TrustedCommandKind, commandHash: string, command: string) {
+    this.worktreeSetup.trustCommand(repoKey, kind, commandHash, command);
+    return { ok: true, trustedCommands: this.d.store.listTrustedCommands(), pendingTrust: this.worktreeSetup.pendingTrustPrompts() };
+  }
+  dismissTrustPrompt(repoKey: string, kind: TrustedCommandKind, commandHash: string) {
+    const removed = this.worktreeSetup.dismissTrustPrompt(repoKey, kind, commandHash);
+    return { ok: true, removed, pendingTrust: this.worktreeSetup.pendingTrustPrompts() };
+  }
+  revokeTrustedCommand(repoKey: string, kind: TrustedCommandKind, commandHash: string) {
+    const removed = this.worktreeSetup.revokeTrustedCommand(repoKey, kind, commandHash);
+    return { ok: true, removed, trustedCommands: this.d.store.listTrustedCommands() };
   }
   async deleteMergedBranchesForActor(runId: string, agentId: string) {
     const run = this.d.store.run(runId) ?? fail(`No run ${runId}`);

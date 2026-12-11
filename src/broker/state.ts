@@ -1,14 +1,15 @@
 /** Read-only state/detail DTO assembly, pagination cursors, and derived history facts. */
-import type { RunDetailDTO, SessionRunDTO, StateDTO } from '../shared/protocol.js';
+import type { PendingTrustPromptDTO, RunDetailDTO, SessionRunDTO, StateDTO } from '../shared/protocol.js';
 import type { CloudCli } from './cloudcli.js';
 import { historyFacts } from './helpers.js';
-import type { Store } from './store.js';
+import { sameSessionIdentity, type Store } from './store.js';
 import { loadTemplates } from './templates.js';
 
 export interface StateDeps {
   store: Store;
   cloudcli: CloudCli;
   setupInfo?: () => Record<string, string>;
+  pendingTrust?: () => PendingTrustPromptDTO[];
 }
 
 export class StateService {
@@ -30,21 +31,21 @@ export class StateService {
       templatesError = (error as Error).message;
     }
     const leadSessions = store.leadSessionIdentities();
-    const canManage = (candidate: { id: string; leadAgentId: string }) => {
-      const owner = leadSessions.get(candidate.id);
-      return !!me && !!owner && (me.id === owner.id
-        || (!!me.providerSessionId && me.provider === owner.provider && me.providerSessionId === owner.providerSessionId)
-        || (!!me.appSessionId && me.appSessionId === owner.appSessionId));
-    };
+    const canManage = (candidate: { id: string; leadAgentId: string }) =>
+      sameSessionIdentity(me, leadSessions.get(candidate.id));
     const current = showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null;
     if (current) current.run = { ...current.run, canManage: canManage(current.run) };
     const runs = store.runSummaries(50, includeArchived).map((candidate) => ({ ...candidate, canManage: canManage(candidate) }));
     const sessionRuns = appSessionId ? this.sessionRuns(appSessionId) : [];
+    const pendingTrust = this.d.pendingTrust?.() ?? [];
+    const trustedCommands = store.listTrustedCommands();
     return {
       setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
       me: me?.id ?? null,
       current, runs, sessionRuns, runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
       templates, ...(templatesError ? { templatesError } : {}),
+      ...(pendingTrust.length ? { pendingTrust } : {}),
+      ...(trustedCommands.length ? { trustedCommands } : {}),
       history: showRun ? this.historyCursor(showRun, beforeEvent, beforeMessage) : null,
       ...(showRun ? { revision: store.stateVersion(showRun).revision } : {}),
     };

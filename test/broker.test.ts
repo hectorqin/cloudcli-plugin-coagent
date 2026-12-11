@@ -941,7 +941,7 @@ describe('merge gate', () => {
     let remoteState = 'OPEN';
     const fake = {
       publish: async (input: { workerId: string; headSha: string }) => ({ workerId: input.workerId, remote: 'origin',
-        url: 'https://example.test/pull/12', number: 12, headSha: input.headSha, base: 'main', state: 'OPEN',
+        url: 'https://example.test/pull/12', number: 12, headSha: input.headSha, observedHeadSha: input.headSha, base: 'main', state: 'OPEN',
         mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', checks: [], checkedAt: new Date(clock).toISOString() }),
       status: async (_cwd: string, pr: any) => ({ ...pr, state: remoteState, checkedAt: new Date(clock + 1).toISOString() }),
     } as unknown as PullRequestService;
@@ -4199,6 +4199,79 @@ describe('review rework (Q41/Q42)', () => {
       scripts.push([start, { kind: 'error', content: "You've hit your usage limit. Try again at 7:13 PM.", provider: 'codex' }, text('…')]);
       const w = await spawn('coder', 'fix the client', 'codex');
       expect(store.agent(w.id)).toMatchObject({ status: 'paused', pauseReason: 'usage limit' });
+    });
+  });
+
+  describe('Wave 1A cleanup & read_inbox range', () => {
+    it('does not auto-mark a remotely merged PR when gh omits headRefOid (observedHeadSha is null)', async () => {
+      const fake = {
+        publish: async (input: { workerId: string; headSha: string }) => ({ workerId: input.workerId, remote: 'origin',
+          url: 'https://example.test/pull/44', number: 44, headSha: input.headSha, observedHeadSha: input.headSha, base: 'main', state: 'OPEN',
+          mergeable: 'MERGEABLE', mergeStateStatus: 'CLEAN', checks: [], checkedAt: new Date(clock).toISOString() }),
+        status: async (_cwd: string, pr: any) => ({ ...pr, state: 'MERGED', observedHeadSha: null, checkedAt: new Date(clock + 1).toISOString() }),
+      } as unknown as PullRequestService;
+      broker = new Broker({ store, cloudcli: cc, git: Git, prompts: filePrompts(PROMPTS), now: () => clock, pullRequests: fake });
+      await startApprovedRun();
+      const w = await spawn('coder');
+      fs.writeFileSync(path.join(w.worktreePath!, 'pr-null.txt'), 'hi\n');
+      await call('request_merge', { worker: w.id, merge_strategy: 'pull_request', skip_review: true, reason: 'fixture' });
+      const gate = store.gates(w.runId).find((g) => g.kind === 'merge')!;
+      await broker.decideGate(gate.id, true, null);
+      const st = await broker.handleTool({ tool: 'pr_status', args: { worker: w.id }, caller: LEAD });
+      expect(st.ok, st.text).toBe(true);
+      expect(st.text).toMatch(/headRefOid|not automatically marked merged/i);
+      expect(store.agent(w.id)!.status).not.toBe('merged');
+    });
+
+    it('resets autoReview and mergeStrategy when switching templates in submit_plan', async () => {
+      const tplDir = path.join(repo, '.coagent', 'templates');
+      fs.mkdirSync(tplDir, { recursive: true });
+      fs.writeFileSync(path.join(tplDir, 'pr-reviewed.md'), [
+        '---',
+        'name: pr-reviewed',
+        'description: PR + auto review',
+        'auto_review: true',
+        'max_rounds: 4',
+        'merge_strategy: pull_request',
+        'steps:',
+        '  - role: coder',
+        '---',
+        'Body',
+      ].join('\n'));
+      fs.writeFileSync(path.join(tplDir, 'plain.md'), [
+        '---',
+        'name: plain',
+        'description: Plain local template without overrides',
+        'auto_review: false',
+        'max_rounds: 3',
+        'merge_strategy: local',
+        'steps:',
+        '  - role: coder',
+        '---',
+        'Body',
+      ].join('\n'));
+      const first = await call('submit_plan', { template: 'pr-reviewed' });
+      expect(first.ok, first.text).toBe(true);
+      const runId = store.runs()[0].id;
+      expect(store.run(runId)).toMatchObject({ template: 'pr-reviewed', mergeStrategy: 'pull_request' });
+      expect(store.getJson(`autoReview:${runId}`, null)).toEqual({ enabled: true, maxRounds: 4 });
+      const second = await call('submit_plan', { template: 'plain' });
+      expect(second.ok, second.text).toBe(true);
+      expect(store.run(runId)).toMatchObject({ template: 'plain', mergeStrategy: 'local' });
+      expect(store.getJson(`autoReview:${runId}`, null)).toEqual({ enabled: false, maxRounds: 3 });
+    });
+
+    it('read_inbox supports from_id/to_id range readback for already delivered messages', async () => {
+      const run = await startApprovedRun();
+      const id1 = store.addMessage(run.id, null, run.leadAgentId, 'system', 'first msg');
+      const id2 = store.addMessage(run.id, null, run.leadAgentId, 'system', 'second msg');
+      store.markDelivered([id1, id2]);
+      const empty = await call('read_inbox', {});
+      expect(empty.text).toContain('No new messages');
+      const range = await call('read_inbox', { from_id: id1, to_id: id2 });
+      expect(range.ok, range.text).toBe(true);
+      expect(range.text).toContain('first msg');
+      expect(range.text).toContain('second msg');
     });
   });
 });

@@ -122,6 +122,7 @@ describe('versioned schema migrations', () => {
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands',
     ]);
     old.close();
 
@@ -159,6 +160,7 @@ describe('versioned schema migrations', () => {
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands',
     ]);
     old.close();
 
@@ -192,6 +194,7 @@ describe('versioned schema migrations', () => {
       'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands',
     ]);
     old.close();
     const store = new Store(file);
@@ -217,7 +220,8 @@ describe('versioned schema migrations', () => {
     }
     old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 12');
     expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets', 'v14: run archive reports and phase chains',
-      'v15: per-worker provider configuration', 'v16: flexible delegation runs, agents, messages and requests']);
+      'v15: per-worker provider configuration', 'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
@@ -233,7 +237,8 @@ describe('versioned schema migrations', () => {
     for (const column of ['archived', 'archived_at', 'report', 'parent_run_id']) old.exec(`ALTER TABLE runs DROP COLUMN ${column}`);
     old.exec('PRAGMA user_version = 13');
     expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains', 'v15: per-worker provider configuration',
-      'v16: flexible delegation runs, agents, messages and requests']);
+      'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands']);
     old.close();
     const upgraded = new Store(file);
     upgraded.createRun('phase-1', 'lead-1', '/repo');
@@ -252,7 +257,8 @@ describe('versioned schema migrations', () => {
     for (const column of ['model', 'permission_mode', 'effort']) old.exec(`ALTER TABLE agents DROP COLUMN ${column}`);
     old.exec('PRAGMA user_version = 14');
     expect(pendingMigrations(old)).toEqual(['v15: per-worker provider configuration',
-      'v16: flexible delegation runs, agents, messages and requests']);
+      'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.agent('lead')).toMatchObject({ model: null, permissionMode: null, effort: null });
@@ -274,7 +280,10 @@ describe('versioned schema migrations', () => {
     old.exec('ALTER TABLE messages DROP COLUMN delivery_policy');
     for (const column of ['unreviewed', 'lead_dirty', 'review_provider', 'delegation_request_id']) old.exec(`ALTER TABLE gates DROP COLUMN ${column}`);
     old.exec('PRAGMA user_version = 15');
-    expect(pendingMigrations(old)).toEqual(['v16: flexible delegation runs, agents, messages and requests']);
+    expect(pendingMigrations(old)).toEqual([
+      'v16: flexible delegation runs, agents, messages and requests',
+      'v17: pull request observed head column and trusted repo commands',
+    ]);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ kind: 'planned', upgradeStatus: 'none', adhocIdleSince: null });
@@ -282,6 +291,37 @@ describe('versioned schema migrations', () => {
     expect(upgraded.agent('planner')?.writable).toBe(false);
     expect(upgraded.agent('coder')?.writable).toBe(true);
     expect(upgraded.agent('coder')?.resultDeliveryPolicy).toBe('batch');
+    expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
+    upgraded.close();
+  });
+
+  it('upgrades v16 to v17, backfilling observed_head_sha from legacy checks marker and adding trusted_commands', () => {
+    const { file } = tempFile();
+    const current = new Store(file);
+    current.createRun('r', 'lead', '/repo');
+    current.createAgent({ id: 'lead', runId: 'r', role: 'lead', provider: 'claude', cwd: '/repo', status: 'lead' });
+    current.createAgent({ id: 'coder', runId: 'r', role: 'coder', provider: 'codex', cwd: '/tmp/coder', status: 'reported' });
+    current.close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE trusted_commands');
+    old.exec('ALTER TABLE pull_requests DROP COLUMN observed_head_sha');
+    old.prepare(`INSERT INTO pull_requests(worker_id,remote,url,number,head_sha,base,state,checks)
+      VALUES('coder','origin','https://example.test/pr/5',5,'abc','main','MERGED',?)`)
+      .run(JSON.stringify([{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }, { __coagentObservedHeadSha: 'external-sha' }]));
+    old.exec('PRAGMA user_version = 16');
+    expect(pendingMigrations(old)).toEqual(['v17: pull request observed head column and trusted repo commands']);
+    old.close();
+
+    const upgraded = new Store(file);
+    const pr = upgraded.pullRequest('coder')!;
+    expect(pr.observedHeadSha).toBe('external-sha');
+    expect(pr.checks).toEqual([{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }]);
+    expect(upgraded.isCommandTrusted('/repo/.git', 'setup', 'hash-1')).toBe(false);
+    upgraded.trustCommand('/repo/.git', 'setup', 'hash-1', 'npm ci');
+    expect(upgraded.isCommandTrusted('/repo/.git', 'setup', 'hash-1')).toBe(true);
+    expect(upgraded.listTrustedCommands('/repo/.git')).toHaveLength(1);
+    expect(upgraded.revokeTrustedCommand('/repo/.git', 'setup', 'hash-1')).toBe(true);
+    expect(upgraded.isCommandTrusted('/repo/.git', 'setup', 'hash-1')).toBe(false);
     expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
     upgraded.close();
   });

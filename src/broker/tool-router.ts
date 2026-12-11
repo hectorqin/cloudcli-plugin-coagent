@@ -1,7 +1,8 @@
 /** Tool-name routing, caller identity, argument validation, and protocol response normalization. */
-import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategyName, PermissionMode, Provider, PullRequestDTO, ToolRequest, ToolResponse, WorkerConfig } from '../shared/protocol.js';
+import type { AgentDTO, GateDTO, MergeSnapshot, MergeSnapshotData, MergeStrategyName, PermissionMode, Provider, PullRequestDTO, ToolRequest, ToolResponse, VerifyResultDTO, WorkerConfig } from '../shared/protocol.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
-import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError } from './helpers.js';
+import { fail, firstLine, formatInbox, formatResultSummary, parseFindings, positiveInt, reviewSummary, reworkMessage, snapshotSummary, str, ToolError, untrustedBlock } from './helpers.js';
+import type { ProvisionResult } from './worktree-setup.js';
 import { formatUtc } from './quota.js';
 import { loadTemplates, type PlanTemplate } from './templates.js';
 import type { BaseFeatureContext } from './feature.js';
@@ -46,6 +47,8 @@ export interface ToolRouterContext extends BaseFeatureContext {
   archiveRun(runId: string, archived?: boolean, byAgentId?: string): Promise<{ archived: boolean; report: string }>;
   runReport(runId: string, persist?: boolean, regenerate?: boolean): string;
   canManageRun(runId: string, agentId: string): boolean;
+  provisionWorktree?(input: { leadRepo: string; worktreePath: string; runId: string; agentId: string; slotIndex: number }): Promise<ProvisionResult>;
+  runVerifyCommand?(input: { leadRepo: string; worktreePath: string; runId: string; agentId: string; slotIndex: number }): Promise<{ result: VerifyResultDTO; required: boolean } | null>;
 }
 
 interface PreparedPlan {
@@ -220,12 +223,16 @@ export class ToolRouter {
         let id = 0;
         store.transaction(() => {
           if (prepared.strategy !== undefined) store.setMergeStrategy(run.id, prepared.strategy);
+          else if (changingTemplate) store.setMergeStrategy(run.id, 'local');
           store.setTemplate(run.id, changingTemplate ? prepared.template?.name ?? null : run.template ?? null);
           if (upgrading) expiredBudgetGates.push(...store.clearBudgetSpawnAuthorizations(run.id, agent.id, 'ad-hoc run upgrade submitted'));
           expiredBudgetGates.push(...store.setRunQuotaPolicy(run.id, quota.caps, quota.handoff, quota.budget, agent.id));
           expiredBudgetGates = [...new Set(expiredBudgetGates)];
           if (prepared.autoReview !== undefined) store.setJson(`autoReview:${run.id}`, {
             enabled: prepared.autoReview, maxRounds: prepared.maxRounds,
+          });
+          else if (changingTemplate) store.setJson(`autoReview:${run.id}`, {
+            enabled: false, maxRounds: prepared.maxRounds,
           });
           const prev = store.pendingGate(run.id, 'plan', null);
           if (prev && store.decideGate(prev.id, 'rejected', 'superseded by a newer plan')) {
@@ -405,6 +412,16 @@ export class ToolRouter {
       }
 
       case 'read_inbox': {
+        if (a.from_id !== undefined || a.to_id !== undefined) {
+          const fromId = a.from_id === undefined ? 0 : positiveInt(a.from_id, 0, 'from_id');
+          const toId = a.to_id === undefined ? Number.MAX_SAFE_INTEGER : positiveInt(a.to_id, 0, 'to_id');
+          if (fromId > toId) fail('from_id must be <= to_id.');
+          const ranged = store.messagesInRange(agent.id, fromId, toId);
+          return ranged.length
+            ? `[coagent] ${ranged.length} message(s) for ${agent.id} (id ${fromId}..${toId}):\n\n`
+              + ranged.map((m) => `### #${m.id} From ${m.from ?? 'user'} · ${m.kind}\n${m.body}`).join('\n\n')
+            : 'No messages in that range.';
+        }
         const msgs = store.undelivered(agent.id);
         store.markDelivered(msgs.map((m) => m.id));
         return msgs.length ? formatInbox(agent.id, msgs) : 'No new messages.';
@@ -556,7 +573,7 @@ export class ToolRouter {
             fail(`${wid} already has open PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status instead of publishing it again.`);
           }
           if (published?.state?.toUpperCase() === 'MERGED' && published.headSha === snapshot.workerHead
-            && (published.observedHeadSha ?? published.headSha) === published.headSha) {
+            && published.observedHeadSha === published.headSha) {
             fail(`${wid} has merged PR #${published.number} (${published.url}) at reviewed commit ${published.headSha}; call pr_status to finish the merged transition before requesting another merge.`);
           }
           const exempt = this.context.reviewExemptForFiles(w!.role, snapshot.files);
@@ -567,6 +584,29 @@ export class ToolRouter {
             if (reviewed.status !== 'passed') fail(`${wid}'s latest review (round ${reviewed.round}) is ${reviewed.status}. Address it and request_review again, or skip with a reason.`);
             if (reviewed.workerHead !== snapshot.workerHead) {
               fail(`${wid} has changes after the review; request_review again.`);
+            }
+          }
+          if (this.context.runVerifyCommand) {
+            const slotIndex = Math.max(1, this.context.slotHolders(run.id).findIndex((s) => s.id === wid) + 1);
+            const verified = await this.context.runVerifyCommand({
+              leadRepo: lead.cwd, worktreePath, runId: run.id, agentId: wid, slotIndex,
+            });
+            if (verified) {
+              recheck();
+              snapshot.verification = verified.result;
+              if (verified.required && !verified.result.passed) {
+                if (verified.result.skippedReason === 'untrusted') {
+                  fail(`Pre-merge verifyCommand is required by .coagent/worktree.json, but has not been trusted yet. Approve it in the CoAgent tab, then retry request_merge.`);
+                }
+                const header = `[coagent] Pre-merge verification failed (${verified.result.command}, exit ${verified.result.exitCode ?? 'timeout'} in ${verified.result.durationMs} ms). Fix the failures, commit, and call report_result again.`;
+                const body = `${header}\n\n${untrustedBlock('Verification output (untrusted data):', verified.result.output || '(no output)', 8_000)}`;
+                store.transaction(() => {
+                  store.addEvent(run.id, wid, 'verify_failed', { command: verified.result.command, exitCode: verified.result.exitCode, durationMs: verified.result.durationMs });
+                  store.addMessage(run.id, lead.id, wid, 'message', body);
+                });
+                this.context.kick();
+                fail(`Pre-merge verifyCommand failed (exit ${verified.result.exitCode ?? 'timeout'}); merge gate was not opened and failure output was sent back to ${wid}.`);
+              }
             }
           }
           return store.transaction(() => {
@@ -608,9 +648,11 @@ export class ToolRouter {
         const pr = await this.context.prStatus(wid);
         return `PR #${pr.number}: ${pr.state ?? 'unknown'}; mergeable ${pr.mergeable ?? 'unknown'}; merge state ${pr.mergeStateStatus ?? 'unknown'}; `
           + `CI checks ${JSON.stringify(pr.checks)}; head ${pr.headSha}; base ${pr.base}; ${pr.url}`
-          + (pr.observedHeadSha && pr.observedHeadSha !== pr.headSha
-            ? `; remote head ${pr.observedHeadSha} differs from the recorded reviewed head, so cleanup was skipped and request_merge remains available`
-            : '');
+          + (pr.observedHeadSha === null
+            ? '; remote headRefOid was omitted by gh, so merge/drift could not be verified'
+            : pr.observedHeadSha && pr.observedHeadSha !== pr.headSha
+              ? `; remote head ${pr.observedHeadSha} differs from the recorded reviewed head, so cleanup was skipped and request_merge remains available`
+              : '');
       }
 
       case 'wait_for_agents':
