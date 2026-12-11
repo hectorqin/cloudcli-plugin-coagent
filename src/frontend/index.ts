@@ -661,6 +661,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${endPanel}
       ${pending.map((g) => `<div class="pending"><span class="grow">Waiting for you: <b>${g.kind === 'plan'
         ? `${adhoc ? 'upgrade-to-plan' : 'plan'} #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `budget-exceeded ${adhoc ? 'delegation' : 'spawn'} (#${g.id})`
+          : g.kind === 'session_access' ? `cross-session access confirmation (#${g.id})`
           : `merge ${esc(g.subjectAgent)} (#${g.id})${g.unreviewed ? ' · <span class="err">未经 agent 审查</span>' : ''}`}</b></span>
         <button class="primary" data-act="select" data-type="gate" data-id="${g.id}">Review</button></div>`).join('')}
       ${errHtml}</div>`;
@@ -672,7 +673,7 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       <button data-act="view-mode" data-mode="timeline" aria-pressed="${mode === 'timeline'}">时间线</button></div>`;
     if (mode === 'tree') {
       return top + switcher + sessionTreeHtml(d, { overrides: treeFold(d.run.id), selectedId: selected?.type === 'agent' ? selected.id : null,
-        me: state!.me, locked: controlsLocked(d.run), canManage: isLead }) + drawer(d);
+        me: state!.me, locked: controlsLocked(d.run), canManage: isLead, canAbort: state!.setup.capabilities?.sessionAbort === true }) + drawer(d);
     }
     return top + switcher + timelineToolbar(d) + older + timelineView(tl, d, folded) + drawer(d);
   }
@@ -813,8 +814,11 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   }
 
   function gateDetail(g: GateDTO, ended: boolean, close: string): string {
-    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}` : g.kind === 'budget' ? `Budget exceeded · allow one spawn? (#${g.id})` : g.mergeStrategy === 'pull_request'
-      ? `Publish PR for ${esc(g.subjectAgent)} (#${g.id})` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
+    const title = g.kind === 'plan' ? `Plan #${g.id} from ${esc(g.requestedBy)}`
+      : g.kind === 'budget' ? `Budget exceeded · allow one spawn? (#${g.id})`
+      : g.kind === 'session_access' ? `Cross-session access confirmation (#${g.id})`
+      : g.mergeStrategy === 'pull_request'
+        ? `Publish PR for ${esc(g.subjectAgent)} (#${g.id})` : `Merge ${esc(g.subjectAgent)} into the lead branch (#${g.id})`;
     const unreviewed = g.kind === 'merge' && g.unreviewed === true;
     const reviewBtn = g.reviewProvider
       ? `<button data-act="gate-review" data-id="${g.id}">先让 ${esc(g.reviewProvider)} 审查</button>`
@@ -852,10 +856,13 @@ export function mount(container: HTMLElement, api: PluginAPI) {
   function agentDetail(a: AgentDTO, ended: boolean, close: string): string {
     const canMsg = !ended && a.status !== 'merged' && a.status !== 'ended';
     const cleanup = state?.current && cleanupTarget(a, state.current) ? workspaceActions(a) : '';
+    const canAbort = state?.setup.capabilities?.sessionAbort === true;
     return `<div class="row"><b class="grow">${esc(a.id)} <span class="sub">${esc(a.role)} · ${esc(a.provider)}</span>
-        <span class="badge b-${esc(a.status)}">${esc(a.status)}</span></b>
+        <span class="badge b-${esc(a.status)}">${esc(a.status)}</span>
+        ${a.needsInput ? '<span class="badge b-pending" data-needs-input="1">Needs you</span>' : ''}</b>
         ${a.appSessionId ? `<button data-act="go" data-id="${esc(a.appSessionId)}">Go to session</button>
           <button data-act="newtab" data-id="${esc(a.appSessionId)}">Open ↗</button>` : ''}${close}</div>
+      ${a.needsInput ? `<div class="pending" data-needs-input-banner><span class="grow"><b>Waiting for your approval</b> in this worker's CloudCLI session.</span>${a.appSessionId ? `<button class="primary" data-act="go" data-id="${esc(a.appSessionId)}">Open session</button>` : ''}</div>` : ''}
       <div class="sub">${esc(a.cwd)}${a.branch ? ` · ${esc(a.branch)}` : ''}</div>
       ${drawerUsageHtml(a.usage)}
       ${a.pullRequest ? `<div class="card sub"><b>PR #${a.pullRequest.number}</b> · ${esc(a.pullRequest.state ?? 'unknown')} · mergeable ${esc(a.pullRequest.mergeable ?? 'unknown')} · merge state ${esc(a.pullRequest.mergeStateStatus ?? 'unknown')}<br>
@@ -876,6 +883,9 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       ${!ended ? resumeRow(a) : ''}
       ${canMsg ? `<div class="row" style="margin-top:8px"><input class="grow" style="width:auto" data-draft="msg-${esc(a.id)}" placeholder="Message ${esc(a.id)}…">
         <button data-act="msg" data-id="${esc(a.id)}">Send</button></div>` : ''}
+      ${canMsg && a.role !== 'lead' && a.busy && canAbort ? `<div class="row" style="margin-top:8px"><span class="grow sub">This worker has a turn in progress.</span>
+        <button data-act="abort-agent" data-id="${esc(a.id)}">Stop turn</button>
+        <button class="danger" data-act="end-agent" data-id="${esc(a.id)}" data-abort="1" data-wt="${a.worktreePath ? '1' : ''}">Abort &amp; End</button></div>` : ''}
       ${canMsg && a.role !== 'lead' && !a.busy ? `<div class="row" style="margin-top:8px"><span class="grow sub">Ending frees its worker slot; it stops receiving messages.</span>
         <button class="danger" data-act="end-agent" data-id="${esc(a.id)}" data-wt="${a.worktreePath ? '1' : ''}">End agent</button></div>` : ''}${cleanup}`;
   }
@@ -1031,10 +1041,16 @@ export function mount(container: HTMLElement, api: PluginAPI) {
       case 'tree-toggle':
         if (state?.current) { treeFold(state.current.run.id)[id] = ds.expanded !== '1'; render(); }
         break;
-      case 'tree-end':
-        if (!confirm(`停止接收 ${id} 的结果？它会被结束并释放槽位；正在进行的轮次不会被中止。`)) return;
-        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/end`, { removeWorktree: false }));
+      case 'abort-agent':
+        if (!confirm(`Abort ${id}'s running turn?`)) return;
+        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/abort`, {}));
         break;
+      case 'tree-end': {
+        const abort = ds.abort === '1';
+        if (!confirm(abort ? `中止 ${id} 当前轮次并结束它？槽位将被释放。` : `停止接收 ${id} 的结果？它会被结束并释放槽位；正在进行的轮次不会被中止。`)) return;
+        void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/end`, { removeWorktree: false, ...(abort ? { abort: true } : {}) }));
+        break;
+      }
       case 'tree-abandon':
         if (!confirm(`放弃 ${id} 的未合并改动并释放槽位？worktree 与分支会保留，可稍后手动清理。`)) return;
         void act(() => api.rpc('POST', `agents/${encodeURIComponent(id)}/end`, { removeWorktree: false }));
@@ -1217,9 +1233,10 @@ export function mount(container: HTMLElement, api: PluginAPI) {
         break;
       }
       case 'end-agent': {
-        if (!confirm(`End ${id}? It stops receiving messages and frees its worker slot.`)) return;
+        const abort = ds.abort === '1';
+        if (!confirm(abort ? `Abort ${id}'s running turn and end it? It stops receiving messages and frees its worker slot.` : `End ${id}? It stops receiving messages and frees its worker slot.`)) return;
         const removeWorktree = ds.wt === '1' && confirm(`Also delete the unmerged worktree of ${id}? (Its branch is kept.)`);
-        void act(() => api.rpc('POST', `agents/${id}/end`, { removeWorktree }));
+        void act(() => api.rpc('POST', `agents/${id}/end`, { removeWorktree, ...(abort ? { abort: true } : {}) }));
         break;
       }
       case 'setup': {

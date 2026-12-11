@@ -88,7 +88,24 @@ export class MergeService {
     const already = () => fail(`Gate #${gateId} is already ${store.gate(gateId)!.status}.`, 409);
     const fb = comment ? `\n\nUser comment: ${comment}` : '';
 
-    if (gate.kind === 'budget') {
+    if (gate.kind === 'session_access') {
+      store.transaction(() => {
+        if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
+        const meta = store.getJson<{ callerAppSessionId?: string; targetAppSessionId?: string; action?: 'read' | 'send' } | null>(`sessionAccessMeta:${gate.id}`, null);
+        if (approve && meta?.callerAppSessionId && meta?.targetAppSessionId && meta?.action) {
+          store.setJson(`sessionAccessGrant:${meta.callerAppSessionId}:${meta.targetAppSessionId}:${meta.action}`, {
+            gateId: gate.id,
+            expiresAt: this.context.now() + 15 * 60_000,
+          });
+        }
+        store.addEvent(run.id, null, 'gate_decided', { gate: gate.id, kind: 'session_access', status: approve ? 'approved' : 'rejected', comment });
+        const actionTool = meta?.action === 'send' ? 'send_to_session' : 'read_session';
+        store.addMessage(run.id, null, lead, 'gate', approve
+          ? `The user APPROVED cross-session ${meta?.action ?? 'access'} for session ${meta?.targetAppSessionId ?? '(unknown)'} (gate #${gate.id}). Retry ${actionTool} now.${fb}`
+          : `The user REJECTED cross-session ${meta?.action ?? 'access'} for session ${meta?.targetAppSessionId ?? '(unknown)'} (gate #${gate.id}).${fb}`,
+        gate.id);
+      });
+    } else if (gate.kind === 'budget') {
       const delegation = store.transaction(() => {
         if (!store.decideGate(gate.id, approve ? 'approved' : 'rejected', comment)) already();
         const delegation = store.delegationRequestForGate(gate.id);

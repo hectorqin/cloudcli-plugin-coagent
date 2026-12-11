@@ -159,6 +159,29 @@ export class TurnService {
     }
   }
 
+  /** Polls CloudCLI session status for busy workers so C6 `needsInput` stays accurate even without SSE approval events. */
+  async checkNeedsInput() {
+    const { store, cloudcli } = this.context.deps;
+    if (!store.busy.size) { this.context.runtime.needsInput.clear(); return; }
+    const caps = await cloudcli.capabilities().catch(() => null);
+    if (caps?.needsInput !== true) return;
+    const now = this.context.now();
+    for (const id of [...store.busy]) {
+      const last = this.context.runtime.needsInputCheckedAt.get(id) ?? 0;
+      if (now - last < 2_000) continue;
+      let a: AgentDTO | null;
+      try { a = store.agent(id); } catch (e) { if ((e as { code?: string }).code === 'ERR_INVALID_STATE') return; throw e; }
+      if (!a || a.role === 'lead') continue;
+      const sid = a.appSessionId ?? a.providerSessionId;
+      if (!sid) continue;
+      this.context.runtime.needsInputCheckedAt.set(id, now);
+      const st = await cloudcli.sessionStatus(sid).catch(() => ({ processing: null, needsInput: null }));
+      if (!store.busy.has(id)) { this.context.runtime.needsInput.delete(id); continue; }
+      if (st.needsInput === true) this.context.runtime.needsInput.add(id);
+      else if (st.needsInput === false) this.context.runtime.needsInput.delete(id);
+    }
+  }
+
   /**
  * The session a worker's NEW session nests under in CloudCLI's sidebar: the lead's (app id, else provider id). null
  * for the lead itself, and unless the host says it supports child sessions (unknown = no).
@@ -226,6 +249,13 @@ export class TurnService {
           }
         },
         (event) => {
+          // Track C6 native permission/approval prompts directly from live SSE events when emitted.
+          const kind = typeof event.kind === 'string' ? event.kind : typeof event.type === 'string' ? event.type : '';
+          if (kind === 'permission_request' || kind === 'approval_request' || kind === 'permission-request') {
+            this.context.runtime.needsInput.add(agent.id);
+          } else if (kind === 'permission_resolved' || kind === 'tool_use' || kind === 'text') {
+            this.context.runtime.needsInput.delete(agent.id);
+          }
           // Merge ACP context snapshots with its bill; a post-settle snapshot must not erase a billed turn.
           const usage = extractUsage(event, agent.provider);
           if (usage) {
@@ -243,6 +273,8 @@ export class TurnService {
       store.busy.delete(agent.id);
       store.busySince.delete(agent.id);
       this.context.runtime.dispatches.delete(agent.id);
+      this.context.runtime.needsInput.delete(agent.id);
+      this.context.runtime.needsInputCheckedAt.delete(agent.id);
     }
     // Once CloudCLI accepted the turn the agent has seen the messages and may have acted on them: never re-send
     // them automatically. Only a 409 or an error before acceptance puts them back in the queue.
@@ -321,15 +353,18 @@ export class TurnService {
     }
 
     if (res.status === 'aborted') {
-      // The user stopped it on purpose: not a failure (no error status, no backoff), and nothing is re-sent.
+      // Quiet abort initiated by broker/lead/tab suppresses the redundant "The user aborted ..." lead notice.
+      const quiet = this.context.runtime.quietAborting.delete(agent.id);
       this.context.runtime.backoff.delete(agent.id);
       if (res.appSessionId && !now.appSessionId) store.updateAgent(agent.id, { appSessionId: res.appSessionId });
       if (!isLead && now.status === 'running') {
         store.transaction(() => {
           store.updateAgent(agent.id, { status: 'idle' });
-          store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
-            `The user aborted ${agent.id}'s turn in CloudCLI before it reported. Its messages were not re-sent. `
-            + `Check its work, then send_message it to continue, or end_agent it.`);
+          if (!quiet) {
+            store.addMessage(agent.runId, null, store.run(agent.runId)!.leadAgentId, 'system',
+              `The user aborted ${agent.id}'s turn in CloudCLI before it reported. Its messages were not re-sent. `
+              + `Check its work, then send_message it to continue, or end_agent it.`);
+          }
         });
       }
       this.context.kick();

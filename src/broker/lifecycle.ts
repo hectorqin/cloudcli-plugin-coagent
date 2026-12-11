@@ -5,6 +5,7 @@ import type { AgentDTO, Provider, ToolRequest, WorkerConfig } from '../shared/pr
 import type { WorkingTreeSnapshot } from './git.js';
 import { SUPPORTED_PROVIDERS } from '../shared/protocol.js';
 import { clipLine, fail, firstLine, handoverTask, hex, resumeText, str } from './helpers.js';
+import { packHandoffHistory } from './handoff-pack.js';
 import { budgetState, DEFAULT_QUOTA_BACKOFF_MINUTES, formatUtc, MAX_PAUSE_MS, reliableTokenTotal, type QuotaHit } from './quota.js';
 import type { BaseFeatureContext } from './feature.js';
 import { ENDING_RETRY_MS, GONE, MAX_WORKERS, RESUMABLE, type FailedWorktree } from './constants.js';
@@ -225,22 +226,74 @@ export class LifecycleService {
   }
 
   /**
+   * Quietly aborts a worker's currently running turn via CloudCLI C3 `POST /api/agent/sessions/:id/abort`.
+   * Never calls abort on paused workers (they have no active turn).
+   */
+  async abortAgent(agentId: string, by: string | null): Promise<{ aborted: boolean; wasProcessing: boolean; text: string }> {
+    const { store, cloudcli } = this.context.deps;
+    const w = store.agent(agentId) ?? fail(`No agent ${agentId}`, 404);
+    const run = store.run(w.runId)!;
+    if (!this.runOpen(run.id)) fail('This run has ended.', 409);
+    if (w.id === run.leadAgentId) fail('The lead turn cannot be aborted through this endpoint.', 400);
+    if (w.status === 'paused') fail(`${w.id} is paused (no turn in flight); use Cancel auto-resume or end_agent instead.`, 409);
+    const sid = w.appSessionId ?? w.providerSessionId;
+    if (!sid) return { aborted: false, wasProcessing: false, text: `${w.id} has no CloudCLI session yet.` };
+    const caps = await cloudcli.capabilities();
+    if (caps.sessionAbort !== true || !cloudcli.abortSession) {
+      return fail('This CloudCLI host does not support session abort (requires CloudCLI fork with C3 sessionAbort capability).', 501);
+    }
+    this.context.runtime.quietAborting.add(w.id);
+    const res = await cloudcli.abortSession(sid);
+    if (!res) {
+      this.context.runtime.quietAborting.delete(w.id);
+      return fail(`Could not abort ${w.id}'s session in CloudCLI.`, 502);
+    }
+    if (!res.wasProcessing) this.context.runtime.quietAborting.delete(w.id);
+    store.addEvent(run.id, w.id, 'turn_aborted', { by: by ?? 'user', aborted: res.aborted, wasProcessing: res.wasProcessing });
+    return {
+      ...res,
+      text: res.wasProcessing ? `Aborted ${w.id}'s running turn.` : `${w.id} had no active turn in CloudCLI.`,
+    };
+  }
+
+  /**
  * Ends one worker (lead tool `end_agent`, or the user from the tab): it stops receiving messages and frees its
  * slot. Its worktree is only deleted when asked; its branch is always kept. `by` null = the user.
+ * When `abort` is true and the worker is mid-turn on a host supporting `sessionAbort`, quietly aborts the turn first.
  */
-  async endAgent(agentId: string, removeWorktree: boolean, by: string | null): Promise<string> {
-    const { store } = this.context.deps;
-    const check = () => {
+  async endAgent(agentId: string, removeWorktree: boolean, by: string | null, abort = false): Promise<string> {
+    const { store, cloudcli } = this.context.deps;
+    const check = (allowBusy = false) => {
       const w = store.agent(agentId) ?? fail(`No agent ${agentId}`);
       const run = store.run(w.runId)!;
       if (!this.runOpen(run.id)) fail('This run has ended.');
       if (w.id === run.leadAgentId) fail('The lead cannot be ended this way; end the run instead.');
       if (GONE.has(w.status)) fail(`${w.id} is already ${w.status}.`);
-      if (store.busy.has(w.id)) fail(`${w.id} is in the middle of a turn; wait for it to finish, then end it.`);
+      if (!allowBusy && store.busy.has(w.id)) fail(`${w.id} is in the middle of a turn; wait for it to finish, then end it.`);
       if (this.context.runtime.handingOff.has(w.id)) fail(`${w.id} is being handed off right now.`);
       return { w, run };
     };
-    const first = check();
+    let abortedTurn = false;
+    const initial = check(abort);
+    if (store.busy.has(initial.w.id) && abort && initial.w.status !== 'paused') {
+      const sid = initial.w.appSessionId ?? initial.w.providerSessionId;
+      const caps = await cloudcli.capabilities();
+      if (sid && caps.sessionAbort === true && cloudcli.abortSession) {
+        this.context.runtime.quietAborting.add(initial.w.id);
+        const res = await cloudcli.abortSession(sid);
+        if (res?.wasProcessing) {
+          abortedTurn = true;
+          store.addEvent(initial.run.id, initial.w.id, 'turn_aborted', { by: by ?? 'user', reason: 'end_agent', aborted: res.aborted });
+          const deadline = Date.now() + 5_000;
+          while (store.busy.has(initial.w.id) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 25));
+          }
+        } else {
+          this.context.runtime.quietAborting.delete(initial.w.id);
+        }
+      }
+    }
+    const first = check(false);
     if (removeWorktree && first.w.worktreePath) {
       // Never delete a worktree a session may still be writing to (e.g. a turn that outlived a broker restart).
       // Asked outside the repository lock: a slow CloudCLI must not hold up merges.
@@ -278,7 +331,7 @@ export class LifecycleService {
       const cleanup = removeWorktree && w.worktreePath ? await this.removeAgentWorktree(w, lead)
         : w.worktreePath ? ` Its worktree ${w.worktreePath} and branch ${w.branch} are kept (not merged).` : '';
       const dropped = cancelled ? ` ${cancelled} undelivered message(s) to it were cancelled.` : '';
-      return `Ended ${w.id}; its worker slot is free.${dropped}${cleanup}`;
+      return `${abortedTurn ? 'Aborted active turn and ended' : 'Ended'} ${w.id}; its worker slot is free.${dropped}${cleanup}`;
     });
   }
 
@@ -375,6 +428,17 @@ export class LifecycleService {
           fail(`Handoff aborted, nothing was changed: ${late}`);
         }
         const cwd = worktreePath ?? lead.cwd;
+        // C5b: best-effort deterministic 16 KiB prior-session transcript excerpt; unconditional fallback to C5a on failure.
+        let historyBlock: string | null = null;
+        const oldSid = old.appSessionId ?? old.providerSessionId;
+        if (oldSid && this.context.deps.cloudcli.sessionMessages) {
+          try {
+            const page = await this.context.deps.cloudcli.sessionMessages(oldSid, { limit: 200, offset: 0, includeToolSummary: true });
+            if (page?.messages.length) historyBlock = packHandoffHistory(page.messages);
+          } catch {
+            historyBlock = null;
+          }
+        }
         try {
           const result = store.transaction(() => {
             const cur = check(true);
@@ -402,7 +466,7 @@ export class LifecycleService {
             }
             const cappedNow = this.context.providerCapError(runId, provider);
             if (cappedNow) fail(`${cappedNow} Nothing was changed.`, 409);
-            const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch });
+            const task = handoverTask(cur, { activity: store.activity.get(cur.id) ?? [], undelivered, note, snap, branch, historyBlock });
             const latestRun = store.run(runId)!;
             if (automatic && budgetState(reliableTokenTotal(latestRun.usage), latestRun.budgetTokens ?? null) === 'exceeded') {
               fail('over budget; waiting for manual handoff', 409);
@@ -493,6 +557,19 @@ export class LifecycleService {
     this.context.runtime.endRunsInProgress.set(run.id, (this.context.runtime.endRunsInProgress.get(run.id) ?? 0) + 1);
     try {
       store.markEnding(run.id);
+      const busyWorkers = store.agents(run.id).filter((a) => a.id !== run.leadAgentId && store.busy.has(a.id) && a.status !== 'paused');
+      if (busyWorkers.length && this.context.deps.cloudcli.abortSession) {
+        const caps = await this.context.deps.cloudcli.capabilities().catch(() => null);
+        if (caps?.sessionAbort === true) {
+          await Promise.allSettled(busyWorkers.map(async (w) => {
+            const sid = w.appSessionId ?? w.providerSessionId;
+            if (!sid) return;
+            this.context.runtime.quietAborting.add(w.id);
+            const res = await this.context.deps.cloudcli.abortSession!(sid).catch(() => null);
+            if (!res?.wasProcessing) this.context.runtime.quietAborting.delete(w.id);
+          }));
+        }
+      }
       const stopped = await this.context.withLeadRepo(lead, async () => this.stopRun(run.id));
       const failedWorktrees = removeWorktrees ? await this.removeRunWorktrees(run.id, lead) : [];
       if (stopped || !store.hasEvent(run.id, 'run_ended')) {

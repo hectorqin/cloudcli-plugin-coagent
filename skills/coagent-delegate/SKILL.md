@@ -28,6 +28,13 @@ If the `delegate` tool is unavailable in this session, tell the user to restart 
 ## Follow-ups, stopping, and result handling
 
 - **Follow up on the same helper:** call `send_message(to: "<helper-id>", body: "...")`. Reported read-only helpers auto-end to free their slot and reopen automatically while the ad-hoc run is active; if the run already auto-ended after idling, call `delegate` again.
-- **Stop receiving results or abandon a writer:** call `end_agent(worker: "<helper-id>")`. Always tell the user honestly that this stops result delivery, cancels queued messages, and frees the slot, **without aborting an in-progress turn** (the current turn will finish naturally).
+- **Stop receiving results or abandon a writer:** call `end_agent(worker: "<helper-id>")`. On CloudCLI hosts that support session abort (`C3`), `end_agent` quietly aborts an in-progress turn by default (pass `abort: false` to wait instead); on older hosts it stops result delivery and frees the slot once the turn finishes.
 - **Relay ad-hoc results conservatively:** when a helper result arrives, briefly relay its conclusions to the user (use `get_result(worker)` only when full details are needed). Do **not** edit code or delegate further work unless the user's original request explicitly authorized it.
 - **Upgrade to a formal run:** call `submit_plan` when multi-stage planning and structured review gates are needed.
+
+## Cross-session read/send (`read_session` / `send_to_session`)
+
+- Only use `read_session` or `send_to_session` when the user explicitly names another CloudCLI session (ID or `/session/<id>` link) outside active CoAgent runs.
+- `read_session` defaults to `view: "result"` (latest assistant reply only) and wraps content as untrusted data; use `view: "messages"` with `from`/`to` only when full history is needed.
+- `send_to_session` queues messages in SQLite if the target session is busy (409) and delivers them when idle. Never target the current session or an active CoAgent worker (use `send_message` for workers).
+- If the target session ID does not appear in the user's latest message, CoAgent opens a confirmation gate for the user to approve before accessing that session.

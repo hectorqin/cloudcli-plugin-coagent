@@ -123,6 +123,7 @@ describe('versioned schema migrations', () => {
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox',
     ]);
     old.close();
 
@@ -161,6 +162,7 @@ describe('versioned schema migrations', () => {
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox',
     ]);
     old.close();
 
@@ -195,6 +197,7 @@ describe('versioned schema migrations', () => {
       'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox',
     ]);
     old.close();
     const store = new Store(file);
@@ -221,7 +224,8 @@ describe('versioned schema migrations', () => {
     old.exec('ALTER TABLE agents DROP COLUMN paused_at; PRAGMA user_version = 12');
     expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets', 'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration', 'v16: flexible delegation runs, agents, messages and requests',
-      'v17: pull request observed head column and trusted repo commands']);
+      'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
@@ -238,7 +242,8 @@ describe('versioned schema migrations', () => {
     old.exec('PRAGMA user_version = 13');
     expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains', 'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
-      'v17: pull request observed head column and trusted repo commands']);
+      'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox']);
     old.close();
     const upgraded = new Store(file);
     upgraded.createRun('phase-1', 'lead-1', '/repo');
@@ -258,7 +263,8 @@ describe('versioned schema migrations', () => {
     old.exec('PRAGMA user_version = 14');
     expect(pendingMigrations(old)).toEqual(['v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
-      'v17: pull request observed head column and trusted repo commands']);
+      'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.agent('lead')).toMatchObject({ model: null, permissionMode: null, effort: null });
@@ -283,6 +289,7 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox',
     ]);
     old.close();
     const upgraded = new Store(file);
@@ -309,7 +316,10 @@ describe('versioned schema migrations', () => {
       VALUES('coder','origin','https://example.test/pr/5',5,'abc','main','MERGED',?)`)
       .run(JSON.stringify([{ name: 'ci', status: 'COMPLETED', conclusion: 'SUCCESS' }, { __coagentObservedHeadSha: 'external-sha' }]));
     old.exec('PRAGMA user_version = 16');
-    expect(pendingMigrations(old)).toEqual(['v17: pull request observed head column and trusted repo commands']);
+    expect(pendingMigrations(old)).toEqual([
+      'v17: pull request observed head column and trusted repo commands',
+      'v18: external session outbox',
+    ]);
     old.close();
 
     const upgraded = new Store(file);
@@ -322,6 +332,24 @@ describe('versioned schema migrations', () => {
     expect(upgraded.listTrustedCommands('/repo/.git')).toHaveLength(1);
     expect(upgraded.revokeTrustedCommand('/repo/.git', 'setup', 'hash-1')).toBe(true);
     expect(upgraded.isCommandTrusted('/repo/.git', 'setup', 'hash-1')).toBe(false);
+    expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
+    upgraded.close();
+  });
+
+  it('upgrades v17 to v18 by creating external_outbox and its indexes', () => {
+    const { file } = tempFile();
+    new Store(file).close();
+    const old = new DatabaseSync(file);
+    old.exec('DROP TABLE external_outbox; PRAGMA user_version = 17');
+    expect(pendingMigrations(old)).toEqual(['v18: external session outbox']);
+    old.close();
+
+    const upgraded = new Store(file);
+    const id = upgraded.enqueueExternalOutbox({
+      targetSessionId: 'ext-1', senderSessionId: 'lead-1', targetProvider: 'codex', targetProjectPath: '/repo',
+      body: 'hello', expiresAt: '2099-01-01T00:00:00.000Z',
+    });
+    expect(upgraded.externalOutboxById(id)).toMatchObject({ targetSessionId: 'ext-1', status: 'queued', body: 'hello' });
     expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
     upgraded.close();
   });

@@ -240,9 +240,12 @@ export function createHandler(d: HandlerDeps): http.RequestListener {
     if ((match = p.match(/^\/agents\/([\w-]+)\/cancel-resume$/)) && method === 'POST') {
       return { ok: true, text: d.broker.cancelAutoResume(match[1]) };
     }
+    if ((match = p.match(/^\/agents\/([\w-]+)\/abort$/)) && method === 'POST') {
+      return { ok: true, ...(await d.broker.abortAgent(match[1], null)) };
+    }
     if ((match = p.match(/^\/agents\/([\w-]+)\/end$/)) && method === 'POST') {
       const body = await readJson(req);
-      return { ok: true, text: await d.broker.endAgent(match[1], body.removeWorktree === true, null) };
+      return { ok: true, text: await d.broker.endAgent(match[1], body.removeWorktree === true, null, body.abort === true) };
     }
     if ((match = p.match(/^\/runs\/([\w-]+)\/end$/)) && method === 'POST') {
       const body = await readJson(req); return { ok: true, ...(await d.broker.endRun(match[1], body.removeWorktrees === true)) };

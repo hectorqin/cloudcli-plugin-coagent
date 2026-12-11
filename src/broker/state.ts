@@ -10,6 +10,7 @@ export interface StateDeps {
   cloudcli: CloudCli;
   setupInfo?: () => Record<string, string>;
   pendingTrust?: () => PendingTrustPromptDTO[];
+  needsInputAgents?: () => ReadonlySet<string>;
 }
 
 export class StateService {
@@ -35,12 +36,33 @@ export class StateService {
       sameSessionIdentity(me, leadSessions.get(candidate.id));
     const current = showRun ? this.detail(showRun, beforeEvent, beforeMessage, afterEvent, afterMessage) : null;
     if (current) current.run = { ...current.run, canManage: canManage(current.run) };
-    const runs = store.runSummaries(50, includeArchived).map((candidate) => ({ ...candidate, canManage: canManage(candidate) }));
+    const needsInputSet = this.d.needsInputAgents?.() ?? new Set<string>();
+    const needsByRun = new Map<string, number>();
+    for (const id of needsInputSet) {
+      const a = store.agent(id);
+      if (a) needsByRun.set(a.runId, (needsByRun.get(a.runId) ?? 0) + 1);
+    }
+    const runs = store.runSummaries(50, includeArchived).map((candidate) => ({
+      ...candidate,
+      needsInputCount: needsByRun.get(candidate.id) ?? 0,
+      canManage: canManage(candidate),
+    }));
     const sessionRuns = appSessionId ? this.sessionRuns(appSessionId) : [];
     const pendingTrust = this.d.pendingTrust?.() ?? [];
     const trustedCommands = store.listTrustedCommands();
+    const cachedCaps = cloudcli.cachedCapabilities?.();
+    const capabilities = cachedCaps ? {
+      sessionAbort: cachedCaps.sessionAbort === true,
+      sessionMessages: cachedCaps.sessionMessages === true,
+      needsInput: cachedCaps.needsInput === true,
+    } : undefined;
     return {
-      setup: { apiKeyConfigured: cloudcli.apiKeyConfigured(), registration: this.d.setupInfo?.() ?? {}, autoRegister: store.getJson('autoRegister', true) },
+      setup: {
+        apiKeyConfigured: cloudcli.apiKeyConfigured(),
+        registration: this.d.setupInfo?.() ?? {},
+        autoRegister: store.getJson('autoRegister', true),
+        ...(capabilities ? { capabilities } : {}),
+      },
       me: me?.id ?? null,
       current, runs, sessionRuns, runsCount: store.runCount(false), archivedRunsCount: store.archivedRunCount(),
       templates, ...(templatesError ? { templatesError } : {}),
@@ -75,8 +97,15 @@ export class StateService {
     afterEvent: number | null = null, afterMessage: number | null = null): RunDetailDTO | null {
     const { store } = this.d;
     const run = store.run(runId);
+    const needsInputSet = this.d.needsInputAgents?.() ?? new Set<string>();
     return run ? {
-      run, agents: store.agents(runId).map((agent) => ({ ...agent, pullRequest: store.pullRequest(agent.id) })), reviews: store.reviews(runId),
+      run,
+      agents: store.agents(runId).map((agent) => ({
+        ...agent,
+        pullRequest: store.pullRequest(agent.id),
+        ...(needsInputSet.has(agent.id) ? { needsInput: true } : {}),
+      })),
+      reviews: store.reviews(runId),
       messages: afterMessage !== null ? store.messagesAfter(runId, afterMessage) : store.messages(runId, 200, beforeMessage),
       gates: store.gates(runId),
       events: afterEvent !== null ? store.eventsAfter(runId, afterEvent) : store.events(runId, 200, beforeEvent),

@@ -18,6 +18,7 @@ import { ToolRouter } from './tool-router.js';
 import { PullRequestService } from './pull-request.js';
 import { generateRunReport } from './report.js';
 import { WorktreeSetupService } from './worktree-setup.js';
+import { ExternalOutboxService } from './external-outbox.js';
 
 export { ToolError, isTestPath, pushActivity } from './helpers.js';
 export { DISPATCH_LEASE_MS, DETACHED_CHECK_MS, ENDING_RETRY_MS, MAX_WORKERS, READONLY_ROLES } from './constants.js';
@@ -43,6 +44,7 @@ export interface BrokerDeps {
 export class Broker {
   private runtime: RuntimeState = createRuntimeState();
   private worktreeSetup: WorktreeSetupService;
+  private externalOutbox: ExternalOutboxService;
   private stateService: StateService;
   private deliveryService: DeliveryService;
   private reviewService: ReviewService;
@@ -58,11 +60,18 @@ export class Broker {
     this.now = d.now ?? Date.now;
     this.log = d.log ?? (() => undefined);
     this.worktreeSetup = d.worktreeSetup ?? new WorktreeSetupService(d.store, d.git, { now: this.now });
-    this.stateService = new StateService({ ...d, pendingTrust: () => this.worktreeSetup.pendingTrustPrompts() });
+    this.externalOutbox = new ExternalOutboxService(d.store, d.cloudcli, { now: this.now, log: this.log, onNotify: () => this.kick() });
+    this.stateService = new StateService({
+      ...d,
+      pendingTrust: () => this.worktreeSetup.pendingTrustPrompts(),
+      needsInputAgents: () => this.runtime.needsInput,
+    });
     const base = { deps: d, runtime: this.runtime, now: this.now, log: this.log };
     this.deliveryService = new DeliveryService({
       ...base,
-      checkDetached: () => this.checkDetached(), holdsSlot: (a, pending) => this.holdsSlot(a, pending),
+      checkDetached: () => this.checkDetached(), checkNeedsInput: () => this.turnService.checkNeedsInput(),
+      tickExternalOutbox: () => this.externalOutbox.tick(),
+      holdsSlot: (a, pending) => this.holdsSlot(a, pending),
       pausedWait: (a) => this.pausedWait(a), resume: (a) => this.resume(a), resumeDue: () => this.resumeDue(),
       retryStalledStops: () => this.retryStalledStops(), runOpen: (id) => this.runOpen(id),
       runTurn: (a, message, ids) => this.runTurn(a, message, ids), slotHolders: (id, except) => this.slotHolders(id, except),
@@ -107,7 +116,7 @@ export class Broker {
       ...base,
       autoEndReportedReadOnly: (id) => this.autoEndReportedReadOnly(id),
       decideGate: (id, approve, comment) => this.decideGate(id, approve, comment), deliver: (id) => this.deliver(id),
-      endAgent: (id, remove, by) => this.endAgent(id, remove, by), endedRunAnswer: (req) => this.endedRunAnswer(req),
+      endAgent: (id, remove, by, abort) => this.endAgent(id, remove, by, abort), endedRunAnswer: (req) => this.endedRunAnswer(req),
       handoffAgent: (run, lead, worker, provider, note, automatic, config) =>
         this.handoffAgent(run, lead, worker, provider, note, automatic, config),
       budgetSpawnGate: (run, lead) => this.budgetSpawnGate(run, lead),
@@ -133,6 +142,7 @@ export class Broker {
       canManageRun: (run, agent) => this.canManageRun(run, agent),
       provisionWorktree: (input) => this.worktreeSetup.provisionWorktree(input),
       runVerifyCommand: (input) => this.worktreeSetup.runVerifyCommand(input),
+      externalOutbox: this.externalOutbox,
     });
   }
 
@@ -176,6 +186,7 @@ export class Broker {
   private resumeDue(...args: Parameters<LifecycleService['resumeDue']>): ReturnType<LifecycleService['resumeDue']> { return this.lifecycleService.resumeDue(...args); }
   private autoHandoffDue(...args: Parameters<LifecycleService['autoHandoffDue']>): ReturnType<LifecycleService['autoHandoffDue']> { return this.lifecycleService.autoHandoffDue(...args); }
   endAgent(...args: Parameters<LifecycleService['endAgent']>): ReturnType<LifecycleService['endAgent']> { return this.lifecycleService.endAgent(...args); }
+  abortAgent(...args: Parameters<LifecycleService['abortAgent']>): ReturnType<LifecycleService['abortAgent']> { return this.lifecycleService.abortAgent(...args); }
   private handoffAgent(...args: Parameters<LifecycleService['handoffAgent']>): ReturnType<LifecycleService['handoffAgent']> { return this.lifecycleService.handoffAgent(...args); }
   private removeAgentWorktree(...args: Parameters<LifecycleService['removeAgentWorktree']>): ReturnType<LifecycleService['removeAgentWorktree']> { return this.lifecycleService.removeAgentWorktree(...args); }
   private processing(...args: Parameters<LifecycleService['processing']>): ReturnType<LifecycleService['processing']> { return this.lifecycleService.processing(...args); }

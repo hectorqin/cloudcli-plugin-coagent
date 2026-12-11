@@ -34,6 +34,28 @@ export interface SendInput {
 export interface Capabilities {
   sessionStatus: boolean | null;
   childSessions: boolean | null;
+  sessionAbort?: boolean | null;
+  sessionMessages?: boolean | null;
+  needsInput?: boolean | null;
+}
+
+export interface SessionMessageDTO {
+  id: string;
+  role: 'user' | 'assistant';
+  kind: 'text' | 'tool_summary';
+  timestamp: string | null;
+  text: string;
+}
+
+export interface SessionMessagesPage {
+  sessionId: string;
+  providerSessionId: string | null;
+  provider: string;
+  messages: SessionMessageDTO[];
+  total: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
 }
 
 export type SendResult =
@@ -61,12 +83,19 @@ export interface CloudCli {
   sessionByProviderId(providerSessionId: string): SessionInfo | null;
   sessionByAppId(appSessionId: string): SessionInfo | null;
   /**
-   * Whether CloudCLI is running a turn in this session right now (app or provider session id).
+   * Whether CloudCLI is running a turn in this session right now (app or provider session id),
+   * and whether the session has a pending interactive approval prompt (`needsInput`).
    * null = unknown: the host lacks the endpoint, or the query failed.
    */
-  sessionStatus(sessionId: string): Promise<{ processing: boolean | null }>;
+  sessionStatus(sessionId: string): Promise<{ processing: boolean | null; needsInput?: boolean | null; pendingApprovalCount?: number | null }>;
+  /** Aborts an active run in this session (C3). Returns null when unsupported or unreachable. */
+  abortSession?(sessionId: string): Promise<{ aborted: boolean; wasProcessing: boolean } | null>;
+  /** Reads filtered visible messages from a session (C3). Returns null when unsupported or unreachable. */
+  sessionMessages?(sessionId: string, opts?: { limit?: number; offset?: number; includeToolSummary?: boolean }): Promise<SessionMessagesPage | null>;
   /** The host's optional Agent API features; a definite answer is cached, an unknown one is asked again next time. */
   capabilities(): Promise<Capabilities>;
+  /** Synchronous view of already-cached capabilities (null before first probe). */
+  cachedCapabilities?(): Capabilities | null;
 }
 
 const HOME = os.homedir();
@@ -181,30 +210,41 @@ export class HttpCloudCli implements CloudCli {
     return readRun(res.body, onAppSessionId, onEvent);
   }
 
-  private caps: { sessionStatus: boolean; childSessions: boolean } | null = null;
+  private caps: { sessionStatus: boolean; childSessions: boolean; sessionAbort: boolean; sessionMessages: boolean; needsInput: boolean } | null = null;
 
   private statusSignal() { return AbortSignal.timeout(this.opts.statusTimeoutMs ?? 5_000); }
+
+  cachedCapabilities(): Capabilities | null {
+    return this.caps ? { ...this.caps } : null;
+  }
 
   async capabilities(): Promise<Capabilities> {
     if (this.caps) return { ...this.caps };
     const key = this.apiKey();
-    if (!key) return { sessionStatus: null, childSessions: null };
+    const unknown: Capabilities = { sessionStatus: null, childSessions: null, sessionAbort: null, sessionMessages: null, needsInput: null };
+    if (!key) return unknown;
     try {
       // A hung CloudCLI must not hang the caller: a timeout means "cannot tell".
       const res = await (this.opts.fetchImpl ?? fetch)(`${this.baseUrl()}/api/agent/capabilities`, {
         headers: { 'x-api-key': key }, signal: this.statusSignal(),
       });
       // Only a definite answer is cached; a failure (or a host without the endpoint) is asked again next time.
-      if (!res.ok) return { sessionStatus: null, childSessions: null };
+      if (!res.ok) return unknown;
       const j = (await res.json()) as Record<string, unknown>;
-      this.caps = { sessionStatus: j.sessionStatus === true, childSessions: j.childSessions === true };
+      this.caps = {
+        sessionStatus: j.sessionStatus === true,
+        childSessions: j.childSessions === true,
+        sessionAbort: j.sessionAbort === true,
+        sessionMessages: j.sessionMessages === true,
+        needsInput: j.needsInput === true,
+      };
       return { ...this.caps };
     } catch {
-      return { sessionStatus: null, childSessions: null };
+      return unknown;
     }
   }
 
-  async sessionStatus(sessionId: string): Promise<{ processing: boolean | null }> {
+  async sessionStatus(sessionId: string): Promise<{ processing: boolean | null; needsInput?: boolean | null; pendingApprovalCount?: number | null }> {
     const key = this.apiKey();
     if (!key) return { processing: null };
     const doFetch = this.opts.fetchImpl ?? fetch;
@@ -216,9 +256,56 @@ export class HttpCloudCli implements CloudCli {
       if (res.status === 404) return { processing: false };
       if (!res.ok) return { processing: null };
       const j = (await res.json()) as Record<string, unknown>;
-      return { processing: typeof j.processing === 'boolean' ? j.processing : null };
+      return {
+        processing: typeof j.processing === 'boolean' ? j.processing : null,
+        ...(typeof j.needsInput === 'boolean' ? { needsInput: j.needsInput } : {}),
+        ...(typeof j.pendingApprovalCount === 'number' ? { pendingApprovalCount: j.pendingApprovalCount } : {}),
+      };
     } catch {
       return { processing: null };
+    }
+  }
+
+  async abortSession(sessionId: string): Promise<{ aborted: boolean; wasProcessing: boolean } | null> {
+    const key = this.apiKey();
+    if (!key) return null;
+    try {
+      if ((await this.capabilities()).sessionAbort !== true) return null;
+      const res = await (this.opts.fetchImpl ?? fetch)(`${this.baseUrl()}/api/agent/sessions/${encodeURIComponent(sessionId)}/abort`, {
+        method: 'POST',
+        headers: { 'x-api-key': key },
+        signal: this.statusSignal(),
+      });
+      if (!res.ok) return null;
+      const j = (await res.json()) as Record<string, unknown>;
+      return { aborted: j.aborted === true, wasProcessing: j.wasProcessing === true };
+    } catch {
+      return null;
+    }
+  }
+
+  async sessionMessages(
+    sessionId: string,
+    opts: { limit?: number; offset?: number; includeToolSummary?: boolean } = {},
+  ): Promise<SessionMessagesPage | null> {
+    const key = this.apiKey();
+    if (!key) return null;
+    try {
+      if ((await this.capabilities()).sessionMessages !== true) return null;
+      const q = new URLSearchParams();
+      if (opts.limit !== undefined) q.set('limit', String(opts.limit));
+      if (opts.offset !== undefined) q.set('offset', String(opts.offset));
+      if (opts.includeToolSummary) q.set('includeToolSummary', '1');
+      const qs = q.toString();
+      const res = await (this.opts.fetchImpl ?? fetch)(
+        `${this.baseUrl()}/api/agent/sessions/${encodeURIComponent(sessionId)}/messages${qs ? `?${qs}` : ''}`,
+        { headers: { 'x-api-key': key }, signal: this.statusSignal() },
+      );
+      if (!res.ok) return null;
+      const j = (await res.json()) as SessionMessagesPage;
+      return Array.isArray(j?.messages) ? j : null;
+    } catch {
+      return null;
     }
   }
 

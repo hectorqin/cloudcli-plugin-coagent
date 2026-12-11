@@ -6,7 +6,7 @@ import type {
   AgentUsageDTO, MergeSnapshotData, MessageDTO, PlanStatus, Provider, RunDTO, RunUsageDTO, TurnOutcome,
   ReviewDTO, ReviewFinding, ReviewStatus, ReviewVerdict, MergeStrategyName, PullRequestDTO, PermissionMode,
   RunKind, UpgradeStatus, ResultDeliveryPolicy, DelegationRequestDTO, DelegationRequestStatus, TrustedCommandDTO,
-  VerifyResultDTO,
+  VerifyResultDTO, ExternalOutboxDTO, ExternalOutboxStatus,
 } from '../shared/protocol.js';
 import type { TurnUsage } from './usage.js';
 import { writeLog } from './log.js';
@@ -318,6 +318,33 @@ const TRUSTED_COMMANDS_FRAGMENT: SchemaFragment = {
   )`,
   columns: { repo_key: 'TEXT', kind: 'TEXT', command_hash: 'TEXT', command: 'TEXT', approved_at: 'TEXT' },
 };
+const EXTERNAL_OUTBOX_FRAGMENT: SchemaFragment = {
+  table: 'external_outbox',
+  create: `CREATE TABLE IF NOT EXISTS external_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    target_session_id TEXT NOT NULL,
+    sender_session_id TEXT NOT NULL,
+    target_provider TEXT NOT NULL,
+    target_project_path TEXT NOT NULL,
+    body TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'queued',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    lease_until INTEGER,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    delivered_at TEXT,
+    last_error TEXT
+  )`,
+  columns: {
+    id: 'INTEGER', target_session_id: 'TEXT', sender_session_id: 'TEXT', target_provider: 'TEXT', target_project_path: 'TEXT',
+    body: 'TEXT', status: 'TEXT', attempts: 'INTEGER', lease_until: 'INTEGER', created_at: 'TEXT', expires_at: 'TEXT',
+    delivered_at: 'TEXT', last_error: 'TEXT',
+  },
+  indexes: {
+    external_outbox_target: 'CREATE INDEX IF NOT EXISTS external_outbox_target ON external_outbox(target_session_id, status)',
+    external_outbox_expires: 'CREATE INDEX IF NOT EXISTS external_outbox_expires ON external_outbox(status, expires_at)',
+  },
+};
 
 /** Indexes for the hot queries in this file; test/migrations.test.ts checks each one against the real statement. */
 const HOT_INDEXES_FRAGMENT: SchemaFragment = {
@@ -473,6 +500,7 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
         update.run(observed, JSON.stringify(cleaned), String(row.worker_id));
       }
     } },
+  fragmentStep(18, 'external session outbox', [EXTERNAL_OUTBOX_FRAGMENT], 'external_outbox'),
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -703,6 +731,7 @@ export class Store {
       pull_requests: ['worker_id', 'remote', 'url', 'number', 'head_sha', 'base', 'state', 'mergeable', 'merge_state_status', 'checks', 'checked_at', 'observed_head_sha'],
       delegation_requests: ['request_id', 'run_id', 'lead_agent_id', 'args_json', 'status', 'gate_id', 'agent_id', 'error', 'created_at', 'updated_at'],
       trusted_commands: ['repo_key', 'kind', 'command_hash', 'command', 'approved_at'],
+      external_outbox: ['id', 'target_session_id', 'sender_session_id', 'target_provider', 'target_project_path', 'body', 'status', 'attempts', 'lease_until', 'created_at', 'expires_at', 'delivered_at', 'last_error'],
       kv: ['k', 'v'],
     };
     const missingColumns: Record<string, string[]> = {};
@@ -1567,6 +1596,67 @@ export class Store {
       WHERE request_id=? AND status='budget_pending'`).run(this.ts(), requestId).changes) > 0;
   }
 
+  // ── external_outbox (A2) ─────────────────────────────────────────
+  externalOutboxStats(targetSessionId: string): { count: number; bytes: number } {
+    const rows = this.db.prepare(`SELECT body FROM external_outbox WHERE target_session_id = ? AND status IN ('queued', 'dispatching')`)
+      .all(targetSessionId) as Row[];
+    let bytes = 0;
+    for (const r of rows) bytes += Buffer.byteLength(String(r.body ?? ''), 'utf8');
+    return { count: rows.length, bytes };
+  }
+  enqueueExternalOutbox(input: {
+    targetSessionId: string; senderSessionId: string; targetProvider: Provider; targetProjectPath: string; body: string; expiresAt: string;
+  }): number {
+    const r = this.db.prepare(`INSERT INTO external_outbox
+      (target_session_id, sender_session_id, target_provider, target_project_path, body, status, created_at, expires_at)
+      VALUES (?, ?, ?, ?, ?, 'queued', ?, ?)`)
+      .run(input.targetSessionId, input.senderSessionId, input.targetProvider, input.targetProjectPath, input.body, this.ts(), input.expiresAt);
+    return Number(r.lastInsertRowid);
+  }
+  pendingExternalOutboxTargets(): string[] {
+    return (this.db.prepare(`SELECT DISTINCT target_session_id FROM external_outbox WHERE status = 'queued' ORDER BY id`).all() as Row[])
+      .map((r) => String(r.target_session_id));
+  }
+  queuedExternalOutbox(targetSessionId: string): ExternalOutboxDTO[] {
+    return (this.db.prepare(`SELECT * FROM external_outbox WHERE target_session_id = ? AND status = 'queued' ORDER BY id`).all(targetSessionId) as Row[])
+      .map(toExternalOutbox);
+  }
+  claimExternalOutbox(ids: number[], leaseUntil: number): number[] {
+    const st = this.db.prepare(`UPDATE external_outbox SET status = 'dispatching', attempts = attempts + 1, lease_until = ?
+      WHERE id = ? AND status = 'queued'`);
+    return this.transaction(() => ids.filter((id) => Number(st.run(leaseUntil, id).changes) > 0));
+  }
+  completeExternalOutbox(ids: number[]) {
+    const st = this.db.prepare(`UPDATE external_outbox SET status = 'delivered', delivered_at = ?, lease_until = NULL, last_error = NULL
+      WHERE id = ? AND status = 'dispatching'`);
+    const ts = this.ts();
+    this.transaction(() => { for (const id of ids) st.run(ts, id); });
+  }
+  requeueExternalOutbox(ids: number[], lastError: string | null = null) {
+    const st = this.db.prepare(`UPDATE external_outbox SET status = 'queued', lease_until = NULL, last_error = ?
+      WHERE id = ? AND status = 'dispatching'`);
+    this.transaction(() => { for (const id of ids) st.run(lastError, id); });
+  }
+  requeueExpiredExternalOutboxLeases(nowMs: number): number {
+    return Number(this.db.prepare(`UPDATE external_outbox SET status = 'queued', lease_until = NULL
+      WHERE status = 'dispatching' AND (lease_until IS NULL OR lease_until < ?)`).run(nowMs).changes);
+  }
+  expireExternalOutbox(nowIso: string): ExternalOutboxDTO[] {
+    return this.transaction(() => {
+      const rows = (this.db.prepare(`SELECT * FROM external_outbox WHERE status = 'queued' AND expires_at <= ? ORDER BY id`).all(nowIso) as Row[])
+        .map(toExternalOutbox);
+      if (rows.length) {
+        const st = this.db.prepare(`UPDATE external_outbox SET status = 'undeliverable', last_error = 'expired after 6 hours without delivery' WHERE id = ? AND status = 'queued'`);
+        for (const r of rows) st.run(r.id);
+      }
+      return rows;
+    });
+  }
+  externalOutboxById(id: number): ExternalOutboxDTO | null {
+    const r = this.db.prepare('SELECT * FROM external_outbox WHERE id = ?').get(id) as Row | undefined;
+    return r ? toExternalOutbox(r) : null;
+  }
+
   private toAgent(r: Row, usage?: Map<string, AgentUsageDTO>): AgentDTO {
     return {
       id: String(r.id), runId: String(r.run_id), role: String(r.role), provider: String(r.provider) as Provider,
@@ -1706,5 +1796,23 @@ function toReview(r: Row): ReviewDTO {
     verdict: s(r.verdict) as ReviewVerdict | null,
     findings: JSON.parse(String(r.findings ?? '[]')) as ReviewFinding[], workerHead: String(r.worker_head ?? ''),
     createdAt: String(r.created_at), decidedAt: s(r.decided_at),
+  };
+}
+
+function toExternalOutbox(r: Row): ExternalOutboxDTO {
+  return {
+    id: Number(r.id),
+    targetSessionId: String(r.target_session_id),
+    senderSessionId: String(r.sender_session_id),
+    targetProvider: String(r.target_provider) as Provider,
+    targetProjectPath: String(r.target_project_path),
+    body: String(r.body),
+    status: String(r.status) as ExternalOutboxStatus,
+    attempts: Number(r.attempts ?? 0),
+    leaseUntil: n(r.lease_until),
+    createdAt: String(r.created_at),
+    expiresAt: String(r.expires_at),
+    deliveredAt: s(r.delivered_at),
+    lastError: s(r.last_error),
   };
 }

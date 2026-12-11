@@ -3915,10 +3915,16 @@ describe('child sessions (Q45)', () => {
         return new Response(new ReadableStream({ start(ctl) { ctl.enqueue(new TextEncoder().encode('data: {"type":"session-id","sessionId":"a"}\n\n')); ctl.close(); } }));
       }) as unknown as typeof fetch;
       const http = new HttpCloudCli({ pluginsConfigPath: path.join(dir, 'none.json'), localServerPath: path.join(dir, 'none.json'), fetchImpl });
-      expect(await http.capabilities()).toEqual({ sessionStatus: null, childSessions: null }); // not cached
+      expect(await http.capabilities()).toEqual({
+        sessionStatus: null, childSessions: null, sessionAbort: null, sessionMessages: null, needsInput: null,
+      }); // not cached
       capsOk = true;
-      expect(await http.capabilities()).toEqual({ sessionStatus: true, childSessions: true });
-      expect(await http.capabilities()).toEqual({ sessionStatus: true, childSessions: true });
+      expect(await http.capabilities()).toEqual({
+        sessionStatus: true, childSessions: true, sessionAbort: false, sessionMessages: false, needsInput: false,
+      });
+      expect(await http.capabilities()).toEqual({
+        sessionStatus: true, childSessions: true, sessionAbort: false, sessionMessages: false, needsInput: false,
+      });
       expect(capsCalls).toBe(2);
       await http.send({ projectPath: '/p', provider: 'claude', message: 'm', parentSessionId: 'lead-app' });
       await http.send({ projectPath: '/p', provider: 'claude', message: 'm', sessionId: 'a', parentSessionId: 'lead-app' });

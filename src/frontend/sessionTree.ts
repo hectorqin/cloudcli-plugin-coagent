@@ -153,6 +153,8 @@ export interface SessionTreeViewOptions {
   locked?: boolean;
   /** The viewer may manage this run (lead or phase chain). */
   canManage?: boolean;
+  /** Whether the CloudCLI host supports aborting running turns (C3). */
+  canAbort?: boolean;
 }
 
 function deliveryBadge(a: AgentDTO): string {
@@ -167,13 +169,18 @@ function nodeActions(a: AgentDTO, opts: SessionTreeViewOptions): string {
   const open = a.appSessionId ? `<button data-act="go" data-id="${esc(a.appSessionId)}">打开会话</button>` : '';
   if (a.role === 'lead' || opts.locked || !opts.canManage || ['merged', 'ended'].includes(a.status)) return open;
   const unmerged = a.unmergedWarning === true;
-  // The broker refuses to end an agent in the middle of a turn, so the button waits for the turn to finish.
+  const abortBtn = a.busy && opts.canAbort
+    ? `<button data-act="abort-agent" data-id="${esc(a.id)}" title="中止当前正在运行的轮次">中止轮次</button>`
+    : '';
+  // When C3 sessionAbort is supported, busy workers can be aborted & ended; otherwise keep disabled fallback.
   const stop = unmerged ? '' : a.busy
-    ? '<button data-act="tree-end" disabled title="当前轮次运行中，等待本轮结束后可停止接收结果">停止接收结果</button>'
+    ? opts.canAbort
+      ? `<button class="danger" data-act="tree-end" data-id="${esc(a.id)}" data-abort="1" title="中止当前轮次并结束该 worker，释放槽位">中止并结束</button>`
+      : '<button data-act="tree-end" disabled title="当前轮次运行中，等待本轮结束后可停止接收结果">停止接收结果</button>'
     : `<button data-act="tree-end" data-id="${esc(a.id)}" title="结束它并释放槽位，不再接收它的结果（只在两轮之间可用）">停止接收结果</button>`;
   const abandon = unmerged && !a.busy
     ? `<button class="danger" data-act="tree-abandon" data-id="${esc(a.id)}" title="放弃合并并释放 worker 槽位；worktree 与分支保留">放弃（释放槽位）</button>` : '';
-  return `${open}${stop}${abandon}`;
+  return `${open}${abortBtn}${stop}${abandon}`;
 }
 
 function nodeHtml(node: SessionTreeNode, opts: SessionTreeViewOptions, gates: GateDTO[]): string {
@@ -195,6 +202,7 @@ function nodeHtml(node: SessionTreeNode, opts: SessionTreeViewOptions, gates: Ga
       <span class="grow tree-main" data-act="select" data-type="agent" data-id="${esc(a.id)}">
         <b>${esc(a.provider)}·${esc(a.id)}</b> <span class="sub">${esc(a.role)}${relation ? ` · ${esc(node.relationLabel ?? relation)}` : ''}${opts.me === a.id ? ' · this session' : ''}</span>
         ${writable} <span class="badge b-${esc(a.status)}">${a.busy ? '<span class="spin"></span> ' : ''}${esc(a.status)}</span>
+        ${a.needsInput ? '<span class="badge b-pending" data-needs-input="1" title="该会话正等待你在 CloudCLI 中审批权限请求">Needs you</span>' : ''}
         ${deliveryBadge(a)}${pendingMerge ? ` <span class="badge b-pending">${pendingMerge.unreviewed ? '未审合并待批' : '合并待批'}</span>` : ''}
       </span>${nodeActions(a, opts)}</div>
     ${laneUsageHtml(a.usage)}${summary ? `<div class="sub tree-summary">${esc(summary)}</div>` : ''}${unmerged}</div>`;

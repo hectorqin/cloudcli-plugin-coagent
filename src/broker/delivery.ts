@@ -10,6 +10,8 @@ export interface DeliveryContext extends BaseFeatureContext {
   autoHandoffDue(): void;
   providerTurnCapError(runId: string, provider: Provider, except?: string): string | null;
   checkDetached(): Promise<void>;
+  checkNeedsInput?(): Promise<void>;
+  tickExternalOutbox?(): Promise<void>;
   holdsSlot(agent: AgentDTO, countPending?: boolean): boolean;
   pausedWait(agent: AgentDTO): string | null;
   resume(agent: AgentDTO): void;
@@ -74,6 +76,17 @@ export class DeliveryService {
     this.context.autoHandoffDue();
     this.context.resumeDue();
     for (const id of store.agentsWithUndelivered()) this.deliver(id);
+    // Run A2 external outbox and C6 needsInput checks after local delivery, tracked so settle() awaits them.
+    if (this.context.tickExternalOutbox) {
+      const p = this.context.tickExternalOutbox();
+      this.track(p);
+      await p;
+    }
+    if (this.context.checkNeedsInput && store.busy.size > 0) {
+      const p = this.context.checkNeedsInput();
+      this.track(p);
+      await p;
+    }
   }
 
   /** Pushes an agent's queued messages as one turn if it can take one now (queued → dispatching). */
@@ -179,11 +192,12 @@ export class DeliveryService {
     const inbox = pendingInbox;
     const urgent = inbox.some((m) => m.kind !== 'result');
     const newResults = inbox.filter((m) => m.kind === 'result' && m.from && ids.has(m.from));
+    const needsInputWorkers = targets.filter((t) => this.context.runtime.needsInput.has(t.id));
     const allDone = targets.every(finished);
-    const done = a.give_up === true || !targets.length || urgent || allDone || (mode === 'any' && newResults.length > 0);
+    const done = a.give_up === true || !targets.length || urgent || needsInputWorkers.length > 0 || allDone || (mode === 'any' && newResults.length > 0);
 
     const pausedUntil = (t: AgentDTO) => `paused until ${t.resumeAt ? formatUtc(Date.parse(t.resumeAt)) : 'its quota resets'}`;
-    const status = targets.map((t) => `${t.id}: ${store.busy.has(t.id) ? 'working' : t.status === 'paused' ? pausedUntil(t) : t.status}`).join(', ');
+    const status = targets.map((t) => `${t.id}: ${this.context.runtime.needsInput.has(t.id) ? 'needs user input' : store.busy.has(t.id) ? 'working' : t.status === 'paused' ? pausedUntil(t) : t.status}`).join(', ');
     if (!done) {
       return { text: `Waiting (${mode}) for ${status}.`, pending: true, progress: status };
     }
@@ -194,19 +208,23 @@ export class DeliveryService {
     this.context.runtime.leases.delete(leadId);
     // `agents` + `allFinished` let the tab notify "all targeted workers finished while the lead waited", once per wait.
     store.addEvent(runId, leadId, 'wait_end', {
-      mode, reason: a.give_up ? 'timeout' : urgent ? 'urgent' : 'done', agents: [...ids],
+      mode, reason: a.give_up ? 'timeout' : urgent ? 'urgent' : needsInputWorkers.length > 0 ? 'needs_input' : 'done', agents: [...ids],
       allFinished: targets.length > 0 && hadUnfinished && allDone,
     });
     store.markDelivered(inbox.map((m) => m.id));
     const paused = targets.filter((t) => !store.busy.has(t.id) && t.status === 'paused');
     const still = targets.filter((t) => !finished(t) && !paused.includes(t)).map((t) => t.id);
+    const needsInputLine = needsInputWorkers.length
+      ? `\n\nWaiting for user approval in CloudCLI (needs input): ${needsInputWorkers.map((t) => `${t.id}${t.appSessionId ? ` (session ${t.appSessionId})` : ''}`).join(', ')}. `
+      + 'Tell the user to approve or reject the pending permission prompt in that session, then call wait_for_agents again.'
+      : '';
     const pausedLine = paused.length
       ? `\n\nPaused by a provider limit (they resume automatically in their own session): ${paused.map((t) => `${t.id} ${pausedUntil(t)}`).join('; ')}. `
       + 'Usually just call wait_for_agents again; handoff_agent moves one to another provider now.'
       : '';
     const tail = still.length
-      ? `${pausedLine}\n\nStill working: ${still.join(', ')}. Call wait_for_agents again to keep waiting.`
-      : pausedLine || '\n\nNo targeted worker is still working.';
+      ? `${needsInputLine}${pausedLine}\n\nStill working: ${still.join(', ')}. Call wait_for_agents again to keep waiting.`
+      : `${needsInputLine}${pausedLine}` || '\n\nNo targeted worker is still working.';
     // Authoritative, always last: the chat card lists exactly these workers (the inbox may carry messages from others).
     const waitedOn = `\n\nWaited on: ${targets.length ? targets.map((t) => t.id).join(', ') : 'none'}.`;
     if (!targets.length && !inbox.length) return `There are no active workers to wait for.${waitedOn}`;

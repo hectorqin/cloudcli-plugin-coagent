@@ -26,6 +26,8 @@ export type ToolName =
   | 'wait_for_agents'
   | 'end_agent'
   | 'handoff_agent'
+  | 'read_session'
+  | 'send_to_session'
   // Internal: used by the shim while a lead's tool call blocks on a gate, never exposed to models.
   | 'gate_wait'
   | 'gate_decide';
@@ -95,7 +97,23 @@ export type AgentStatus = 'lead' | 'starting' | 'running' | 'idle' | 'reported' 
  * from queued to delivered.
  */
 export type DeliveryState = 'queued' | 'dispatching' | 'delivered' | 'cancelled';
-export type GateKind = 'plan' | 'merge' | 'budget';
+export type GateKind = 'plan' | 'merge' | 'budget' | 'session_access';
+export type ExternalOutboxStatus = 'queued' | 'dispatching' | 'delivered' | 'undeliverable';
+export interface ExternalOutboxDTO {
+  id: number;
+  targetSessionId: string;
+  senderSessionId: string;
+  targetProvider: Provider;
+  targetProjectPath: string;
+  body: string;
+  status: ExternalOutboxStatus;
+  attempts: number;
+  leaseUntil: number | null;
+  createdAt: string;
+  expiresAt: string;
+  deliveredAt: string | null;
+  lastError: string | null;
+}
 /** 'failed': the user approved a merge, but git could not merge it (nothing changed; the lead may request again). */
 export type GateStatus = 'pending' | 'approved' | 'rejected' | 'expired' | 'failed';
 
@@ -348,7 +366,7 @@ export type EventType =
   | 'wait_start' | 'wait_end' | 'recovered' | 'agent_ended'
   | 'agent_reopened'
   | 'workspace_archived' | 'workspace_deleted' | 'workspace_cleanup_failed' | 'branches_deleted'
-  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning' | 'provider_warning' | 'verify_failed';
+  | 'paused' | 'resumed' | 'resume_cancelled' | 'handoff' | 'budget_warning' | 'provider_warning' | 'verify_failed' | 'turn_aborted';
 
 /** Timeline facts that are not messages. `agentId` is the lane the event belongs to (null = the user). */
 export interface EventDTO {
@@ -403,7 +421,8 @@ export type SessionRunDTO = Pick<RunDTO, 'id' | 'status' | 'archived' | 'created
 export interface StateDTO {
   setup: { apiKeyConfigured: boolean; registration: Record<string, string>; autoRegister: boolean;
     providersEnabled?: Record<Provider, boolean>;
-    adhocIdleMinutes?: number; adhocBudgetTokens?: number | null; delegateDefaultProvider?: Provider | null };
+    adhocIdleMinutes?: number; adhocBudgetTokens?: number | null; delegateDefaultProvider?: Provider | null;
+    capabilities?: { sessionAbort?: boolean; sessionMessages?: boolean; needsInput?: boolean } };
   /** Agent id of the session the user is currently viewing, if it belongs to a run. */
   me: string | null;
   current: RunDetailDTO | null;

@@ -25,6 +25,12 @@ export interface RuntimeState {
   reviewing: Set<string>;
   /** Failed automatic handoffs are retried only after a backoff; pausedAt distinguishes a fresh pause episode. */
   autoHandoffFailures: Map<string, { pausedAt: string | null; until: number; notified: boolean }>;
+  /** Broker-initiated aborts: suppresses the spurious "The user aborted ..." lead notice when the turn settles. */
+  quietAborting: Set<string>;
+  /** Running workers currently blocked on a native CloudCLI permission/approval prompt (C6). */
+  needsInput: Set<string>;
+  /** Timestamp of the last C6 needsInput poll per agent. */
+  needsInputCheckedAt: Map<string, number>;
 }
 
 export function createRuntimeState(): RuntimeState {
@@ -34,5 +40,6 @@ export function createRuntimeState(): RuntimeState {
     detached: new Map(), openTurns: new Set(), checkingDetached: false,
     endRunsInProgress: new Map(), finishing: new Set(), handingOff: new Set(), reviewing: new Set(),
     autoHandoffFailures: new Map(),
+    quietAborting: new Set(), needsInput: new Set(), needsInputCheckedAt: new Map(),
   };
 }
