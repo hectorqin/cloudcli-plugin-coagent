@@ -74,7 +74,7 @@ export interface DelegationRequestDTO {
   createdAt: string; updatedAt: string;
 }
 export type MergeStrategyName = 'local' | 'pull_request';
-export type PlanStatus = 'none' | 'pending' | 'approved' | 'rejected';
+export type PlanStatus = 'none' | 'pending' | 'approved' | 'rejected' | 'expired';
 export interface TemplateStepDTO { role: string; provider?: Provider; note?: string }
 export interface TemplateDTO {
   name: string;

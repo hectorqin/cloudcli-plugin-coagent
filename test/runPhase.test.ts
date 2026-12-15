@@ -20,6 +20,11 @@ describe('run phase in the tab', () => {
     expect(upgrading).toContain('升级计划审批中');
     expect(upgrading).not.toContain('plan pending');
     expect(runKindBadge({ kind: 'planned', planStatus: 'approved' })).toBe('<span class="badge b-approved" data-kind="planned">plan approved</span>');
+    expect(runKindBadge({ kind: 'planned', planStatus: 'expired' })).toBe('<span class="badge b-expired" data-kind="planned">plan expired</span>');
+    expect(runKindBadge({ kind: 'planned', status: 'ended', planStatus: 'pending' })).toBe('<span class="badge b-expired" data-kind="planned">plan expired</span>');
+    expect(runKindBadge({ kind: 'planned', status: 'ended', planStatus: 'approved' })).toBe('<span class="badge b-approved" data-kind="planned">plan approved</span>');
+    expect(runKindBadge({ kind: 'adhoc', status: 'ended', upgradeStatus: 'pending', planStatus: 'pending' }))
+      .toBe('<span class="badge b-adhoc" data-kind="adhoc">委派</span>');
     expect(runKindBadge({ planStatus: 'none' })).toContain('plan none');
     expect(runKindBadge({ planStatus: '<x>"' as never })).not.toContain('<x>');
     expect(isAdhoc({ kind: 'adhoc' })).toBe(true);

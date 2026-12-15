@@ -501,6 +501,13 @@ export const MIGRATIONS: readonly VersionedMigration[] = [
       }
     } },
   fragmentStep(18, 'external session outbox', [EXTERNAL_OUTBOX_FRAGMENT], 'external_outbox'),
+  { version: 19, description: 'expire pending plan and upgrade states on ended runs',
+    up: (db) => {
+      db.exec(`UPDATE runs
+        SET plan_status = CASE WHEN plan_status = 'pending' THEN CASE WHEN kind = 'adhoc' THEN 'none' ELSE 'expired' END ELSE plan_status END,
+            upgrade_status = CASE WHEN upgrade_status = 'pending' THEN 'none' ELSE upgrade_status END
+        WHERE status = 'ended' AND (plan_status = 'pending' OR upgrade_status = 'pending')`);
+    } },
 ];
 
 export const SCHEMA_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
@@ -1028,7 +1035,12 @@ export class Store {
     return !!this.db.prepare('SELECT 1 FROM events WHERE run_id = ? AND type = ? LIMIT 1').get(runId, type);
   }
   endRun(runId: string, preserveAgents: string[] = []) {
-    this.db.prepare("UPDATE runs SET status = 'ended', ended_at = ? WHERE id = ?").run(this.ts(), runId);
+    this.db.prepare(`UPDATE runs
+      SET status = 'ended',
+          ended_at = ?,
+          plan_status = CASE WHEN plan_status = 'pending' THEN CASE WHEN kind = 'adhoc' THEN 'none' ELSE 'expired' END ELSE plan_status END,
+          upgrade_status = CASE WHEN upgrade_status = 'pending' THEN 'none' ELSE upgrade_status END
+      WHERE id = ?`).run(this.ts(), runId);
     if (!preserveAgents.length) {
       this.db.prepare("UPDATE agents SET status = 'ended' WHERE run_id = ? AND status NOT IN ('merged')").run(runId);
     } else {

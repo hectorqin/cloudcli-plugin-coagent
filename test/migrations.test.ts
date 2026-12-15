@@ -124,6 +124,7 @@ describe('versioned schema migrations', () => {
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
       'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
     ]);
     old.close();
 
@@ -163,6 +164,7 @@ describe('versioned schema migrations', () => {
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
       'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
     ]);
     old.close();
 
@@ -198,6 +200,7 @@ describe('versioned schema migrations', () => {
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
       'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
     ]);
     old.close();
     const store = new Store(file);
@@ -225,7 +228,8 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual(['v13: provider quotas and run token budgets', 'v14: run archive reports and phase chains',
       'v15: per-worker provider configuration', 'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
-      'v18: external session outbox']);
+      'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.run('r')).toMatchObject({ template: 'bugfix', providerCaps: {}, autoHandoffAfterMinutes: null,
@@ -243,7 +247,8 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual(['v14: run archive reports and phase chains', 'v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
-      'v18: external session outbox']);
+      'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs']);
     old.close();
     const upgraded = new Store(file);
     upgraded.createRun('phase-1', 'lead-1', '/repo');
@@ -264,7 +269,8 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual(['v15: per-worker provider configuration',
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
-      'v18: external session outbox']);
+      'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs']);
     old.close();
     const upgraded = new Store(file);
     expect(upgraded.agent('lead')).toMatchObject({ model: null, permissionMode: null, effort: null });
@@ -290,6 +296,7 @@ describe('versioned schema migrations', () => {
       'v16: flexible delegation runs, agents, messages and requests',
       'v17: pull request observed head column and trusted repo commands',
       'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
     ]);
     old.close();
     const upgraded = new Store(file);
@@ -319,6 +326,7 @@ describe('versioned schema migrations', () => {
     expect(pendingMigrations(old)).toEqual([
       'v17: pull request observed head column and trusted repo commands',
       'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
     ]);
     old.close();
 
@@ -341,7 +349,10 @@ describe('versioned schema migrations', () => {
     new Store(file).close();
     const old = new DatabaseSync(file);
     old.exec('DROP TABLE external_outbox; PRAGMA user_version = 17');
-    expect(pendingMigrations(old)).toEqual(['v18: external session outbox']);
+    expect(pendingMigrations(old)).toEqual([
+      'v18: external session outbox',
+      'v19: expire pending plan and upgrade states on ended runs',
+    ]);
     old.close();
 
     const upgraded = new Store(file);
@@ -351,6 +362,37 @@ describe('versioned schema migrations', () => {
     });
     expect(upgraded.externalOutboxById(id)).toMatchObject({ targetSessionId: 'ext-1', status: 'queued', body: 'hello' });
     expect(upgraded.diagnostics().schema.missingColumns).toEqual({});
+    upgraded.close();
+  });
+
+  it('upgrades v18 to v19 by expiring pending plan and upgrade states on ended runs only', () => {
+    const { file } = tempFile();
+    const current = new Store(file);
+    current.createRun('ended-planned', 'lead-1', '/repo', 'local', null, 'planned');
+    current.createRun('ended-adhoc', 'lead-2', '/repo', 'local', null, 'adhoc');
+    current.createRun('ended-approved', 'lead-3', '/repo', 'local', null, 'planned');
+    current.createRun('active-planned', 'lead-4', '/repo', 'local', null, 'planned');
+    current.createRun('active-adhoc', 'lead-5', '/repo', 'local', null, 'adhoc');
+    current.close();
+
+    const old = new DatabaseSync(file);
+    old.exec(`
+      UPDATE runs SET status = 'ended', ended_at = '2026-01-01T00:00:00.000Z', plan_status = 'pending' WHERE id = 'ended-planned';
+      UPDATE runs SET status = 'ended', ended_at = '2026-01-01T00:00:00.000Z', plan_status = 'pending', upgrade_status = 'pending' WHERE id = 'ended-adhoc';
+      UPDATE runs SET status = 'ended', ended_at = '2026-01-01T00:00:00.000Z', plan_status = 'approved' WHERE id = 'ended-approved';
+      UPDATE runs SET plan_status = 'pending' WHERE id = 'active-planned';
+      UPDATE runs SET plan_status = 'pending', upgrade_status = 'pending' WHERE id = 'active-adhoc';
+      PRAGMA user_version = 18;
+    `);
+    expect(pendingMigrations(old)).toEqual(['v19: expire pending plan and upgrade states on ended runs']);
+    old.close();
+
+    const upgraded = new Store(file);
+    expect(upgraded.run('ended-planned')).toMatchObject({ status: 'ended', planStatus: 'expired', upgradeStatus: 'none' });
+    expect(upgraded.run('ended-adhoc')).toMatchObject({ status: 'ended', planStatus: 'none', upgradeStatus: 'none' });
+    expect(upgraded.run('ended-approved')).toMatchObject({ status: 'ended', planStatus: 'approved', upgradeStatus: 'none' });
+    expect(upgraded.run('active-planned')).toMatchObject({ status: 'active', planStatus: 'pending', upgradeStatus: 'none' });
+    expect(upgraded.run('active-adhoc')).toMatchObject({ status: 'active', planStatus: 'pending', upgradeStatus: 'pending' });
     upgraded.close();
   });
 

@@ -1356,6 +1356,26 @@ describe('merge gate', () => {
     expect(store.events(run.id).some((e) => e.type === 'gate_decided' && e.data.gate === gate.id && e.data.status === 'expired')).toBe(true);
     expect(store.messages(run.id).filter((m) => m.state === 'queued')).toEqual([]);
     expect(broker.state(null, null).runs.find((r) => r.id === run.id)!.pendingGates).toBe(0);
+    expect(store.run(run.id)!.planStatus).toBe('approved');
+  });
+
+  it('endRun expires pending plan status on planned runs and clears pending upgrade status on ad-hoc runs', async () => {
+    const plannedSubmit = await call('submit_plan', { plan: 'unapproved plan' });
+    const plannedRun = store.runs()[0];
+    expect(plannedRun).toMatchObject({ kind: 'planned', planStatus: 'pending' });
+    await broker.endRun(plannedRun.id, false);
+    expect(store.gate(plannedSubmit.gate!.id)!.status).toBe('expired');
+    expect(store.run(plannedRun.id)).toMatchObject({ status: 'ended', planStatus: 'expired', upgradeStatus: 'none' });
+
+    const secondLead = { provider: 'claude' as const, providerSessionId: 'lead-adhoc-end-session', appSessionId: 'lead-adhoc-end-app', cwd: repo };
+    cc.sessions.set(secondLead.providerSessionId, { appSessionId: secondLead.appSessionId, providerSessionId: secondLead.providerSessionId, provider: 'claude', projectPath: repo });
+    await call('delegate', { task: 'inspect', provider: 'codex' }, secondLead);
+    const adhocSubmit = await call('submit_plan', { plan: 'upgrade plan' }, secondLead);
+    const adhocRun = store.runs().find((r) => r.id !== plannedRun.id)!;
+    expect(adhocRun).toMatchObject({ kind: 'adhoc', planStatus: 'pending', upgradeStatus: 'pending' });
+    await broker.endRun(adhocRun.id, false);
+    expect(store.gate(adhocSubmit.gate!.id)!.status).toBe('expired');
+    expect(store.run(adhocRun.id)).toMatchObject({ status: 'ended', kind: 'adhoc', planStatus: 'none', upgradeStatus: 'none' });
   });
 });
 
